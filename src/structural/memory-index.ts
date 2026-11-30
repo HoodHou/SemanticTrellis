@@ -196,6 +196,11 @@ class MemoryIndexReader implements StructuralIndexReader {
     return this.symbols().filter((symbol) => symbol.id === id);
   }
 
+  symbolsWithIds(ids: readonly string[]): StructuralSymbol[] {
+    const wanted = new Set(ids);
+    return this.symbols().filter((symbol) => wanted.has(symbol.id));
+  }
+
   symbolsByQualifiedName(qualifiedName: string): StructuralSymbol[] {
     return this.symbols().filter((symbol) => symbol.qualifiedName === qualifiedName);
   }

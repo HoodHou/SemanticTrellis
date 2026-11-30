@@ -103,6 +103,7 @@ candidate rows.
 | Read path | Lookups | Memory held |
 | --- | --- | --- |
 | Symbol search and ask | One aggregate pass counts symbols and per-term document frequency under the path prefix. A second pass streams only rows whose search text or path contains the query or a term, with in-degree from the target index. A bounded heap keeps the best `limit` hits. Callables and types that match nothing still score by kind today; they are added by an id-only scan when fewer than `limit` matches outrank them. | `limit` hits |
+| Source evidence for CJK questions (ADR 0025) | Files stream in batches of 16. A file's symbol outlines are read only when its text contains a query term. Symbols that only source text matches are then read by id, strongest evidence first, until none can enter the result. | One batch of sources and one evidence entry per matching symbol |
 | Callee cruxes | Outgoing edges of the hits, target symbols by key, in-degree of the targets | Callees of the hits |
 | Trace | Focus by id, then qualified name, then name. Each level reads the edges of the frontier through the owner or target index. | Traversed symbols and edges |
 | Trace suggestions | Rows whose search text contains the query or one of its words; a bounded heap keeps five | Five suggestions |
@@ -235,6 +236,11 @@ tell it which files are left to resolve.
 - A read that spans several event-loop turns can observe rows committed by a
   build in another process. Each file's rows are consistent with each other
   and are bound to a source hash that is verified before source is returned.
+- A question in Chinese, Japanese, or Korean still keeps one evidence entry
+  for every symbol whose text contains a query term until the query returns,
+  as ADR 0025 designed it. That map grows with the number of matching
+  symbols.
+- Host configuration examples no longer raise the Node.js heap limit.
 - Keys of removed symbols stay in `symbol_ids` until the index is rebuilt, so
   a long-lived index grows slightly with every renamed or deleted symbol.
 - The index can no longer be inspected as text. The `sqlite3` shell reads it.
@@ -244,7 +250,8 @@ tell it which files are left to resolve.
 Measured with `benchmarks/structural-store-memory.mjs` on Windows with Node.js
 24.13.0 while other processes loaded the CPU. The repositories are generated
 C# files of about 180 KB. Heap is `heapUsed` after a forced garbage
-collection, in megabytes.
+collection, in megabytes. The 0.10.6 column also describes 0.10.7, which uses
+the same store.
 
 | Files | Source | 0.10.6 after first build | After first build | After 15 queries | Source cache | Without source cache |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -270,10 +277,11 @@ collection, in megabytes.
 - Whole-build timings varied by up to three times between runs under that
   load. Measured back to back at 80 files, the first build took 41.5 s and
   0.10.6 took 40.2 s.
-- 0.10.6 and this change each indexed an identical copy of this repository,
-  112 files. Index contents and the results of ask, search, trace, grep, file
-  symbols, incremental builds, sync, review context, and bootstrap evidence
-  were equal in 1,001 comparisons. File modification times and the commit
-  hash differ between the copies and were ignored.
+- 0.10.7 and this change each indexed an identical copy of this repository,
+  127 files with one added file of Chinese comments. Index contents and the
+  results of ask, search, trace, grep, file symbols, incremental builds, sync,
+  review context, and bootstrap evidence were equal in 1,097 comparisons,
+  including questions written in Chinese. File modification times and the
+  commit hash differ between the copies and were ignored.
 - Three processes that built one repository at the same time, cold and after
   two rounds of edits, produced the index of a single build.

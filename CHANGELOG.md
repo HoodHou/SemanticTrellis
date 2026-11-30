@@ -21,10 +21,23 @@
   the rows of changed files. An interrupted build resumes: stored files whose
   hash still matches are not parsed again.
 - Grep reads sources in small batches and keeps only the groups it can return,
-  instead of holding every source file for the whole call.
+  instead of holding every source file for the whole call. The source scan
+  for Chinese, Japanese, and Korean questions reads files the same way.
+- Host configuration examples no longer pass `--max-old-space-size`; the
+  server needs no raised heap limit.
 - `buildStructuralIndex` still returns `index`, but it is read from the
   database on first access. Query functions accept a reader as well as an
   in-memory index, and `withStructuralIndex` opens one for a read.
+
+## 0.10.7 - 2026-11-30
+
+### Added
+
+- Ask and symbol search match questions written in Chinese, Japanese, or
+  Korean against source text. Two-character terms found in a symbol's body or
+  in the comment directly above its declaration add to its score, and such
+  hits report `source` in `matchedFields`. Questions in other scripts are
+  ranked as before and read no source.
 
 ## 0.10.6 - 2026-11-30
 
@@ -45,6 +58,9 @@
   capped by the maximum string length. Structural cache schema is version 9;
   older local indexes are discarded and rebuilt, and the legacy
   `structural-index.json` is removed on the first save.
+- Host configuration examples start the server with
+  `--max-old-space-size=8192`, raising the Node.js heap limit from about 4 GB
+  to 8 GB for large repositories.
 
 ## 0.10.5 - 2026-10-16
 

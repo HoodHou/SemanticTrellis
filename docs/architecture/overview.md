@@ -88,7 +88,10 @@ byte-order-mark-aware decoding. Natural-language
 `ask` retrieval combines ranked symbols, bounded verified source bodies, up to
 two direct callee cruxes, and the best matching curated-node summaries in one
 call. Symbol search and curated-graph search both weight split terms by inverse
-document frequency. This keeps MCP and CLI behavior consistent while preserving
+document frequency. A question written in Chinese, Japanese, or Korean is also
+matched against source text at query time: two-character terms found in a
+symbol's body or in the comment directly above its declaration add to its
+score. This keeps MCP and CLI behavior consistent while preserving
 exact stale-source detection.
 
 ### Curator proposals

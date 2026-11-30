@@ -104,7 +104,9 @@ rejects the write if the graph, patch, or a review entry selected by
 `mark-reviewed` changed. Unrelated review items do not invalidate the token.
 
 Use `semantic_trellis_ask` when the task needs source. Use grep or trace when
-the identifier is already known.
+the identifier is already known. Ask and symbol search rank by identifiers; a
+question written in Chinese, Japanese, or Korean is also matched against
+comments and bodies in source text.
 
 ## Host configuration
 
@@ -112,6 +114,18 @@ Copy [mcp.json.example](mcp.json.example) and replace both absolute paths.
 The first argument is this package's `dist/mcp/stdio.js`. The second is the
 repository to bind. Cursor reads `.cursor/mcp.json`. Claude Code reads
 `.mcp.json` in the project root. Both use the same `mcpServers` object.
+
+## Memory
+
+The server needs Node.js 22.13 or newer and no raised heap limit. The
+structural index is a SQLite database that is read through indexes instead of
+being loaded into the JavaScript heap, so heap use does not grow with the
+repository; see [ADR 0024](../adr/0024-sqlite-structural-store.md). Versions
+before 0.11.0 held the index in the heap and needed
+`--max-old-space-size` for large repositories.
+
+Native parser memory is released during a build and is not governed by the
+heap limit; see [ADR 0023](../adr/0023-bounded-structural-build-memory.md).
 
 ## Codex project configuration
 

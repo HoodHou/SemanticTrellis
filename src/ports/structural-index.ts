@@ -84,6 +84,8 @@ export interface StructuralIndexReader {
   /** The symbol for each id that exists; the last declaration wins. */
   symbolsById(ids: readonly string[]): Map<string, StructuralSymbol>;
   symbolsWithId(id: string): StructuralSymbol[];
+  /** Every declaration that carries one of the ids. */
+  symbolsWithIds(ids: readonly string[]): StructuralSymbol[];
   symbolsByQualifiedName(qualifiedName: string): StructuralSymbol[];
   symbolsByName(name: string): StructuralSymbol[];
 

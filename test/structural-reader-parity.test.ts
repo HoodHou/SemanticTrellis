@@ -9,6 +9,7 @@ import {
   initializeProject,
   withStructuralIndex,
 } from "../src/application/index.js";
+import { collectSourceEvidence } from "../src/application/source-evidence.js";
 import { reviewStructureFromIndex } from "../src/domain/review.js";
 import type { StructuralIndex, TraceDirection } from "../src/domain/structural.js";
 import type { StructuralIndexReader } from "../src/ports/structural-index.js";
@@ -70,6 +71,17 @@ const FILES: Record<string, string> = {
     "export function loadReceipts(): number[] {",
     "  return [];",
     "}",
+    "",
+  ].join("\n"),
+  "src/domain/refund.ts": [
+    "/** \u8ba1\u7b97\u9000\u6b3e\u91d1\u989d\u5e76\u6821\u9a8c\u8ba2\u5355\u72b6\u6001\u3002 */",
+    "export function computeRefund(total: number): number {",
+    "  // \u9000\u6b3e\u91d1\u989d\u4e0d\u80fd\u8d85\u8fc7\u8ba2\u5355\u603b\u989d",
+    "  return Math.max(0, total);",
+    "}",
+    "",
+    "/** \u53d1\u9001\u9000\u6b3e\u901a\u77e5\u3002 */",
+    "export function notifyRefund(): void {}",
     "",
   ].join("\n"),
   "test/checkout.test.ts": [
@@ -223,7 +235,7 @@ describe("structural readers", () => {
       expect(reader.header()).toEqual(memory.header());
       expect(reader.totals()).toEqual(memory.totals());
       expect(reader.fileCount()).toBe(memory.fileCount());
-      expect(reader.fileCount("src/domain")).toBe(2);
+      expect(reader.fileCount("src/domain")).toBe(3);
       expect(reader.filePage(null, 100)).toEqual(memory.filePage(null, 100));
       expect(reader.filePage("src/domain/order.ts", 2, "src")).toEqual(
         memory.filePage("src/domain/order.ts", 2, "src"),
@@ -246,6 +258,44 @@ describe("structural readers", () => {
       }
       expect(reader.symbolOutlines("src/absent.ts")).toEqual([]);
     });
+  });
+
+  it("scores source evidence the same way from memory and from the database", async () => {
+    // "refund amount", "validate order status", and "refund notice refund".
+    const queries = [
+      "\u9000\u6b3e\u91d1\u989d",
+      "\u8ba2\u5355\u72b6\u6001 \u6821\u9a8c",
+      "\u9000\u6b3e\u901a\u77e5 refund",
+    ];
+    for (const query of queries) {
+      for (const prefix of [null, "src/domain", "src/application"]) {
+        const expected = await collectSourceEvidence(root, index, query, prefix);
+        const actual = await withStore((reader) =>
+          collectSourceEvidence(root, reader, query, prefix),
+        );
+        expect([...actual].sort(), `${query} | ${prefix}`).toEqual([...expected].sort());
+        await withStore((reader) => {
+          for (const limit of [1, 3, 20]) {
+            expect(
+              searchStructuralSymbols(reader, query, limit, new Map(), prefix, actual),
+              `${query} | ${prefix} | ${limit}`,
+            ).toEqual(searchStructuralSymbols(memory, query, limit, new Map(), prefix, expected));
+          }
+        });
+      }
+    }
+
+    // The first query shares no text with any identifier, so its best hit is
+    // found through source evidence alone.
+    const evidence = await withStore((reader) =>
+      collectSourceEvidence(root, reader, queries[0]!, null),
+    );
+    const hits = await withStore((reader) =>
+      searchStructuralSymbols(reader, queries[0]!, 3, new Map(), null, evidence),
+    );
+    expect(hits[0]?.symbol.name).toBe("computeRefund");
+    expect(hits[0]?.matchedFields).toEqual(["source"]);
+    expect(await collectSourceEvidence(root, index, "refund amount", null)).toEqual(new Map());
   });
 
   it("derives the same review facts as the complete index", async () => {

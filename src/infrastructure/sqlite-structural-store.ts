@@ -574,6 +574,22 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     return found;
   }
 
+  symbolsWithIds(ids: readonly string[]): StructuralSymbol[] {
+    const rows: Row[] = [];
+    for (const batch of batches([...new Set(ids)], ID_BATCH)) {
+      rows.push(...this.all(
+        `SELECT ${SYMBOL_COLUMNS}
+           FROM json_each(?) AS wanted
+          CROSS JOIN symbol_ids i ON i.value = wanted.value
+          CROSS JOIN symbols s ON s.key = i.id
+           JOIN files f ON f.id = s.file_id
+           LEFT JOIN symbol_ids p ON p.id = s.parent_key`,
+        JSON.stringify(batch),
+      ));
+    }
+    return orderedSymbols(rows);
+  }
+
   symbolsWithId(id: string): StructuralSymbol[] {
     return orderedSymbols(this.all(
       `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS} WHERE i.value = ?`,

@@ -6,6 +6,7 @@ import type {
 } from "../domain/structural.js";
 import { loadGraph } from "../infrastructure/project-store.js";
 import { searchStructuralSymbols, selectCalleeCruxSymbols } from "../structural/queries.js";
+import { collectSourceEvidence } from "./source-evidence.js";
 import { withStructuralIndex } from "./structure.js";
 import {
   getSymbolSourceContexts,
@@ -65,6 +66,7 @@ export async function searchProjectSymbols(
         limit,
         curatedSources(graph),
         pathPrefix,
+        await collectSourceEvidence(root, index, query, pathPrefix),
       ),
       build,
     };
@@ -83,6 +85,12 @@ export async function askProject(
       const graph = await loadGraph(root);
       const limit = Math.max(1, Math.floor(options.limit ?? 4));
       const includeBody = options.includeBody !== false;
+      const sourceEvidence = await collectSourceEvidence(
+        root,
+        index,
+        query,
+        options.pathPrefix ?? null,
+      );
       // Hits, callees, and hashes come from one view of the index; the hash
       // then guards every source read against a file that changed afterwards.
       const { hits, callees, hashes } = index.snapshot(() => {
@@ -92,6 +100,7 @@ export async function askProject(
           Math.min(200, limit * 3),
           curatedSources(graph),
           options.pathPrefix ?? null,
+          sourceEvidence,
         );
         const specific = candidates.filter((hit) => hit.symbol.kind !== "file");
         const selected = (specific.length > 0 ? specific : candidates).slice(0, limit);

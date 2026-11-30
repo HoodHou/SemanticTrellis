@@ -35,6 +35,15 @@ const TEST_INTENT_TERMS = new Set([
 const CALLABLE_BONUS = 8;
 const TYPE_BONUS = 4;
 const TEST_PATH_FACTOR = 0.25;
+// Points for the symbol whose comments or body best state the query. One
+// generic identifier term matched in every field scores about 200 and an exact
+// rare identifier about 450, so source evidence outranks the first but not the
+// second.
+const SOURCE_EVIDENCE_WEIGHT = 400;
+// The most a symbol can score beyond its source evidence when it contains
+// neither the query nor a term: in-degree, curated provenance, and kind.
+const EVIDENCE_ONLY_BONUS = 12 + 6 + CALLABLE_BONUS;
+const EVIDENCE_BATCH = 200;
 
 function adjacent(edge: StructuralEdge, frontier: Set<string>, direction: TraceDirection): string[] {
   if (direction === "incoming") return frontier.has(edge.to) ? [edge.from] : [];
@@ -117,6 +126,7 @@ interface SearchContext {
   totalQueryWeight: number;
   testIntent: boolean;
   curatedByPath: ReadonlyMap<string, readonly string[]>;
+  sourceEvidence: ReadonlyMap<string, number>;
 }
 
 function scoreSymbol(
@@ -167,6 +177,11 @@ function scoreSymbol(
     const coverage = matchedWeight / totalQueryWeight;
     score += coverage * 20;
     if (terms.length > 1 && matchedTerms.size === terms.length) score += 12;
+  }
+  const evidence = context.sourceEvidence.get(symbol.id) ?? 0;
+  if (evidence > 0) {
+    score += SOURCE_EVIDENCE_WEIGHT * evidence;
+    matchedFields.add("source");
   }
   if (score > 0) score += Math.min(12, Math.log2(degree + 1) * 2);
   const curatedNodeIds = [...new Set(context.curatedByPath.get(symbol.path) ?? [])].sort();
@@ -221,6 +236,7 @@ export function searchStructuralSymbols(
   limit = 20,
   curatedByPath: ReadonlyMap<string, readonly string[]> = new Map(),
   pathPrefix: string | null = null,
+  sourceEvidence: ReadonlyMap<string, number> = new Map(),
 ): StructuralSymbolSearchHit[] {
   const normalized = query.trim().toLowerCase();
   if (!normalized) return [];
@@ -251,6 +267,7 @@ export function searchStructuralSymbols(
       totalQueryWeight: searchableTerms.reduce((total, term) => total + (idf.get(term) ?? 1), 0),
       testIntent: terms.some((term) => TEST_INTENT_TERMS.has(term)),
       curatedByPath,
+      sourceEvidence,
     };
     const keep = Math.max(1, Math.floor(limit));
     const best = new BoundedBest<StructuralSymbolSearchHit>(
@@ -259,15 +276,46 @@ export function searchStructuralSymbols(
     );
     // A symbol that contains neither the query nor a term scores only by kind.
     const needles = [...new Set([normalized, ...terms])];
+    const scoredEvidence = new Set<string>();
     for (const candidate of reader.searchCandidates(needles, prefix, true)) {
+      if (sourceEvidence.has(candidate.symbol.id)) scoredEvidence.add(candidate.symbol.id);
       const hit = scoreSymbol(candidate.symbol, candidate.inDegree, context);
       if (hit !== null) best.offer(hit);
+    }
+    // Symbols that only source text matches are not among the candidates.
+    // They are read from the strongest evidence down, until none can still
+    // enter the result.
+    const evidenceOnly = [...sourceEvidence]
+      .filter(([id, evidence]) => evidence > 0 && !scoredEvidence.has(id))
+      .sort((left, right) => right[1] - left[1]);
+    for (let start = 0; start < evidenceOnly.length; start += EVIDENCE_BATCH) {
+      const batch = evidenceOnly.slice(start, start + EVIDENCE_BATCH);
+      const strongest = batch[0]?.[1] ?? 0;
+      const worst = best.worst;
+      if (
+        best.full &&
+        worst !== undefined &&
+        worst.score > SOURCE_EVIDENCE_WEIGHT * strongest + EVIDENCE_ONLY_BONUS + 0.001
+      ) {
+        break;
+      }
+      const ids = batch.map(([id]) => id);
+      const degrees = reader.inDegrees(ids);
+      for (const symbol of reader.symbolsWithIds(ids)) {
+        if (prefix !== null && symbol.path !== prefix && !symbol.path.startsWith(`${prefix}/`)) {
+          continue;
+        }
+        const hit = scoreSymbol(symbol, degrees.get(symbol.id) ?? 0, context);
+        if (hit !== null) best.offer(hit);
+      }
     }
     for (const tier of kindTiers(context.testIntent)) {
       const worst = best.worst;
       if (best.full && worst !== undefined && worst.score > tier.score) break;
       const firstIds = new BoundedBest<string>(keep, (left, right) => left.localeCompare(right));
       for (const id of reader.unmatchedSymbolIds(needles, tier.kinds, tier.testPath, prefix)) {
+        // A symbol with source evidence was scored above.
+        if ((sourceEvidence.get(id) ?? 0) > 0) continue;
         firstIds.offer(id);
       }
       const ids = firstIds.values();
