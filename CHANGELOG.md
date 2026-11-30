@@ -29,6 +29,18 @@
   database on first access. Query functions accept a reader as well as an
   in-memory index, and `withStructuralIndex` opens one for a read.
 
+## 0.10.8 - 2026-11-30
+
+### Changed
+
+- C#, Python, and Lua extraction walks each syntax tree once instead of once
+  per node kind, reads declaration signatures from a bounded prefix of the
+  source, and reads each node's range once. Extraction is about two to three
+  times faster on real repositories. Symbols, references, and diagnostics are
+  unchanged, so extractor versions and existing indexes stay valid.
+- The projection adapter splits a sidecar into lines once per file instead of
+  once per symbol.
+
 ## 0.10.7 - 2026-11-30
 
 ### Added
