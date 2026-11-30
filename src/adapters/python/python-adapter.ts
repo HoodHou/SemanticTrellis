@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { parse, type SgNode } from "@ast-grep/napi";
+import { parse, type Range, type SgNode } from "@ast-grep/napi";
 import type {
   FileContribution,
   SourceSpan,
@@ -11,13 +11,47 @@ import type {
   StructuralSymbolKind,
 } from "../../domain/structural.js";
 import type { LanguageAdapter, LanguageExtractionInput } from "../../ports/language-adapter.js";
+import {
+  collectRule,
+  groupByKind,
+  innermostOpenScope,
+  locateAll,
+  nearestContainers,
+  parseIssues,
+  type LocatedNode,
+  type ScopeCursor,
+} from "../ast-grep-nodes.js";
 import { ensureAstGrepLanguages } from "../ast-grep-runtime.js";
+import { compactPrefix } from "../compact-text.js";
 
 const VERSION = "ast-grep-napi-0.45.1-python-0.0.6-v1";
 const EXTENSIONS = new Set([".py", ".pyi"]);
 
+const CLASS_KIND = "class_definition";
+const FUNCTION_KIND = "function_definition";
+const CALL_KIND = "call";
+const IMPORT_KIND = "import_statement";
+const IMPORT_FROM_KIND = "import_from_statement";
+const DECORATOR_KIND = "decorator";
+const DEFINITION_KINDS = new Set([CLASS_KIND, FUNCTION_KIND]);
+// Every kind the extractor needs, plus parse issues, matched in one walk.
+const COLLECT_RULE = collectRule(
+  [CLASS_KIND, FUNCTION_KIND, CALL_KIND, IMPORT_KIND, IMPORT_FROM_KIND, DECORATOR_KIND],
+  true,
+);
+const IGNORED_EMPTY_KINDS = new Set(["module"]);
+const UNCOUNTED_ARGUMENT_KINDS = new Set([
+  "list_splat",
+  "dictionary_splat",
+  "list_splat_pattern",
+  "dictionary_splat_pattern",
+  "generator_expression",
+]);
+
+type NodesByKind = ReadonlyMap<string, LocatedNode[]>;
+
 interface DeclarationCandidate {
-  node: SgNode;
+  located: LocatedNode;
   name: string;
   kind: StructuralSymbolKind;
   opensScope: boolean;
@@ -34,15 +68,11 @@ interface ScopeRecord {
 }
 
 interface ReferenceCandidate {
-  node: SgNode;
+  range: Range;
   kind: StructuralReferenceKind;
   targetName: string;
   targetQualifier: string | null;
   argumentCount: number | null;
-}
-
-function nodesOfKind(root: SgNode, kind: string): SgNode[] {
-  return root.findAll({ rule: { kind } });
 }
 
 function safeField(node: SgNode, name: string): SgNode | null {
@@ -57,8 +87,7 @@ function compact(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
-function spanOf(node: SgNode): SourceSpan {
-  const range = node.range();
+function spanOf(range: Range): SourceSpan {
   return {
     startLine: range.start.line + 1,
     startColumn: range.start.column + 1,
@@ -67,11 +96,15 @@ function spanOf(node: SgNode): SourceSpan {
   };
 }
 
-function signatureOf(node: SgNode): string {
-  const body = safeField(node, "body");
-  if (body === null) return compact(node.text()).slice(0, 320);
-  const length = Math.max(0, body.range().start.index - node.range().start.index);
-  return compact(node.text().slice(0, length)).slice(0, 320);
+// The signature is the declaration text before its body, whitespace-collapsed
+// and cut to 320 characters. Only that prefix of the source is read.
+function signatureOf(source: string, located: LocatedNode): string {
+  const body = safeField(located.node, "body");
+  const start = located.range.start.index;
+  const end = body === null
+    ? located.range.end.index
+    : Math.max(start, body.range().start.index);
+  return compactPrefix(source, start, end, 320);
 }
 
 function decoratorNames(node: SgNode): string[] {
@@ -81,14 +114,6 @@ function decoratorNames(node: SgNode): string[] {
     .filter((child) => child.kind() === "decorator")
     .map((child) => child.text().trim().replace(/^@/, "").split("(")[0]?.trim() ?? "")
     .filter(Boolean);
-}
-
-function nearestDefinitionOwner(node: SgNode): "class" | "function" | null {
-  for (const ancestor of node.ancestors()) {
-    if (ancestor.kind() === "function_definition") return "function";
-    if (ancestor.kind() === "class_definition") return "class";
-  }
-  return null;
 }
 
 function parameterArity(
@@ -120,8 +145,12 @@ function parameterArity(
   return { min, max };
 }
 
-function functionKind(node: SgNode, name: string, decorators: string[]): StructuralSymbolKind {
-  if (nearestDefinitionOwner(node) !== "class") return "function";
+function functionKind(
+  enclosing: LocatedNode | null,
+  name: string,
+  decorators: string[],
+): StructuralSymbolKind {
+  if (enclosing?.kind !== CLASS_KIND) return "function";
   if (name === "__init__" || name === "__new__") return "constructor";
   if (decorators.some((decorator) =>
     decorator.endsWith("property") ||
@@ -134,35 +163,42 @@ function functionKind(node: SgNode, name: string, decorators: string[]): Structu
   return "method";
 }
 
-function collectDeclarations(root: SgNode): DeclarationCandidate[] {
+function collectDeclarations(
+  nodes: readonly LocatedNode[],
+  byKind: NodesByKind,
+): DeclarationCandidate[] {
   const candidates: DeclarationCandidate[] = [];
-  for (const node of nodesOfKind(root, "class_definition")) {
-    const name = safeField(node, "name")?.text().trim();
+  for (const located of byKind.get(CLASS_KIND) ?? []) {
+    const name = safeField(located.node, "name")?.text().trim();
     if (!name) continue;
-    const range = node.range();
     candidates.push({
-      node,
+      located,
       name,
       kind: "class",
       opensScope: true,
-      startOffset: range.start.index,
-      endOffset: range.end.index,
+      startOffset: located.range.start.index,
+      endOffset: located.range.end.index,
       callArity: null,
     });
   }
-  for (const node of nodesOfKind(root, "function_definition")) {
+  const functions = byKind.get(FUNCTION_KIND) ?? [];
+  // The nearest enclosing class or function decides whether a function is a method.
+  const enclosing = functions.length === 0
+    ? new Map<LocatedNode, LocatedNode | null>()
+    : nearestContainers(nodes.filter((located) => DEFINITION_KINDS.has(located.kind)), DEFINITION_KINDS);
+  for (const located of functions) {
+    const node = located.node;
     const name = safeField(node, "name")?.text().trim();
     if (!name) continue;
     const decorators = decoratorNames(node);
-    const kind = functionKind(node, name, decorators);
-    const range = node.range();
+    const kind = functionKind(enclosing.get(located) ?? null, name, decorators);
     candidates.push({
-      node,
+      located,
       name,
       kind,
       opensScope: true,
-      startOffset: range.start.index,
-      endOffset: range.end.index,
+      startOffset: located.range.start.index,
+      endOffset: located.range.end.index,
       callArity: parameterArity(node, kind, decorators),
     });
   }
@@ -173,6 +209,7 @@ function collectDeclarations(root: SgNode): DeclarationCandidate[] {
 
 function buildSymbols(
   path: string,
+  source: string,
   fileSymbol: StructuralSymbol,
   candidates: DeclarationCandidate[],
 ): { symbols: StructuralSymbol[]; scopes: ScopeRecord[] } {
@@ -203,8 +240,8 @@ function buildSymbols(
       name: candidate.name,
       qualifiedName,
       kind: candidate.kind,
-      span: spanOf(candidate.node),
-      signature: signatureOf(candidate.node),
+      span: spanOf(candidate.located.range),
+      signature: signatureOf(source, candidate.located),
       parentId: parent?.symbol.id ?? fileSymbol.id,
       callArity: candidate.callArity,
       partial: false,
@@ -246,18 +283,9 @@ function invocationTarget(node: SgNode): { name: string; qualifier: string | nul
 function invocationArgumentCount(node: SgNode): number | null {
   const argumentsNode = safeField(node, "arguments");
   if (argumentsNode === null) return null;
-  if (argumentsNode.children().some((child) =>
-    child.isNamed() && new Set([
-      "list_splat",
-      "dictionary_splat",
-      "list_splat_pattern",
-      "dictionary_splat_pattern",
-      "generator_expression",
-    ]).has(String(child.kind())),
-  )) {
-    return null;
-  }
-  return argumentsNode.children().filter((child) => child.isNamed()).length;
+  const values = argumentsNode.children().filter((child) => child.isNamed());
+  if (values.some((child) => UNCOUNTED_ARGUMENT_KINDS.has(String(child.kind())))) return null;
+  return values.length;
 }
 
 function importedName(node: SgNode): string | null {
@@ -266,20 +294,20 @@ function importedName(node: SgNode): string | null {
   return null;
 }
 
-function collectReferences(root: SgNode): ReferenceCandidate[] {
+function collectReferences(byKind: NodesByKind): ReferenceCandidate[] {
   const references: ReferenceCandidate[] = [];
-  for (const node of nodesOfKind(root, "call")) {
+  for (const { node, range } of byKind.get(CALL_KIND) ?? []) {
     const target = invocationTarget(node);
     if (target === null) continue;
     references.push({
-      node,
+      range,
       kind: "invoke",
       targetName: target.name,
       targetQualifier: target.qualifier,
       argumentCount: invocationArgumentCount(node),
     });
   }
-  for (const node of nodesOfKind(root, "class_definition")) {
+  for (const { node } of byKind.get(CLASS_KIND) ?? []) {
     const superclasses = safeField(node, "superclasses");
     if (superclasses === null) continue;
     for (const base of superclasses.children().filter((child) =>
@@ -289,7 +317,7 @@ function collectReferences(root: SgNode): ReferenceCandidate[] {
       const name = simpleName(text);
       if (name === null) continue;
       references.push({
-        node: base,
+        range: base.range(),
         kind: "extends",
         targetName: name,
         targetQualifier: text,
@@ -297,12 +325,12 @@ function collectReferences(root: SgNode): ReferenceCandidate[] {
       });
     }
   }
-  for (const node of nodesOfKind(root, "import_statement")) {
+  for (const { node } of byKind.get(IMPORT_KIND) ?? []) {
     for (const imported of node.children().filter((child) => child.isNamed())) {
       const target = importedName(imported);
       if (target === null) continue;
       references.push({
-        node: imported,
+        range: imported.range(),
         kind: "import",
         targetName: target,
         targetQualifier: target,
@@ -310,7 +338,7 @@ function collectReferences(root: SgNode): ReferenceCandidate[] {
       });
     }
   }
-  for (const node of nodesOfKind(root, "import_from_statement")) {
+  for (const { node, range } of byKind.get(IMPORT_FROM_KIND) ?? []) {
     const moduleName = safeField(node, "module_name")?.text().trim();
     if (!moduleName) continue;
     const imported = node.children()
@@ -322,7 +350,7 @@ function collectReferences(root: SgNode): ReferenceCandidate[] {
       : [moduleName];
     for (const target of targets) {
       references.push({
-        node,
+        range,
         kind: "import",
         targetName: target,
         targetQualifier: target,
@@ -330,45 +358,34 @@ function collectReferences(root: SgNode): ReferenceCandidate[] {
       });
     }
   }
-  for (const node of nodesOfKind(root, "decorator")) {
+  for (const { node, range } of byKind.get(DECORATOR_KIND) ?? []) {
     if (node.children().some((child) => child.kind() === "call")) continue;
     const text = node.text().trim().replace(/^@/, "");
     const name = simpleName(text);
     if (name === null) continue;
     references.push({
-      node,
+      range,
       kind: "invoke",
       targetName: name,
       targetQualifier: text === name ? null : text,
       argumentCount: 1,
     });
   }
-  return references.sort(
-    (left, right) => left.node.range().start.index - right.node.range().start.index,
-  );
+  return references.sort((left, right) => left.range.start.index - right.range.start.index);
 }
 
 function ownerFor(
   candidate: ReferenceCandidate,
   fileSymbol: StructuralSymbol,
   scopes: ScopeRecord[],
-  state: { nextScope: number; active: ScopeRecord[] },
+  state: ScopeCursor<ScopeRecord>,
 ): StructuralSymbol {
-  const range = candidate.node.range();
-  while (
-    state.nextScope < scopes.length &&
-    (scopes[state.nextScope]?.startOffset ?? Number.POSITIVE_INFINITY) <= range.start.index
-  ) {
-    const scope = scopes[state.nextScope];
-    if (scope !== undefined) state.active.push(scope);
-    state.nextScope += 1;
-  }
-  state.active = state.active.filter((scope) => scope.endOffset >= range.end.index);
-  return state.active
-    .filter((scope) => scope.startOffset <= range.start.index)
-    .sort((left, right) =>
-      right.startOffset - left.startOffset || left.endOffset - right.endOffset,
-    )[0]?.symbol ?? fileSymbol;
+  return innermostOpenScope(
+    scopes,
+    state,
+    candidate.range.start.index,
+    candidate.range.end.index,
+  )?.symbol ?? fileSymbol;
 }
 
 function buildReferences(
@@ -378,7 +395,7 @@ function buildReferences(
   candidates: ReferenceCandidate[],
 ): StructuralReference[] {
   const references: StructuralReference[] = [];
-  const state = { nextScope: 0, active: [] as ScopeRecord[] };
+  const state: ScopeCursor<ScopeRecord> = { nextScope: 0, active: [] };
   const counts = new Map<string, number>();
   for (const candidate of candidates) {
     const owner = candidate.kind === "import"
@@ -387,7 +404,7 @@ function buildReferences(
     const key = `${owner.id}|${candidate.kind}|${candidate.targetName}`;
     const ordinal = counts.get(key) ?? 0;
     counts.set(key, ordinal + 1);
-    const position = candidate.node.range().start;
+    const position = candidate.range.start;
     references.push({
       id: `${owner.id}#ref:${candidate.kind}:${candidate.targetName}:${ordinal}`,
       path,
@@ -403,28 +420,22 @@ function buildReferences(
   return references;
 }
 
-function parseDiagnostics(path: string, root: SgNode): StructuralDiagnostic[] {
-  const issues: SgNode[] = [];
-  const visit = (node: SgNode): void => {
-    const missing = String(node.kind()) !== "module" &&
-      node.text().length === 0 &&
-      node.range().start.index === node.range().end.index;
-    if (String(node.kind()) === "ERROR" || missing) {
-      issues.push(node);
-      return;
-    }
-    for (const child of node.children()) visit(child);
-  };
-  visit(root);
-  return issues.map((node) => {
-    const position = node.range().start;
-    const missing = node.text().length === 0;
+function parseDiagnostics(
+  path: string,
+  source: string,
+  nodes: readonly LocatedNode[],
+): StructuralDiagnostic[] {
+  return parseIssues(nodes, IGNORED_EMPTY_KINDS).map(({ kind, range }) => {
+    const position = range.start;
+    const missing = range.start.index === range.end.index;
     return {
       path,
       code: "python-parse-error",
       message: missing
-        ? `Missing Python syntax element ${JSON.stringify(String(node.kind()))}.`
-        : `Unparsed Python syntax near ${JSON.stringify(compact(node.text()).slice(0, 160))}.`,
+        ? `Missing Python syntax element ${JSON.stringify(kind)}.`
+        : `Unparsed Python syntax near ${JSON.stringify(
+          compactPrefix(source, range.start.index, range.end.index, 160),
+        )}.`,
       line: position.line + 1,
       column: position.column + 1,
     };
@@ -457,7 +468,14 @@ export class PythonLanguageAdapter implements LanguageAdapter {
       callArity: null,
       partial: false,
     };
-    const built = buildSymbols(input.path, fileSymbol, collectDeclarations(root));
+    const nodes = locateAll(root, COLLECT_RULE);
+    const byKind = groupByKind(nodes);
+    const built = buildSymbols(
+      input.path,
+      input.source,
+      fileSymbol,
+      collectDeclarations(nodes, byKind),
+    );
     return {
       path: input.path,
       hash: input.hash,
@@ -470,9 +488,9 @@ export class PythonLanguageAdapter implements LanguageAdapter {
         input.path,
         fileSymbol,
         built.scopes,
-        collectReferences(root),
+        collectReferences(byKind),
       ),
-      diagnostics: parseDiagnostics(input.path, root),
+      diagnostics: parseDiagnostics(input.path, input.source, nodes),
     };
   }
 }

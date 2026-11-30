@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { parse, type SgNode } from "@ast-grep/napi";
+import { parse, type Range, type SgNode } from "@ast-grep/napi";
 import type {
   FileContribution,
   SourceSpan,
@@ -12,13 +12,22 @@ import type {
 } from "../../domain/structural.js";
 import type { LanguageAdapter, LanguageExtractionInput } from "../../ports/language-adapter.js";
 import { ensureAstGrepLanguages } from "../ast-grep-runtime.js";
+import { compactPrefix } from "../compact-text.js";
 
 const VERSION = "ast-grep-napi-0.45.1-csharp-0.0.6-v4";
 const EXTENSIONS = new Set([".cs"]);
 
+/** A syntax node with the range read once; every range read crosses into native code. */
+interface LocatedNode {
+  node: SgNode;
+  range: Range;
+}
+
 interface DeclarationCandidate {
   node: SgNode;
+  range: Range;
   signatureNode: SgNode;
+  signatureRange: Range;
   name: string;
   kind: StructuralSymbolKind;
   opensScope: boolean;
@@ -35,6 +44,7 @@ interface ScopeRecord {
 
 interface ReferenceCandidate {
   node: SgNode;
+  range: Range;
   kind: "invocation" | "construction" | "using" | "base";
   baseIndex?: number;
 }
@@ -62,6 +72,52 @@ const DECLARATIONS: ReadonlyArray<{
   { astKind: "indexer_declaration", symbolKind: "property", opensScope: true, fixedName: "this[]" },
 ];
 
+const OPERATOR_KIND = "operator_declaration";
+const CONVERSION_OPERATOR_KIND = "conversion_operator_declaration";
+const FIELD_KINDS = [
+  ["field_declaration", "field"],
+  ["event_field_declaration", "event"],
+] as const;
+const INVOCATION_KIND = "invocation_expression";
+const CONSTRUCTION_KIND = "object_creation_expression";
+const USING_KIND = "using_directive";
+const BASE_LIST_KIND = "base_list";
+const ERROR_KIND = "ERROR";
+
+// Every kind the extractor needs, matched in one walk of the tree. Matching
+// each kind with its own walk dominated extraction time on large files.
+const COLLECTED_KINDS = [
+  ...DECLARATIONS.map((declaration) => declaration.astKind),
+  OPERATOR_KIND,
+  CONVERSION_OPERATOR_KIND,
+  ...FIELD_KINDS.map(([astKind]) => astKind),
+  INVOCATION_KIND,
+  CONSTRUCTION_KIND,
+  USING_KIND,
+  BASE_LIST_KIND,
+  ERROR_KIND,
+];
+const COLLECT_RULE = { rule: { any: COLLECTED_KINDS.map((kind) => ({ kind })) } };
+
+type NodesByKind = ReadonlyMap<string, LocatedNode[]>;
+
+/** Nodes of every collected kind, in document order within each kind. */
+function collectNodes(root: SgNode): NodesByKind {
+  const byKind = new Map<string, LocatedNode[]>();
+  for (const node of root.findAll(COLLECT_RULE)) {
+    const kind = String(node.kind());
+    const located = { node, range: node.range() };
+    const nodes = byKind.get(kind);
+    if (nodes === undefined) byKind.set(kind, [located]);
+    else nodes.push(located);
+  }
+  return byKind;
+}
+
+function nodesOf(byKind: NodesByKind, kind: string): readonly LocatedNode[] {
+  return byKind.get(kind) ?? [];
+}
+
 function nodesOfKind(root: SgNode, kind: string): SgNode[] {
   return root.findAll({ rule: { kind } });
 }
@@ -74,21 +130,21 @@ function safeField(node: SgNode, name: string): SgNode | null {
   }
 }
 
-function compact(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
+const SIGNATURE_LIMIT = 320;
+
+// The signature is the declaration text up to and including its first "{" or
+// "=>", whitespace-collapsed and cut to 320 characters. Only that prefix of the
+// source is read; a class body can be thousands of lines.
+function signatureOf(source: string, range: Range): string {
+  const prefix = compactPrefix(source, range.start.index, range.end.index, SIGNATURE_LIMIT + 2);
+  const bodyStart = prefix.search(/=>|\{/);
+  if (bodyStart < 0 || bodyStart >= SIGNATURE_LIMIT) return prefix.slice(0, SIGNATURE_LIMIT);
+  return prefix
+    .slice(0, bodyStart + (prefix.startsWith("=>", bodyStart) ? 2 : 1))
+    .slice(0, SIGNATURE_LIMIT);
 }
 
-function signatureOf(node: SgNode): string {
-  const text = compact(node.text());
-  const bodyStart = text.search(/=>|\{/);
-  const header = bodyStart < 0
-    ? text
-    : text.slice(0, bodyStart + (text.startsWith("=>", bodyStart) ? 2 : 1));
-  return header.slice(0, 320);
-}
-
-function spanOf(node: SgNode): SourceSpan {
-  const range = node.range();
+function spanOf(range: Range): SourceSpan {
   return {
     startLine: range.start.line + 1,
     startColumn: range.start.column + 1,
@@ -97,20 +153,21 @@ function spanOf(node: SgNode): SourceSpan {
   };
 }
 
-function listItemCount(node: SgNode): number {
-  if (!node.children().some((child) => child.isNamed())) return 0;
-  return node.children().filter((child) => child.kind() === ",").length + 1;
+function listItemCount(children: readonly SgNode[]): number {
+  if (!children.some((child) => child.isNamed())) return 0;
+  return children.filter((child) => child.kind() === ",").length + 1;
 }
 
 function callArityOf(node: SgNode): StructuralCallArity | null {
   const parameters = safeField(node, "parameters");
   if (parameters === null) return null;
-  const total = listItemCount(parameters);
-  const optional = parameters.children().filter(
+  const children = parameters.children();
+  const total = listItemCount(children);
+  const optional = children.filter(
     (child) => child.kind() === "parameter" &&
       child.children().some((part) => part.kind() === "="),
   ).length;
-  const variadic = parameters.children().some((child) => child.kind() === "params");
+  const variadic = children.some((child) => child.kind() === "params");
   return {
     min: Math.max(0, total - optional - (variadic ? 1 : 0)),
     max: variadic ? null : total,
@@ -119,7 +176,7 @@ function callArityOf(node: SgNode): StructuralCallArity | null {
 
 function argumentCountOf(node: SgNode): number | null {
   const argumentsNode = safeField(node, "arguments");
-  return argumentsNode === null ? null : listItemCount(argumentsNode);
+  return argumentsNode === null ? null : listItemCount(argumentsNode.children());
 }
 
 function isPartialDeclaration(node: SgNode): boolean {
@@ -144,16 +201,17 @@ function conversionOperatorName(node: SgNode): string {
   return `${mode} operator ${target}`;
 }
 
-function collectDeclarations(root: SgNode): DeclarationCandidate[] {
+function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
   const candidates: DeclarationCandidate[] = [];
   for (const declaration of DECLARATIONS) {
-    for (const node of nodesOfKind(root, declaration.astKind)) {
+    for (const { node, range } of nodesOf(byKind, declaration.astKind)) {
       const name = declaration.fixedName ?? nameField(node);
       if (name === null) continue;
-      const range = node.range();
       candidates.push({
         node,
+        range,
         signatureNode: node,
+        signatureRange: range,
         name,
         kind: declaration.symbolKind,
         opensScope: declaration.opensScope,
@@ -163,11 +221,12 @@ function collectDeclarations(root: SgNode): DeclarationCandidate[] {
     }
   }
 
-  for (const node of nodesOfKind(root, "operator_declaration")) {
-    const range = node.range();
+  for (const { node, range } of nodesOf(byKind, OPERATOR_KIND)) {
     candidates.push({
       node,
+      range,
       signatureNode: node,
+      signatureRange: range,
       name: operatorName(node),
       kind: "operator",
       opensScope: true,
@@ -175,11 +234,12 @@ function collectDeclarations(root: SgNode): DeclarationCandidate[] {
       endOffset: range.end.index,
     });
   }
-  for (const node of nodesOfKind(root, "conversion_operator_declaration")) {
-    const range = node.range();
+  for (const { node, range } of nodesOf(byKind, CONVERSION_OPERATOR_KIND)) {
     candidates.push({
       node,
+      range,
       signatureNode: node,
+      signatureRange: range,
       name: conversionOperatorName(node),
       kind: "operator",
       opensScope: true,
@@ -188,20 +248,33 @@ function collectDeclarations(root: SgNode): DeclarationCandidate[] {
     });
   }
 
-  for (const [astKind, symbolKind] of [
-    ["field_declaration", "field"],
-    ["event_field_declaration", "event"],
-  ] as const) {
-    for (const declaration of nodesOfKind(root, astKind)) {
-      for (const variable of nodesOfKind(declaration, "variable_declarator")) {
-        const owner = variable.ancestors().find((ancestor) => ancestor.kind() === astKind);
-        if (owner?.id() !== declaration.id()) continue;
+  for (const [astKind, symbolKind] of FIELD_KINDS) {
+    const declarations = nodesOf(byKind, astKind);
+    for (let index = 0; index < declarations.length; index += 1) {
+      const declaration = declarations[index];
+      if (declaration === undefined) continue;
+      for (const variable of nodesOfKind(declaration.node, "variable_declarator")) {
+        const range = variable.range();
+        // A declarator belongs to its nearest enclosing declaration of this
+        // kind. Declarations are in document order, so a nearer one would be a
+        // later entry that starts before the declarator and still contains it.
+        let nested = false;
+        for (let next = index + 1; next < declarations.length; next += 1) {
+          const inner = declarations[next];
+          if (inner === undefined || inner.range.start.index > range.start.index) break;
+          if (inner.range.end.index >= range.end.index) {
+            nested = true;
+            break;
+          }
+        }
+        if (nested) continue;
         const name = nameField(variable);
         if (name === null) continue;
-        const range = variable.range();
         candidates.push({
           node: variable,
-          signatureNode: declaration,
+          range,
+          signatureNode: declaration.node,
+          signatureRange: declaration.range,
           name,
           kind: symbolKind,
           opensScope: true,
@@ -219,6 +292,7 @@ function collectDeclarations(root: SgNode): DeclarationCandidate[] {
 
 function buildSymbols(
   path: string,
+  source: string,
   fileSymbol: StructuralSymbol,
   candidates: DeclarationCandidate[],
 ): { symbols: StructuralSymbol[]; scopes: ScopeRecord[] } {
@@ -250,8 +324,8 @@ function buildSymbols(
       name: candidate.name,
       qualifiedName,
       kind: candidate.kind,
-      span: spanOf(candidate.node),
-      signature: signatureOf(candidate.signatureNode),
+      span: spanOf(candidate.range),
+      signature: signatureOf(source, candidate.signatureRange),
       parentId: parent?.symbol.id ?? fileSymbol.id,
       callArity: callArityOf(candidate.signatureNode),
       partial: isPartialDeclaration(candidate.signatureNode),
@@ -316,27 +390,27 @@ function invocationTarget(node: SgNode): { name: string; qualifier: string | nul
   return null;
 }
 
-function collectReferences(root: SgNode): ReferenceCandidate[] {
+function collectReferences(byKind: NodesByKind): ReferenceCandidate[] {
   const references: ReferenceCandidate[] = [];
-  for (const node of nodesOfKind(root, "invocation_expression")) {
-    references.push({ node, kind: "invocation" });
+  for (const { node, range } of nodesOf(byKind, INVOCATION_KIND)) {
+    references.push({ node, range, kind: "invocation" });
   }
-  for (const node of nodesOfKind(root, "object_creation_expression")) {
-    references.push({ node, kind: "construction" });
+  for (const { node, range } of nodesOf(byKind, CONSTRUCTION_KIND)) {
+    references.push({ node, range, kind: "construction" });
   }
-  for (const node of nodesOfKind(root, "using_directive")) {
-    references.push({ node, kind: "using" });
+  for (const { node, range } of nodesOf(byKind, USING_KIND)) {
+    references.push({ node, range, kind: "using" });
   }
-  for (const list of nodesOfKind(root, "base_list")) {
-    const types = list.children().filter((child) => child.isNamed());
+  for (const list of nodesOf(byKind, BASE_LIST_KIND)) {
+    const types = list.node.children().filter((child) => child.isNamed());
     for (let index = 0; index < types.length; index += 1) {
       const node = types[index];
-      if (node !== undefined) references.push({ node, kind: "base", baseIndex: index });
+      if (node !== undefined) {
+        references.push({ node, range: node.range(), kind: "base", baseIndex: index });
+      }
     }
   }
-  return references.sort((left, right) =>
-    left.node.range().start.index - right.node.range().start.index,
-  );
+  return references.sort((left, right) => left.range.start.index - right.range.start.index);
 }
 
 function ownerFor(
@@ -345,34 +419,43 @@ function ownerFor(
   scopes: ScopeRecord[],
   state: { nextScope: number; active: ScopeRecord[] },
 ): StructuralSymbol {
-  const range = candidate.node.range();
+  const start = candidate.range.start.index;
+  const end = candidate.range.end.index;
   while (
     state.nextScope < scopes.length &&
-    (scopes[state.nextScope]?.startOffset ?? Number.POSITIVE_INFINITY) <= range.start.index
+    (scopes[state.nextScope]?.startOffset ?? Number.POSITIVE_INFINITY) <= start
   ) {
     const scope = scopes[state.nextScope];
     if (scope !== undefined) state.active.push(scope);
     state.nextScope += 1;
   }
-  state.active = state.active.filter((scope) => scope.endOffset >= range.end.index);
-  return state.active
-    .filter((scope) => scope.startOffset <= range.start.index)
-    .sort((left, right) =>
-      right.startOffset - left.startOffset || left.endOffset - right.endOffset,
-    )[0]?.symbol ?? fileSymbol;
+  state.active = state.active.filter((scope) => scope.endOffset >= end);
+  // The innermost open scope: latest start, then earliest end, first one on a tie.
+  let owner: ScopeRecord | undefined;
+  for (const scope of state.active) {
+    if (scope.startOffset > start) continue;
+    if (
+      owner === undefined ||
+      scope.startOffset > owner.startOffset ||
+      (scope.startOffset === owner.startOffset && scope.endOffset < owner.endOffset)
+    ) {
+      owner = scope;
+    }
+  }
+  return owner?.symbol ?? fileSymbol;
 }
 
 function referenceRecord(
   path: string,
   ownerSymbolId: string,
-  node: SgNode,
+  range: Range,
   kind: StructuralReferenceKind,
   targetName: string,
   targetQualifier: string | null,
   argumentCount: number | null,
   ordinal: number,
 ): StructuralReference {
-  const position = node.range().start;
+  const position = range.start;
   const line = position.line + 1;
   const column = position.column + 1;
   return {
@@ -430,7 +513,7 @@ function buildReferences(
       references.push(referenceRecord(
         path,
         owner.id,
-        candidate.node,
+        candidate.range,
         "call",
         target.name,
         target.qualifier,
@@ -446,7 +529,7 @@ function buildReferences(
       references.push(referenceRecord(
         path,
         owner.id,
-        candidate.node,
+        candidate.range,
         "construct",
         name,
         normalizedQualifier(type),
@@ -462,7 +545,7 @@ function buildReferences(
       references.push(referenceRecord(
         path,
         fileSymbol.id,
-        candidate.node,
+        candidate.range,
         "import",
         simpleNameFromText(normalized) ?? normalized,
         normalized,
@@ -477,7 +560,7 @@ function buildReferences(
     references.push(referenceRecord(
       path,
       owner.id,
-      candidate.node,
+      candidate.range,
       baseReferenceKind(owner, candidate.baseIndex ?? 0),
       name,
       normalizedQualifier(text),
@@ -492,13 +575,18 @@ function buildReferences(
   return references;
 }
 
-function parseDiagnostics(path: string, root: SgNode): StructuralDiagnostic[] {
-  return nodesOfKind(root, "ERROR").map((node) => {
-    const position = node.range().start;
+function parseDiagnostics(
+  path: string,
+  source: string,
+  errors: readonly LocatedNode[],
+): StructuralDiagnostic[] {
+  return errors.map(({ range }) => {
+    const position = range.start;
+    const near = compactPrefix(source, range.start.index, range.end.index, 160);
     return {
       path,
       code: "csharp-parse-error",
-      message: `Unparsed C# syntax near ${JSON.stringify(compact(node.text()).slice(0, 160))}.`,
+      message: `Unparsed C# syntax near ${JSON.stringify(near)}.`,
       line: position.line + 1,
       column: position.column + 1,
     };
@@ -531,7 +619,8 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       callArity: null,
       partial: false,
     };
-    const built = buildSymbols(input.path, fileSymbol, collectDeclarations(root));
+    const byKind = collectNodes(root);
+    const built = buildSymbols(input.path, input.source, fileSymbol, collectDeclarations(byKind));
     return {
       path: input.path,
       hash: input.hash,
@@ -544,9 +633,9 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         input.path,
         fileSymbol,
         built.scopes,
-        collectReferences(root),
+        collectReferences(byKind),
       ),
-      diagnostics: parseDiagnostics(input.path, root),
+      diagnostics: parseDiagnostics(input.path, input.source, nodesOf(byKind, ERROR_KIND)),
     };
   }
 }
