@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.7 - 2026-11-30
+
+### Added
+
+- Ask and symbol search match questions written in Chinese, Japanese, or
+  Korean against source text. Two-character terms found in a symbol's body or
+  in the comment directly above its declaration add to its score, and such
+  hits report `source` in `matchedFields`. Questions in other scripts are
+  ranked as before and read no source.
+
 ## 0.10.6 - 2026-11-30
 
 ### Fixed

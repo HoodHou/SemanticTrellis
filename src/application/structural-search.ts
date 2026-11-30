@@ -6,6 +6,7 @@ import type {
 } from "../domain/structural.js";
 import { loadGraph } from "../infrastructure/project-store.js";
 import { searchStructuralSymbols, selectCalleeCruxSymbols } from "../structural/queries.js";
+import { collectSourceEvidence } from "./source-evidence.js";
 import { ensureStructuralIndex } from "./structure.js";
 import {
   getSymbolSourceContexts,
@@ -64,6 +65,7 @@ export async function searchProjectSymbols(
       limit,
       curatedSources(graph),
       pathPrefix,
+      await collectSourceEvidence(root, built.index, query, pathPrefix),
     ),
     build: built.metrics,
   };
@@ -87,6 +89,7 @@ export async function askProject(
     Math.min(200, limit * 3),
     curatedSources(graph),
     options.pathPrefix ?? null,
+    await collectSourceEvidence(root, built.index, query, options.pathPrefix ?? null),
   );
   const specific = candidates.filter((hit) => hit.symbol.kind !== "file");
   const hits = (specific.length > 0 ? specific : candidates).slice(0, limit);

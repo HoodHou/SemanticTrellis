@@ -6,6 +6,7 @@ import type {
   TraceDirection,
 } from "../domain/structural.js";
 import { symbolsForFile, traceStructuralGraph } from "../structural/queries.js";
+import { cjkBigrams } from "../structural/source-evidence.js";
 import { readVerifiedSource } from "../infrastructure/source-cache.js";
 import { ensureStructuralIndex } from "./structure.js";
 
@@ -58,13 +59,14 @@ function contextForSymbol(
   if (lineLimit !== null && symbolEndLine - symbolStartLine + 1 > lineLimit) {
     const rawQuery = query?.trim() ?? "";
     const normalizedQuery = rawQuery.toLowerCase();
-    const terms = [...new Set(
-      rawQuery
+    const terms = [...new Set([
+      ...rawQuery
         .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
         .toLowerCase()
         .split(/[^\p{L}\p{N}_]+/u)
         .filter((term) => term.length >= 3),
-    )];
+      ...cjkBigrams(rawQuery),
+    ])];
     let bestOffset = 0;
     let bestScore = 0;
     for (let offset = 0; offset <= symbolEndLine - symbolStartLine; offset += 1) {
