@@ -531,7 +531,15 @@
           "role": "primary"
         },
         {
-          "path": "src/infrastructure/structural-store.ts",
+          "path": "src/infrastructure/sqlite-structural-store.ts",
+          "role": "primary"
+        },
+        {
+          "path": "src/infrastructure/sqlite-symbol-lookup.ts",
+          "role": "primary"
+        },
+        {
+          "path": "src/infrastructure/sqlite.ts",
           "role": "primary"
         },
         {
