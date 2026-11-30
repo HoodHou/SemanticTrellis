@@ -19,6 +19,9 @@
   capped by the maximum string length. Structural cache schema is version 9;
   older local indexes are discarded and rebuilt, and the legacy
   `structural-index.json` is removed on the first save.
+- Host configuration examples start the server with
+  `--max-old-space-size=8192`, raising the Node.js heap limit from about 4 GB
+  to 8 GB for large repositories.
 
 ## 0.10.5 - 2026-10-16
 
