@@ -84,8 +84,12 @@ function normalizedSearchTerm(value: string): string {
   return value;
 }
 
-function suggestionScore(symbol: StructuralSymbol, query: string): number {
-  const normalized = query.trim().toLowerCase();
+/** `normalized` is the trimmed, lower-cased query and `queryWords` its words. */
+function suggestionScore(
+  symbol: StructuralSymbol,
+  normalized: string,
+  queryWords: readonly string[],
+): number {
   const name = symbol.name.toLowerCase();
   const qualifiedName = symbol.qualifiedName.toLowerCase();
   if (name === normalized || qualifiedName === normalized) return 100;
@@ -93,7 +97,6 @@ function suggestionScore(symbol: StructuralSymbol, query: string): number {
   if (qualifiedName.startsWith(normalized) || qualifiedName.endsWith(`.${normalized}`)) return 60;
   if (name.includes(normalized)) return 45;
   if (qualifiedName.includes(normalized)) return 35;
-  const queryWords = normalizedWords(normalized);
   const symbolWords = new Set(normalizedWords(`${symbol.name} ${symbol.qualifiedName}`));
   return queryWords.reduce((score, word) => score + (symbolWords.has(word) ? 8 : 0), 0);
 }
@@ -107,13 +110,14 @@ export function suggestStructuralSymbols(
   const normalized = query.trim().toLowerCase();
   // Every positive suggestion score implies that the query or one of its
   // words occurs in the symbol's name or qualified name.
-  const needles = [...new Set([normalized, ...normalizedWords(normalized)])];
+  const queryWords = normalizedWords(normalized);
+  const needles = [...new Set([normalized, ...queryWords])];
   const best = new BoundedBest<StructuralSymbolSuggestion>(
     Math.max(1, Math.floor(limit)),
     (left, right) => right.score - left.score || left.symbol.id.localeCompare(right.symbol.id),
   );
   for (const candidate of reader.searchCandidates(needles, null, false)) {
-    const score = suggestionScore(candidate.symbol, query);
+    const score = suggestionScore(candidate.symbol, normalized, queryWords);
     if (score > 0) best.offer({ symbol: candidate.symbol, score });
   }
   return best.values();
@@ -121,6 +125,7 @@ export function suggestStructuralSymbols(
 
 interface SearchContext {
   normalized: string;
+  queryWords: string[];
   terms: string[];
   idf: Map<string, number>;
   totalQueryWeight: number;
@@ -141,7 +146,7 @@ function scoreSymbol(
   const path = symbol.path.toLowerCase();
   const matchedFields = new Set<string>();
   const matchedTerms = new Set<string>();
-  let score = suggestionScore(symbol, normalized);
+  let score = suggestionScore(symbol, normalized, context.queryWords);
   if (name.includes(normalized)) matchedFields.add("name");
   else if (qualifiedName.includes(normalized)) matchedFields.add("qualifiedName");
   for (const term of terms) {
@@ -241,9 +246,8 @@ export function searchStructuralSymbols(
   const normalized = query.trim().toLowerCase();
   if (!normalized) return [];
   const reader = structuralReader(source);
-  const terms = [...new Set(
-    normalizedWords(normalized).map(normalizedSearchTerm),
-  )];
+  const queryWords = normalizedWords(normalized);
+  const terms = [...new Set(queryWords.map(normalizedSearchTerm))];
   const prefix = pathPrefix
     ?.replace(/\\/g, "/")
     .replace(/^\.\//, "")
@@ -262,6 +266,7 @@ export function searchStructuralSymbols(
     const searchableTerms = terms.filter((term) => (documentFrequency.get(term) ?? 0) > 0);
     const context: SearchContext = {
       normalized,
+      queryWords,
       terms,
       idf,
       totalQueryWeight: searchableTerms.reduce((total, term) => total + (idf.get(term) ?? 1), 0),

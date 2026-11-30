@@ -168,12 +168,15 @@ async function hasStaleContribution(root: string, reader: StructuralIndexReader)
     freshDirectoryStamps.delete(root);
     return true;
   }
+  // Taken before Git is asked, so a file created during the probe changes the
+  // next stamp and is not mistaken for part of the clean state.
+  let directories: string | null = null;
   if (header.discoveryMode === "git") {
     if (await indexedFilesDiffer(root, reader)) {
       freshDirectoryStamps.delete(root);
       return true;
     }
-    const directories = await directoryStamp(root, reader);
+    directories = await directoryStamp(root, reader);
     const fresh = freshDirectoryStamps.get(root);
     if (
       fresh !== undefined &&
@@ -202,7 +205,7 @@ async function hasStaleContribution(root: string, reader: StructuralIndexReader)
     if (relevantTracked.length === 0 && structuralUntracked.length === 0) {
       freshDirectoryStamps.set(root, {
         revision: header.repositoryRevision ?? "",
-        directories: await directoryStamp(root, reader),
+        directories: directories ?? await directoryStamp(root, reader),
       });
       return false;
     }
@@ -249,7 +252,7 @@ async function hasStaleContribution(root: string, reader: StructuralIndexReader)
     }
     freshDirectoryStamps.set(root, {
       revision: header.repositoryRevision ?? "",
-      directories: await directoryStamp(root, reader),
+      directories: directories ?? await directoryStamp(root, reader),
     });
     return false;
   }
@@ -374,12 +377,15 @@ async function refreshLiteralReferences(
     for (const path of page) {
       const contribution = store.contribution(path);
       if (contribution === null) continue;
-      let source: string;
-      try {
-        source = await readVerifiedSource(root, path, contribution.hash);
-      } catch {
-        // The file changed or disappeared; the next build parses it again.
-        continue;
+      // An empty catalog matches no literal, so the text is not needed.
+      let source = "";
+      if (catalog.size > 0) {
+        try {
+          source = await readVerifiedSource(root, path, contribution.hash);
+        } catch {
+          // The file changed or disappeared; the next build parses it again.
+          continue;
+        }
       }
       const updated = withCrossLayerReferences(contribution, source, catalog);
       if (updated === contribution) unchanged.push(path);

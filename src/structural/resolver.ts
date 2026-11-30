@@ -240,6 +240,8 @@ function resolveImport(
   lookup: SymbolLookup,
 ): StructuralSymbol | null {
   const candidates = moduleCandidates(reference.path, reference.targetName);
+  // Package and standard-library imports name no repository path.
+  if (candidates.length === 0) return null;
   for (const candidate of candidates) {
     const file = lookup.fileSymbol(candidate);
     if (file !== undefined) return file;

@@ -224,9 +224,17 @@ async function grepIndex(
   let filesSearched = 0;
 
   const searchFile = (file: IndexedFile, source: string): void => {
+    // A literal that is absent from the whole text is absent from every line.
+    // A regular expression is not tested this way, because anchors and
+    // lookarounds behave differently on a line than on the whole text.
+    if (fixed) {
+      expression.lastIndex = 0;
+      if (!expression.test(source)) return;
+    }
     const lines = source.split(/\r?\n/);
     const curatedNodeIds = [...new Set(curatedByPath.get(file.path) ?? [])].sort();
     const groups = new Map<string, RankedGroup>();
+    const symbolOfLine = new Map<number, SymbolOutline>();
     let symbols: SymbolOutline[] | null = null;
     for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
       const text = lines[lineIndex] ?? "";
@@ -245,7 +253,11 @@ async function grepIndex(
           }
           symbols = current.symbols;
         }
-        const symbol = containingSymbol(symbols, lineIndex + 1);
+        let symbol = symbolOfLine.get(lineIndex);
+        if (symbol === undefined) {
+          symbol = containingSymbol(symbols, lineIndex + 1);
+          symbolOfLine.set(lineIndex, symbol);
+        }
         if (kinds !== null && !kinds.has(symbol.kind)) {
           if (match[0] === "") expression.lastIndex += 1;
           continue;

@@ -420,6 +420,23 @@ describe("structural index store", () => {
     });
   });
 
+  it("matches anchored expressions per line and skips files without the literal", async () => {
+    const root = await repository();
+    await buildStructuralIndex(root);
+
+    // The match starts the second line of its file, not the file itself.
+    const anchored = await grepStructure(root, "^export function main", { fixed: false });
+    expect(anchored).toMatchObject({ totalHits: 1, filesSearched: 2 });
+    expect(anchored.groups[0]?.hits[0]).toMatchObject({ line: 2, column: 1 });
+
+    const insensitive = await grepStructure(root, "EXPORT FUNCTION HELPER", { ignoreCase: true });
+    expect(insensitive.totalHits).toBe(1);
+    expect(insensitive.groups[0]?.path).toBe("src/helper.ts");
+
+    const absent = await grepStructure(root, "no such text");
+    expect(absent).toMatchObject({ totalHits: 0, filesSearched: 2, groups: [] });
+  });
+
   it("finishes an interrupted build without parsing stored files again", async () => {
     const root = await repository();
     const complete = await buildStructuralIndex(root);
