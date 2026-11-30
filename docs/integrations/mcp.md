@@ -111,21 +111,21 @@ comments and bodies in source text.
 ## Host configuration
 
 Copy [mcp.json.example](mcp.json.example) and replace both absolute paths.
-The first argument raises the Node.js heap limit (see [Heap limit](#heap-limit)).
-The second is this package's `dist/mcp/stdio.js`. The third is the repository
-to bind. Cursor reads `.cursor/mcp.json`. Claude Code reads `.mcp.json` in the
-project root. Both use the same `mcpServers` object.
+The first argument is this package's `dist/mcp/stdio.js`. The second is the
+repository to bind. Cursor reads `.cursor/mcp.json`. Claude Code reads
+`.mcp.json` in the project root. Both use the same `mcpServers` object.
 
-## Heap limit
+## Memory
 
-The structural index is held in the JavaScript heap, and Node.js limits that
-heap to about 4 GB by default. The examples pass `--max-old-space-size=8192`
-to raise the limit to 8 GB. The flag must come before the script path. It sets
-a ceiling and reserves nothing, so a small repository is unaffected. Choose a
-value below the machine's physical memory.
+The server needs Node.js 22.13 or newer and no raised heap limit. The
+structural index is a SQLite database that is read through indexes instead of
+being loaded into the JavaScript heap, so heap use does not grow with the
+repository; see [ADR 0024](../adr/0024-sqlite-structural-store.md). Versions
+before 0.11.0 held the index in the heap and needed
+`--max-old-space-size` for large repositories.
 
-Native parser memory is released during a build and is not governed by this
-flag; see [ADR 0023](../adr/0023-bounded-structural-build-memory.md).
+Native parser memory is released during a build and is not governed by the
+heap limit; see [ADR 0023](../adr/0023-bounded-structural-build-memory.md).
 
 ## Codex project configuration
 
@@ -136,7 +136,6 @@ trusted project. Copy and edit the example below with absolute paths:
 [mcp_servers.semantic_trellis]
 command = "node"
 args = [
-  "--max-old-space-size=8192",
   "C:\\absolute\\path\\to\\SemanticTrellis\\dist\\mcp\\stdio.js",
   "C:\\absolute\\path\\to\\the\\target-repository"
 ]
@@ -166,7 +165,6 @@ Hosts using the common JSON shape can launch the same server:
     "semantic_trellis": {
       "command": "node",
       "args": [
-        "--max-old-space-size=8192",
         "/absolute/path/to/SemanticTrellis/dist/mcp/stdio.js",
         "/absolute/path/to/the/target-repository"
       ]

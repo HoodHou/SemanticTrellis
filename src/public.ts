@@ -10,5 +10,16 @@ export * from "./domain/snapshot.js";
 export * from "./domain/structural.js";
 export * from "./structural/queries.js";
 export type { SemanticProvider } from "./ports/semantic-provider.js";
+export type {
+  IndexedFile,
+  StructuralIndexHeader,
+  StructuralIndexReader,
+  StructuralIndexTotals,
+  SymbolLookup,
+} from "./ports/structural-index.js";
+export {
+  createMemoryIndexReader,
+  type StructuralIndexSource,
+} from "./structural/memory-index.js";
 export { createSemanticTrellisMcpServer } from "./mcp/server.js";
 export { VERSION } from "./version.js";

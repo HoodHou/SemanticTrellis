@@ -1,7 +1,5 @@
-import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-
-const WRITE_BUFFER_CHARACTERS = 4 * 1024 * 1024;
 
 let temporarySequence = 0;
 
@@ -27,39 +25,6 @@ export async function writeTextFile(path: string, value: string): Promise<void> 
   await mkdir(dirname(path), { recursive: true });
   const temporary = temporaryPath(path);
   await writeFile(temporary, value, "utf8");
-  await replaceFile(temporary, path);
-}
-
-/**
- * Writes a document from a sequence of text chunks without ever holding the
- * complete document in one string. The target is replaced only after every
- * chunk has been written.
- */
-export async function writeTextFileChunks(
-  path: string,
-  chunks: Iterable<string>,
-): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = temporaryPath(path);
-  const handle = await open(temporary, "w");
-  try {
-    let buffered: string[] = [];
-    let bufferedCharacters = 0;
-    for (const chunk of chunks) {
-      buffered.push(chunk);
-      bufferedCharacters += chunk.length;
-      if (bufferedCharacters < WRITE_BUFFER_CHARACTERS) continue;
-      await handle.appendFile(buffered.join(""), "utf8");
-      buffered = [];
-      bufferedCharacters = 0;
-    }
-    if (buffered.length > 0) await handle.appendFile(buffered.join(""), "utf8");
-  } catch (error) {
-    await handle.close();
-    await rm(temporary, { force: true });
-    throw error;
-  }
-  await handle.close();
   await replaceFile(temporary, path);
 }
 

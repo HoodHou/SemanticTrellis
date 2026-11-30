@@ -19,9 +19,8 @@ import { digestBytes, digestJson } from "../infrastructure/digest.js";
 import { loadAgentBootstrapSession, saveAgentBootstrapSession } from "../infrastructure/agent-bootstrap-store.js";
 import { loadConfig, loadGraph, loadSnapshot } from "../infrastructure/project-store.js";
 import { scanRepositoryDetailed } from "../infrastructure/repository-scanner.js";
-import { loadStructuralIndex } from "../infrastructure/structural-store.js";
 import { decodeSourceText } from "../infrastructure/text-decoder.js";
-import { buildStructuralIndex } from "./structure.js";
+import { buildStructuralIndex, withStoredStructuralIndex } from "./structure.js";
 import { bootstrapProject } from "./bootstrap.js";
 import {
   getProjectionStatus,
@@ -424,28 +423,31 @@ export async function getNextBootstrapSourceBatch(
   }
 
   const sources = new Map<string, string>();
-  const structural = await loadStructuralIndex(root);
   const units: BootstrapSourceUnit[] = [];
-  for (const unit of selected) {
-    let source = sources.get(unit.path);
-    if (source === undefined) {
-      source = await readFrozenSource(root, unit.path, unit.hash);
-      sources.set(unit.path, source);
+  await withStoredStructuralIndex(root, async (structural) => {
+    for (const unit of selected) {
+      let source = sources.get(unit.path);
+      if (source === undefined) {
+        source = await readFrozenSource(root, unit.path, unit.hash);
+        sources.set(unit.path, source);
+      }
+      const fastPath = unit.chunkCount === 1;
+      units.push({
+        id: unit.id,
+        path: unit.path,
+        hash: unit.hash,
+        chunkIndex: unit.chunkIndex,
+        chunkCount: unit.chunkCount,
+        startLine: unit.startLine,
+        endLine: unit.endLine,
+        content: source.slice(unit.startOffset, unit.endOffset),
+        fastPath,
+        structural: fastPath
+          ? structuralEvidence(structural?.contribution(unit.path) ?? undefined)
+          : null,
+      });
     }
-    const fastPath = unit.chunkCount === 1;
-    units.push({
-      id: unit.id,
-      path: unit.path,
-      hash: unit.hash,
-      chunkIndex: unit.chunkIndex,
-      chunkCount: unit.chunkCount,
-      startLine: unit.startLine,
-      endLine: unit.endLine,
-      content: source.slice(unit.startOffset, unit.endOffset),
-      fastPath,
-      structural: fastPath ? structuralEvidence(structural?.contributions[unit.path]) : null,
-    });
-  }
+  });
   return {
     sessionId: session.id,
     stage: agentBootstrapStatus(session).stage,
@@ -472,7 +474,6 @@ export async function getNextBootstrapRollups(
   limit = 5,
 ): Promise<BootstrapRollupBatch> {
   const session = await requireSession(root);
-  const structural = await loadStructuralIndex(root);
   const unitsByPath = new Map<string, BootstrapUnit[]>();
   for (const unit of session.units) {
     const values = unitsByPath.get(unit.path) ?? [];
@@ -483,9 +484,13 @@ export async function getNextBootstrapRollups(
     .filter(([path, units]) => units.every((unit) => unit.summary !== null) && session.fileSummaries[path] === undefined)
     .map(([path]) => path)
     .sort();
-  const files: BootstrapFileRollup[] = pendingPaths.slice(0, Math.max(1, Math.min(25, Math.floor(limit)))).map((path) => {
+  const selectedPaths = pendingPaths.slice(0, Math.max(1, Math.min(25, Math.floor(limit))));
+  const contributions = await withStoredStructuralIndex(root, (structural) =>
+    new Map(selectedPaths.map((path) => [path, structural?.contribution(path) ?? undefined])),
+  );
+  const files: BootstrapFileRollup[] = selectedPaths.map((path) => {
     const units = unitsByPath.get(path) ?? [];
-    const contribution = structural?.contributions[path];
+    const contribution = contributions.get(path);
     return {
       path,
       hash: units[0]?.hash ?? "",

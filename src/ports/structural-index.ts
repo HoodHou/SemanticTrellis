@@ -1,0 +1,236 @@
+import type {
+  FileContribution,
+  StructuralEdge,
+  StructuralReference,
+  StructuralResolutionMetrics,
+  StructuralSymbol,
+  StructuralSymbolKind,
+} from "../domain/structural.js";
+
+export interface StructuralIndexHeader {
+  discoveryMode: "git" | "filesystem";
+  repositoryRevision: string | null;
+  untrackedPaths: string[];
+  extractorFingerprint: string;
+  /** False while a build has stored rows that it has not finished resolving. */
+  complete: boolean;
+}
+
+export interface IndexedFile {
+  path: string;
+  hash: string;
+  sourceSize: number;
+  sourceMtimeMs: number;
+  language: string;
+  extractorVersion: string;
+}
+
+export interface StructuralIndexTotals {
+  files: number;
+  symbols: number;
+  references: number;
+  diagnostics: number;
+  diagnosticFiles: number;
+  edges: number;
+  resolution: StructuralResolutionMetrics;
+}
+
+/** The part of a symbol that attributes a source line to its declaration. */
+export interface SymbolOutline {
+  id: string;
+  name: string;
+  kind: StructuralSymbolKind;
+  startLine: number;
+  endLine: number;
+}
+
+export interface SymbolSearchCandidate {
+  symbol: StructuralSymbol;
+  inDegree: number;
+}
+
+export interface TermFrequencies {
+  /** Number of symbols under the path prefix. */
+  documents: number;
+  /** For each term, how many of those symbols contain it. */
+  frequencies: number[];
+}
+
+/**
+ * Read access to a structural index.
+ *
+ * Every method returns memory proportional to its result, never to the size
+ * of the repository. Multi-row symbol results are ordered by file path and
+ * then by position in the file.
+ */
+export interface StructuralIndexReader {
+  header(): StructuralIndexHeader;
+  totals(): StructuralIndexTotals;
+  /** Runs synchronous reads against one consistent view of the index. */
+  snapshot<T>(read: () => T): T;
+
+  file(path: string): IndexedFile | null;
+  filesByBasename(name: string): IndexedFile[];
+  /** Files in ascending path order, starting after `afterPath`. */
+  filePage(afterPath: string | null, limit: number, pathPrefix?: string | null): IndexedFile[];
+  fileCount(pathPrefix?: string | null): number;
+  /** Distinct repository-relative directories of indexed files, in order. */
+  directoryPage(afterDirectory: string | null, limit: number): string[];
+
+  contribution(path: string): FileContribution | null;
+  symbolsInFile(path: string): StructuralSymbol[];
+  /** The symbols of one file, in file order, without signatures or parents. */
+  symbolOutlines(path: string): SymbolOutline[];
+  /** The symbol for each id that exists; the last declaration wins. */
+  symbolsById(ids: readonly string[]): Map<string, StructuralSymbol>;
+  symbolsWithId(id: string): StructuralSymbol[];
+  /** Every declaration that carries one of the ids. */
+  symbolsWithIds(ids: readonly string[]): StructuralSymbol[];
+  symbolsByQualifiedName(qualifiedName: string): StructuralSymbol[];
+  symbolsByName(name: string): StructuralSymbol[];
+
+  edgesFrom(symbolIds: readonly string[]): StructuralEdge[];
+  edgesTo(symbolIds: readonly string[]): StructuralEdge[];
+  /** Incoming edge counts; ids without incoming edges are absent. */
+  inDegrees(symbolIds: readonly string[]): Map<string, number>;
+
+  /**
+   * Counts lower-cased substring matches over each symbol's name, qualified
+   * name, signature, and path.
+   */
+  termFrequencies(terms: readonly string[], pathPrefix: string | null): TermFrequencies;
+  /**
+   * Streams at least every symbol whose lower-cased name, qualified name,
+   * signature, or path contains one of the needles.
+   */
+  searchCandidates(
+    needles: readonly string[],
+    pathPrefix: string | null,
+    withInDegree: boolean,
+  ): IterableIterator<SymbolSearchCandidate>;
+  /**
+   * Streams the ids of the symbols of the given kinds that
+   * `searchCandidates` does not return for the same needles and prefix.
+   * `testPath` limits the result to files inside or outside a test tree.
+   */
+  unmatchedSymbolIds(
+    needles: readonly string[],
+    kinds: readonly StructuralSymbolKind[],
+    testPath: boolean | null,
+    pathPrefix: string | null,
+  ): IterableIterator<string>;
+}
+
+/**
+ * Symbol lookups used while resolving references. The name lookups never
+ * return file symbols.
+ */
+export interface SymbolLookup {
+  symbolById(id: string): StructuralSymbol | undefined;
+  symbolsByName(name: string): readonly StructuralSymbol[];
+  symbolsByQualifiedName(qualifiedName: string): readonly StructuralSymbol[];
+  /** Symbols whose qualified name is the suffix or ends with a dot and the suffix. */
+  symbolsByQualifiedSuffix(suffix: string): readonly StructuralSymbol[];
+  hasFile(path: string): boolean;
+  fileSymbol(path: string): StructuralSymbol | undefined;
+  headings(path: string): readonly StructuralSymbol[];
+  /** File symbols of the files whose path ends with a slash and one of the suffixes. */
+  fileSymbolsByPathSuffix(suffixes: readonly string[]): StructuralSymbol[];
+}
+
+export interface ResolutionLookupKeys {
+  names: ReadonlySet<string>;
+  qualifiedNames: ReadonlySet<string>;
+  qualifiedSuffixes: ReadonlySet<string>;
+}
+
+/** A lookup that can load the candidates for one file in a few statements. */
+export interface PrimableSymbolLookup extends SymbolLookup {
+  useFileSymbols(symbols: readonly StructuralSymbol[]): void;
+  prime(keys: ResolutionLookupKeys): void;
+}
+
+export interface FileWriteOptions {
+  /** Whether the contribution describes a document instead of code. */
+  document: boolean;
+  /** The cross-layer catalog generation its literal references were built from. */
+  catalogEpoch: number;
+  /**
+   * Record definition names that differ from the stored contribution, so
+   * files that reference them are resolved again.
+   */
+  trackDefinitions: boolean;
+}
+
+export interface DocumentSymbols {
+  path: string;
+  symbols: Array<Pick<StructuralSymbol, "kind" | "name" | "qualifiedName">>;
+}
+
+export interface CatalogState {
+  fingerprint: string | null;
+  epoch: number;
+}
+
+export interface ResolutionInput {
+  symbols: StructuralSymbol[];
+  references: StructuralReference[];
+}
+
+export interface StructuralIndexHeaderUpdate {
+  discoveryMode: "git" | "filesystem";
+  repositoryRevision: string | null;
+  untrackedPaths: string[];
+  extractorFingerprint: string;
+}
+
+/**
+ * Write access used by a structural build. Every method is one complete
+ * transaction, so an interrupted build leaves a consistent index that records
+ * which files still need resolution.
+ */
+export interface StructuralIndexWriter extends StructuralIndexReader {
+  touchFile(path: string, sourceSize: number, sourceMtimeMs: number): void;
+  replaceFile(contribution: FileContribution, options: FileWriteOptions): void;
+  removeFile(path: string, trackDefinitions: boolean): boolean;
+  replaceReferences(
+    path: string,
+    references: readonly StructuralReference[],
+    catalogEpoch: number,
+  ): void;
+  /** Records that these files' literal references match the catalog generation. */
+  markCatalogEpoch(paths: readonly string[], catalogEpoch: number): void;
+
+  documentSymbols(): IterableIterator<DocumentSymbols>;
+  documentFingerprint(): string;
+  catalogState(): CatalogState;
+  /**
+   * Starts a new catalog generation when the fingerprint differs from the
+   * stored one and returns the state that is stored afterwards.
+   */
+  advanceCatalog(fingerprint: string): CatalogState;
+  /** Code files whose literal references predate the catalog generation. */
+  staleCatalogPage(catalogEpoch: number, afterPath: string | null, limit: number): string[];
+
+  /** Marks the files that reference a changed definition name. */
+  markPendingResolutions(): void;
+  pendingResolutionPage(limit: number): string[];
+  resolutionInput(path: string): ResolutionInput | null;
+  /**
+   * Stores one resolved target id, or null, for each reference of the file.
+   * Returns false when the file changed after its references were read; the
+   * file then stays marked.
+   */
+  writeResolution(
+    path: string,
+    targets: readonly (string | null)[],
+    metrics: StructuralResolutionMetrics,
+  ): boolean;
+  symbolLookup(): PrimableSymbolLookup;
+
+  /**
+   * Stores the header and marks the index complete. Returns false when files
+   * still need resolution, which happens when another process wrote rows.
+   */
+  finish(header: StructuralIndexHeaderUpdate): boolean;
+}

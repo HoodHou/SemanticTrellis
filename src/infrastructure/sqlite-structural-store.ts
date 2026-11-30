@@ -1,0 +1,1458 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { basename, dirname, posix } from "node:path";
+import {
+  STRUCTURAL_SCHEMA_VERSION,
+  isLowerCaseTestPath,
+  type FileContribution,
+  type StructuralDiagnostic,
+  type StructuralEdge,
+  type StructuralIndex,
+  type StructuralReference,
+  type StructuralReferenceKind,
+  type StructuralResolutionMetrics,
+  type StructuralSymbol,
+  type StructuralSymbolKind,
+} from "../domain/structural.js";
+import type {
+  CatalogState,
+  DocumentSymbols,
+  FileWriteOptions,
+  IndexedFile,
+  PrimableSymbolLookup,
+  ResolutionInput,
+  StructuralIndexHeader,
+  StructuralIndexHeaderUpdate,
+  StructuralIndexTotals,
+  StructuralIndexWriter,
+  SymbolOutline,
+  SymbolSearchCandidate,
+  TermFrequencies,
+} from "../ports/structural-index.js";
+import { projectLayout } from "./layout.js";
+import { SqliteSymbolLookup } from "./sqlite-symbol-lookup.js";
+import {
+  SQLITE_CORRUPT,
+  SQLITE_NOTADB,
+  openSqliteDatabase,
+  sqliteErrorCode,
+  type SqliteDatabase,
+  type SqliteStatement,
+  type SqliteValue,
+} from "./sqlite.js";
+
+// "STRL": marks the file as a SemanticTrellis structural index.
+const APPLICATION_ID = 0x5354524c;
+const PAGE_CACHE_KIBIBYTES = 64 * 1024;
+const BUSY_TIMEOUT_MS = 5_000;
+const ID_BATCH = 500;
+const KEY_BATCH = 2_000;
+const TERM_BATCH = 40;
+const MAX_INLINE_NEEDLES = 60;
+
+type Row = Record<string, SqliteValue>;
+
+const SCHEMA = `
+CREATE TABLE meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE files (
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  path_lower TEXT NOT NULL,
+  basename TEXT NOT NULL,
+  directory TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  source_size INTEGER NOT NULL,
+  source_mtime_ms REAL NOT NULL,
+  language TEXT NOT NULL,
+  extractor_version TEXT NOT NULL,
+  is_test_path INTEGER NOT NULL,
+  is_document INTEGER NOT NULL,
+  catalog_epoch INTEGER NOT NULL,
+  symbol_count INTEGER NOT NULL,
+  reference_count INTEGER NOT NULL,
+  diagnostic_count INTEGER NOT NULL,
+  resolved_references INTEGER NOT NULL DEFAULT 0,
+  unresolved_references INTEGER NOT NULL DEFAULT 0,
+  ambiguous_references INTEGER NOT NULL DEFAULT 0,
+  unknown_receiver_references INTEGER NOT NULL DEFAULT 0,
+  needs_resolution INTEGER NOT NULL
+);
+CREATE INDEX files_basename ON files(basename);
+CREATE INDEX files_directory ON files(directory);
+CREATE INDEX files_pending ON files(id) WHERE needs_resolution = 1;
+
+CREATE TABLE symbol_ids (
+  id INTEGER PRIMARY KEY,
+  value TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE symbols (
+  id INTEGER PRIMARY KEY,
+  file_id INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL,
+  key INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  qualified_name TEXT NOT NULL,
+  qualified_reversed TEXT,
+  kind TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  start_column INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  end_column INTEGER NOT NULL,
+  signature TEXT NOT NULL,
+  search_text TEXT NOT NULL,
+  parent_key INTEGER,
+  arity_min INTEGER,
+  arity_max INTEGER,
+  partial INTEGER NOT NULL
+);
+CREATE INDEX symbols_file ON symbols(file_id, ordinal);
+CREATE INDEX symbols_key ON symbols(key);
+CREATE INDEX symbols_name ON symbols(name);
+CREATE INDEX symbols_qualified_name ON symbols(qualified_name);
+CREATE INDEX symbols_qualified_reversed ON symbols(qualified_reversed)
+  WHERE qualified_reversed IS NOT NULL;
+
+CREATE TABLE refs (
+  id INTEGER PRIMARY KEY,
+  file_id INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL,
+  ref_id TEXT NOT NULL,
+  owner_prefixed INTEGER NOT NULL,
+  owner_key INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  target_name TEXT NOT NULL,
+  target_qualifier TEXT,
+  argument_count INTEGER,
+  line_number INTEGER NOT NULL,
+  column_number INTEGER NOT NULL,
+  target_key INTEGER
+);
+CREATE INDEX refs_file ON refs(file_id, ordinal);
+CREATE INDEX refs_owner ON refs(owner_key) WHERE target_key IS NOT NULL;
+CREATE INDEX refs_target ON refs(target_key) WHERE target_key IS NOT NULL;
+CREATE INDEX refs_target_name ON refs(target_name, file_id);
+CREATE INDEX refs_imports ON refs(file_id) WHERE kind = 'import';
+
+CREATE TABLE diagnostics (
+  id INTEGER PRIMARY KEY,
+  file_id INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL,
+  code TEXT NOT NULL,
+  message TEXT NOT NULL,
+  line_number INTEGER NOT NULL,
+  column_number INTEGER NOT NULL
+);
+CREATE INDEX diagnostics_file ON diagnostics(file_id, ordinal);
+
+CREATE TABLE pending_names (
+  name TEXT PRIMARY KEY
+) WITHOUT ROWID;
+`;
+
+const SYMBOL_COLUMNS = `
+  i.value AS symbol_id, f.path AS path, s.ordinal AS ordinal, s.name AS name,
+  s.qualified_name AS qualified_name, s.kind AS kind,
+  s.start_line AS start_line, s.start_column AS start_column,
+  s.end_line AS end_line, s.end_column AS end_column,
+  s.signature AS signature, p.value AS parent_id,
+  s.arity_min AS arity_min, s.arity_max AS arity_max, s.partial AS partial`;
+
+const SYMBOL_JOINS = `
+  JOIN files f ON f.id = s.file_id
+  JOIN symbol_ids i ON i.id = s.key
+  LEFT JOIN symbol_ids p ON p.id = s.parent_key`;
+
+const FILE_COLUMNS =
+  "path, hash, source_size, source_mtime_ms, language, extractor_version";
+
+function symbolFromRow(row: Row): StructuralSymbol {
+  return {
+    id: row.symbol_id as string,
+    path: row.path as string,
+    name: row.name as string,
+    qualifiedName: row.qualified_name as string,
+    kind: row.kind as StructuralSymbolKind,
+    span: {
+      startLine: row.start_line as number,
+      startColumn: row.start_column as number,
+      endLine: row.end_line as number,
+      endColumn: row.end_column as number,
+    },
+    signature: row.signature as string,
+    parentId: (row.parent_id ?? null) as string | null,
+    callArity: row.arity_min === null
+      ? null
+      : { min: row.arity_min as number, max: (row.arity_max ?? null) as number | null },
+    partial: row.partial === 1,
+  };
+}
+
+function fileFromRow(row: Row): IndexedFile {
+  return {
+    path: row.path as string,
+    hash: row.hash as string,
+    sourceSize: row.source_size as number,
+    sourceMtimeMs: row.source_mtime_ms as number,
+    language: row.language as string,
+    extractorVersion: row.extractor_version as string,
+  };
+}
+
+/** Orders rows the way a build stores contributions: by path, then by position. */
+function orderedSymbols(rows: Row[]): StructuralSymbol[] {
+  return rows
+    .sort((left, right) =>
+      (left.path as string).localeCompare(right.path as string) ||
+      (left.ordinal as number) - (right.ordinal as number),
+    )
+    .map(symbolFromRow);
+}
+
+function reversed(value: string): string {
+  return Array.from(value).reverse().join("");
+}
+
+function searchText(symbol: StructuralSymbol): string {
+  return `${symbol.name.toLowerCase()}\n${symbol.qualifiedName.toLowerCase()}\n${symbol.signature.toLowerCase()}`;
+}
+
+function* batches<T>(values: readonly T[], size: number): Generator<T[]> {
+  for (let start = 0; start < values.length; start += size) {
+    yield values.slice(start, start + size);
+  }
+}
+
+function emptyResolution(): StructuralResolutionMetrics {
+  return {
+    resolvedReferences: 0,
+    unresolvedReferences: 0,
+    ambiguousReferences: 0,
+    unknownReceiverReferences: 0,
+  };
+}
+
+function definitionNames(
+  symbols: Iterable<{ name: string; kind: string; id: string }>,
+): Map<string, string[]> {
+  const values = new Map<string, string[]>();
+  for (const symbol of symbols) {
+    if (symbol.kind === "file") continue;
+    const definitions = values.get(symbol.name) ?? [];
+    definitions.push(`${symbol.kind}:${symbol.id}`);
+    values.set(symbol.name, definitions);
+  }
+  for (const definitions of values.values()) definitions.sort();
+  return values;
+}
+
+function changedDefinitionNames(
+  before: Map<string, string[]>,
+  after: Map<string, string[]>,
+): string[] {
+  const names = new Set([...before.keys(), ...after.keys()]);
+  return [...names].filter((name) => {
+    const left = before.get(name) ?? [];
+    const right = after.get(name) ?? [];
+    return left.length !== right.length ||
+      left.some((definition, index) => definition !== right[index]);
+  });
+}
+
+interface PrefixClause {
+  sql: string;
+  parameters: string[];
+}
+
+function prefixClause(pathPrefix: string | null | undefined, column = "f.path"): PrefixClause {
+  if (pathPrefix === null || pathPrefix === undefined) return { sql: "", parameters: [] };
+  // "0" is the character after "/", so the range covers exactly the subtree.
+  return {
+    sql: ` AND (${column} = ? OR (${column} >= ? AND ${column} < ?))`,
+    parameters: [pathPrefix, `${pathPrefix}/`, `${pathPrefix}0`],
+  };
+}
+
+/**
+ * The structural index stored in one SQLite database.
+ *
+ * A store is a short-lived session: open it, use it, and close it. No memory
+ * is retained between sessions.
+ */
+export class SqliteStructuralStore implements StructuralIndexWriter {
+  private readonly statements = new Map<string, SqliteStatement>();
+  private transactionDepth = 0;
+  private closed = false;
+
+  constructor(private readonly database: SqliteDatabase) {}
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.statements.clear();
+    this.database.close();
+  }
+
+  private statement(sql: string): SqliteStatement {
+    let prepared = this.statements.get(sql);
+    if (prepared === undefined) {
+      prepared = this.database.prepare(sql);
+      this.statements.set(sql, prepared);
+    }
+    return prepared;
+  }
+
+  private all(sql: string, ...parameters: SqliteValue[]): Row[] {
+    return this.statement(sql).all(...parameters) as Row[];
+  }
+
+  private get(sql: string, ...parameters: SqliteValue[]): Row | undefined {
+    return this.statement(sql).get(...parameters) as Row | undefined;
+  }
+
+  private run(sql: string, ...parameters: SqliteValue[]): number {
+    return Number(this.statement(sql).run(...parameters).lastInsertRowid);
+  }
+
+  private transaction<T>(write: () => T): T {
+    if (this.transactionDepth > 0) return write();
+    this.database.exec("BEGIN IMMEDIATE");
+    this.transactionDepth += 1;
+    try {
+      const result = write();
+      this.database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK");
+      } catch {
+        // The transaction may already be closed by the failed statement.
+      }
+      throw error;
+    } finally {
+      this.transactionDepth -= 1;
+    }
+  }
+
+  snapshot<T>(read: () => T): T {
+    if (this.transactionDepth > 0) return read();
+    this.database.exec("BEGIN");
+    this.transactionDepth += 1;
+    try {
+      return read();
+    } finally {
+      this.transactionDepth -= 1;
+      this.database.exec("COMMIT");
+    }
+  }
+
+  // ---------------------------------------------------------------- metadata
+
+  private meta(key: string): unknown {
+    const row = this.get("SELECT value FROM meta WHERE key = ?", key);
+    return row === undefined ? undefined : JSON.parse(row.value as string) as unknown;
+  }
+
+  private setMeta(key: string, value: unknown): void {
+    this.run(
+      `INSERT INTO meta(key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value
+       WHERE meta.value <> excluded.value`,
+      key,
+      JSON.stringify(value),
+    );
+  }
+
+  private markPending(): void {
+    this.setMeta("build_state", "pending");
+  }
+
+  header(): StructuralIndexHeader {
+    const values = new Map<string, unknown>();
+    for (const row of this.all("SELECT key, value FROM meta")) {
+      values.set(row.key as string, JSON.parse(row.value as string) as unknown);
+    }
+    const untracked = values.get("untracked_paths");
+    return {
+      discoveryMode: values.get("discovery_mode") === "git" ? "git" : "filesystem",
+      repositoryRevision: (values.get("repository_revision") ?? null) as string | null,
+      untrackedPaths: Array.isArray(untracked) ? untracked as string[] : [],
+      extractorFingerprint: (values.get("extractor_fingerprint") ?? "") as string,
+      complete: values.get("build_state") === "complete",
+    };
+  }
+
+  private computeTotals(): StructuralIndexTotals {
+    const row = this.get(
+      `SELECT count(*) AS files,
+              coalesce(sum(symbol_count), 0) AS symbols,
+              coalesce(sum(reference_count), 0) AS reference_rows,
+              coalesce(sum(diagnostic_count), 0) AS diagnostics,
+              coalesce(sum(diagnostic_count > 0), 0) AS diagnostic_files,
+              coalesce(sum(resolved_references), 0) AS resolved,
+              coalesce(sum(unresolved_references), 0) AS unresolved,
+              coalesce(sum(ambiguous_references), 0) AS ambiguous,
+              coalesce(sum(unknown_receiver_references), 0) AS unknown_receiver
+         FROM files`,
+    ) as Row;
+    return {
+      files: row.files as number,
+      symbols: row.symbols as number,
+      references: row.reference_rows as number,
+      diagnostics: row.diagnostics as number,
+      diagnosticFiles: row.diagnostic_files as number,
+      edges: row.resolved as number,
+      resolution: {
+        resolvedReferences: row.resolved as number,
+        unresolvedReferences: row.unresolved as number,
+        ambiguousReferences: row.ambiguous as number,
+        unknownReceiverReferences: row.unknown_receiver as number,
+      },
+    };
+  }
+
+  totals(): StructuralIndexTotals {
+    if (this.meta("build_state") === "complete") {
+      const stored = this.meta("totals");
+      if (typeof stored === "object" && stored !== null) return stored as StructuralIndexTotals;
+    }
+    return this.computeTotals();
+  }
+
+  // ------------------------------------------------------------------- files
+
+  file(path: string): IndexedFile | null {
+    const row = this.get(`SELECT ${FILE_COLUMNS} FROM files WHERE path = ?`, path);
+    return row === undefined ? null : fileFromRow(row);
+  }
+
+  filesByBasename(name: string): IndexedFile[] {
+    return this.all(
+      `SELECT ${FILE_COLUMNS} FROM files WHERE basename = ? ORDER BY path`,
+      name,
+    ).map(fileFromRow);
+  }
+
+  filePage(afterPath: string | null, limit: number, pathPrefix?: string | null): IndexedFile[] {
+    const prefix = prefixClause(pathPrefix, "path");
+    return this.all(
+      `SELECT ${FILE_COLUMNS} FROM files WHERE path > ?${prefix.sql} ORDER BY path LIMIT ?`,
+      afterPath ?? "",
+      ...prefix.parameters,
+      limit,
+    ).map(fileFromRow);
+  }
+
+  fileCount(pathPrefix?: string | null): number {
+    const prefix = prefixClause(pathPrefix, "path");
+    const row = this.get(
+      `SELECT count(*) AS total FROM files WHERE 1 = 1${prefix.sql}`,
+      ...prefix.parameters,
+    ) as Row;
+    return row.total as number;
+  }
+
+  directoryPage(afterDirectory: string | null, limit: number): string[] {
+    return this.all(
+      "SELECT DISTINCT directory FROM files WHERE directory > ? ORDER BY directory LIMIT ?",
+      afterDirectory ?? "",
+      limit,
+    ).map((row) => row.directory as string);
+  }
+
+  private fileId(path: string): number | null {
+    const row = this.get("SELECT id FROM files WHERE path = ?", path);
+    return row === undefined ? null : row.id as number;
+  }
+
+  // ----------------------------------------------------------------- symbols
+
+  private symbolRowsOfFile(fileId: number): Row[] {
+    return this.all(
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS}
+        WHERE s.file_id = ? ORDER BY s.ordinal`,
+      fileId,
+    );
+  }
+
+  private referencesOfFile(fileId: number, path: string): StructuralReference[] {
+    return this.all(
+      `SELECT r.ref_id, r.owner_prefixed, o.value AS owner_id, r.kind, r.target_name,
+              r.target_qualifier, r.argument_count, r.line_number, r.column_number
+         FROM refs r JOIN symbol_ids o ON o.id = r.owner_key
+        WHERE r.file_id = ? ORDER BY r.ordinal`,
+      fileId,
+    ).map((row) => {
+      const owner = row.owner_id as string;
+      return {
+        id: row.owner_prefixed === 1 ? `${owner}${row.ref_id as string}` : row.ref_id as string,
+        path,
+        ownerSymbolId: owner,
+        kind: row.kind as StructuralReferenceKind,
+        targetName: row.target_name as string,
+        targetQualifier: (row.target_qualifier ?? null) as string | null,
+        argumentCount: (row.argument_count ?? null) as number | null,
+        line: row.line_number as number,
+        column: row.column_number as number,
+      };
+    });
+  }
+
+  contribution(path: string): FileContribution | null {
+    return this.snapshot(() => {
+      const row = this.get(`SELECT id, ${FILE_COLUMNS} FROM files WHERE path = ?`, path);
+      if (row === undefined) return null;
+      const fileId = row.id as number;
+      const file = fileFromRow(row);
+      const diagnostics: StructuralDiagnostic[] = this.all(
+        `SELECT code, message, line_number, column_number FROM diagnostics
+          WHERE file_id = ? ORDER BY ordinal`,
+        fileId,
+      ).map((diagnostic) => ({
+        path,
+        code: diagnostic.code as string,
+        message: diagnostic.message as string,
+        line: diagnostic.line_number as number,
+        column: diagnostic.column_number as number,
+      }));
+      return {
+        path,
+        hash: file.hash,
+        sourceSize: file.sourceSize,
+        sourceMtimeMs: file.sourceMtimeMs,
+        language: file.language,
+        extractorVersion: file.extractorVersion,
+        symbols: this.symbolRowsOfFile(fileId).map(symbolFromRow),
+        references: this.referencesOfFile(fileId, path),
+        diagnostics,
+      };
+    });
+  }
+
+  symbolsInFile(path: string): StructuralSymbol[] {
+    const fileId = this.fileId(path);
+    return fileId === null ? [] : this.symbolRowsOfFile(fileId).map(symbolFromRow);
+  }
+
+  symbolOutlines(path: string): SymbolOutline[] {
+    return this.all(
+      `SELECT i.value AS symbol_id, s.name AS name, s.kind AS kind,
+              s.start_line AS start_line, s.end_line AS end_line
+         FROM files f
+         JOIN symbols s ON s.file_id = f.id
+         JOIN symbol_ids i ON i.id = s.key
+        WHERE f.path = ? ORDER BY s.ordinal`,
+      path,
+    ).map((row) => ({
+      id: row.symbol_id as string,
+      name: row.name as string,
+      kind: row.kind as StructuralSymbolKind,
+      startLine: row.start_line as number,
+      endLine: row.end_line as number,
+    }));
+  }
+
+  symbolsById(ids: readonly string[]): Map<string, StructuralSymbol> {
+    const found = new Map<string, StructuralSymbol>();
+    for (const batch of batches([...new Set(ids)], ID_BATCH)) {
+      const rows = this.all(
+        `SELECT ${SYMBOL_COLUMNS}
+           FROM json_each(?) AS wanted
+          CROSS JOIN symbol_ids i ON i.value = wanted.value
+          CROSS JOIN symbols s ON s.key = i.id
+           JOIN files f ON f.id = s.file_id
+           LEFT JOIN symbol_ids p ON p.id = s.parent_key
+          ORDER BY s.id`,
+        JSON.stringify(batch),
+      );
+      for (const row of rows) found.set(row.symbol_id as string, symbolFromRow(row));
+    }
+    return found;
+  }
+
+  symbolsWithIds(ids: readonly string[]): StructuralSymbol[] {
+    const rows: Row[] = [];
+    for (const batch of batches([...new Set(ids)], ID_BATCH)) {
+      rows.push(...this.all(
+        `SELECT ${SYMBOL_COLUMNS}
+           FROM json_each(?) AS wanted
+          CROSS JOIN symbol_ids i ON i.value = wanted.value
+          CROSS JOIN symbols s ON s.key = i.id
+           JOIN files f ON f.id = s.file_id
+           LEFT JOIN symbol_ids p ON p.id = s.parent_key`,
+        JSON.stringify(batch),
+      ));
+    }
+    return orderedSymbols(rows);
+  }
+
+  symbolsWithId(id: string): StructuralSymbol[] {
+    return orderedSymbols(this.all(
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS} WHERE i.value = ?`,
+      id,
+    ));
+  }
+
+  symbolsByQualifiedName(qualifiedName: string): StructuralSymbol[] {
+    return orderedSymbols(this.all(
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS} WHERE s.qualified_name = ?`,
+      qualifiedName,
+    ));
+  }
+
+  symbolsByName(name: string): StructuralSymbol[] {
+    return orderedSymbols(this.all(
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS} WHERE s.name = ?`,
+      name,
+    ));
+  }
+
+  // ------------------------------------------------------------------- edges
+
+  private edges(symbolIds: readonly string[], column: "owner_key" | "target_key"): StructuralEdge[] {
+    const found = new Map<string, StructuralEdge>();
+    for (const batch of batches([...new Set(symbolIds)], ID_BATCH)) {
+      const rows = this.all(
+        `SELECT r.ref_id, r.owner_prefixed, r.kind, o.value AS from_id, t.value AS to_id
+           FROM json_each(?) AS wanted
+          CROSS JOIN symbol_ids w ON w.value = wanted.value
+          CROSS JOIN refs r ON r.${column} = w.id
+           JOIN symbol_ids o ON o.id = r.owner_key
+           JOIN symbol_ids t ON t.id = r.target_key
+          WHERE r.target_key IS NOT NULL`,
+        JSON.stringify(batch),
+      );
+      for (const row of rows) {
+        const from = row.from_id as string;
+        const to = row.to_id as string;
+        const kind = row.kind as StructuralReferenceKind;
+        const referenceId = row.owner_prefixed === 1
+          ? `${from}${row.ref_id as string}`
+          : row.ref_id as string;
+        const id = `${from}|${kind}|${to}|${referenceId}`;
+        found.set(id, { id, from, to, kind, referenceId });
+      }
+    }
+    return [...found.values()];
+  }
+
+  edgesFrom(symbolIds: readonly string[]): StructuralEdge[] {
+    return this.edges(symbolIds, "owner_key");
+  }
+
+  edgesTo(symbolIds: readonly string[]): StructuralEdge[] {
+    return this.edges(symbolIds, "target_key");
+  }
+
+  inDegrees(symbolIds: readonly string[]): Map<string, number> {
+    const degrees = new Map<string, number>();
+    for (const batch of batches([...new Set(symbolIds)], ID_BATCH)) {
+      const rows = this.all(
+        `SELECT wanted.value AS symbol_id,
+                (SELECT count(*) FROM refs r WHERE r.target_key = w.id) AS degree
+           FROM json_each(?) AS wanted
+          CROSS JOIN symbol_ids w ON w.value = wanted.value`,
+        JSON.stringify(batch),
+      );
+      for (const row of rows) {
+        if ((row.degree as number) > 0) degrees.set(row.symbol_id as string, row.degree as number);
+      }
+    }
+    return degrees;
+  }
+
+  // ------------------------------------------------------------------ search
+
+  termFrequencies(terms: readonly string[], pathPrefix: string | null): TermFrequencies {
+    const filePrefix = prefixClause(pathPrefix, "path");
+    const documents = (this.get(
+      `SELECT coalesce(sum(symbol_count), 0) AS total FROM files WHERE 1 = 1${filePrefix.sql}`,
+      ...filePrefix.parameters,
+    ) as Row).total as number;
+    const prefix = prefixClause(pathPrefix);
+    const frequencies: number[] = [];
+    for (const batch of batches([...terms], TERM_BATCH)) {
+      const columns = batch
+        .map((_, index) =>
+          `coalesce(sum(instr(s.search_text, ?) > 0 OR instr(f.path_lower, ?) > 0), 0) AS t${index}`,
+        )
+        .join(", ");
+      const row = this.database.prepare(
+        `SELECT ${columns} FROM symbols s JOIN files f ON f.id = s.file_id
+          WHERE 1 = 1${prefix.sql}`,
+      ).get(...batch.flatMap((term) => [term, term]), ...prefix.parameters) as Row;
+      batch.forEach((_, index) => frequencies.push(row[`t${index}`] as number));
+    }
+    return { documents, frequencies };
+  }
+
+  /**
+   * A predicate that is true when any needle occurs in the symbol's search
+   * text or path. Above the inline limit it matches every row, which keeps the
+   * candidate and unmatched streams complementary.
+   */
+  private needleClause(needles: readonly string[]): { sql: string; parameters: string[] } {
+    if (needles.length === 0) return { sql: "0", parameters: [] };
+    if (needles.length > MAX_INLINE_NEEDLES) return { sql: "1", parameters: [] };
+    return {
+      sql: needles
+        .map(() => "instr(s.search_text, ?) > 0 OR instr(f.path_lower, ?) > 0")
+        .join(" OR "),
+      parameters: needles.flatMap((needle) => [needle, needle]),
+    };
+  }
+
+  *searchCandidates(
+    needles: readonly string[],
+    pathPrefix: string | null,
+    withInDegree: boolean,
+  ): IterableIterator<SymbolSearchCandidate> {
+    const matched = this.needleClause(needles);
+    const prefix = prefixClause(pathPrefix);
+    const degree = withInDegree
+      ? "(SELECT count(*) FROM refs r WHERE r.target_key = s.key)"
+      : "0";
+    const rows = this.database.prepare(
+      `SELECT ${SYMBOL_COLUMNS}, ${degree} AS in_degree
+         FROM symbols s ${SYMBOL_JOINS}
+        WHERE (${matched.sql})${prefix.sql}`,
+    ).iterate(...matched.parameters, ...prefix.parameters) as IterableIterator<Row>;
+    for (const row of rows) {
+      yield { symbol: symbolFromRow(row), inDegree: row.in_degree as number };
+    }
+  }
+
+  *unmatchedSymbolIds(
+    needles: readonly string[],
+    kinds: readonly StructuralSymbolKind[],
+    testPath: boolean | null,
+    pathPrefix: string | null,
+  ): IterableIterator<string> {
+    if (kinds.length === 0) return;
+    const matched = this.needleClause(needles);
+    const prefix = prefixClause(pathPrefix);
+    const test = testPath === null ? "" : " AND f.is_test_path = ?";
+    const rows = this.database.prepare(
+      `SELECT i.value AS symbol_id
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+         JOIN symbol_ids i ON i.id = s.key
+        WHERE s.kind IN (${kinds.map(() => "?").join(", ")})
+          AND NOT (${matched.sql})${test}${prefix.sql}`,
+    ).iterate(
+      ...kinds,
+      ...matched.parameters,
+      ...(testPath === null ? [] : [testPath ? 1 : 0]),
+      ...prefix.parameters,
+    ) as IterableIterator<Row>;
+    for (const row of rows) yield row.symbol_id as string;
+  }
+
+  // ------------------------------------------------------------------ writes
+
+  private internSymbolId(value: string, known?: Map<string, number>): number {
+    const cached = known?.get(value);
+    if (cached !== undefined) return cached;
+    const existing = this.get("SELECT id FROM symbol_ids WHERE value = ?", value);
+    const key = existing === undefined
+      ? this.run("INSERT INTO symbol_ids(value) VALUES (?)", value)
+      : existing.id as number;
+    known?.set(value, key);
+    return key;
+  }
+
+  private storedDefinitions(fileId: number): Map<string, string[]> {
+    return definitionNames(this.all(
+      `SELECT s.name AS name, s.kind AS kind, i.value AS id
+         FROM symbols s JOIN symbol_ids i ON i.id = s.key
+        WHERE s.file_id = ?`,
+      fileId,
+    ).map((row) => ({
+      name: row.name as string,
+      kind: row.kind as string,
+      id: row.id as string,
+    })));
+  }
+
+  private recordPendingNames(names: Iterable<string>): void {
+    for (const name of names) {
+      this.run("INSERT OR IGNORE INTO pending_names(name) VALUES (?)", name);
+    }
+  }
+
+  private insertReferences(
+    fileId: number,
+    path: string,
+    references: readonly StructuralReference[],
+    keys: Map<string, number>,
+  ): void {
+    references.forEach((reference, ordinal) => {
+      if (reference.path !== path) {
+        throw new Error(`Reference ${reference.id} does not belong to ${path}.`);
+      }
+      const prefixed = reference.id.startsWith(reference.ownerSymbolId);
+      this.run(
+        `INSERT INTO refs(
+           file_id, ordinal, ref_id, owner_prefixed, owner_key, kind, target_name,
+           target_qualifier, argument_count, line_number, column_number, target_key
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        fileId,
+        ordinal,
+        prefixed ? reference.id.slice(reference.ownerSymbolId.length) : reference.id,
+        prefixed ? 1 : 0,
+        this.internSymbolId(reference.ownerSymbolId, keys),
+        reference.kind,
+        reference.targetName,
+        reference.targetQualifier,
+        reference.argumentCount,
+        reference.line,
+        reference.column,
+      );
+    });
+  }
+
+  touchFile(path: string, sourceSize: number, sourceMtimeMs: number): void {
+    this.transaction(() => {
+      this.run(
+        "UPDATE files SET source_size = ?, source_mtime_ms = ? WHERE path = ?",
+        sourceSize,
+        sourceMtimeMs,
+        path,
+      );
+    });
+  }
+
+  replaceFile(contribution: FileContribution, options: FileWriteOptions): void {
+    this.transaction(() => {
+      const path = contribution.path;
+      const prior = this.fileId(path);
+      const before = options.trackDefinitions && prior !== null
+        ? this.storedDefinitions(prior)
+        : new Map<string, string[]>();
+      let fileId: number;
+      if (prior === null) {
+        fileId = this.run(
+          `INSERT INTO files(
+             path, path_lower, basename, directory, hash, source_size, source_mtime_ms,
+             language, extractor_version, is_test_path, is_document, catalog_epoch,
+             symbol_count, reference_count, diagnostic_count, needs_resolution
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+          path,
+          path.toLowerCase(),
+          basename(path),
+          posix.dirname(path),
+          contribution.hash,
+          contribution.sourceSize,
+          contribution.sourceMtimeMs,
+          contribution.language,
+          contribution.extractorVersion,
+          isLowerCaseTestPath(path.toLowerCase()) ? 1 : 0,
+          options.document ? 1 : 0,
+          options.catalogEpoch,
+          contribution.symbols.length,
+          contribution.references.length,
+          contribution.diagnostics.length,
+        );
+      } else {
+        fileId = prior;
+        this.run("DELETE FROM symbols WHERE file_id = ?", fileId);
+        this.run("DELETE FROM refs WHERE file_id = ?", fileId);
+        this.run("DELETE FROM diagnostics WHERE file_id = ?", fileId);
+        this.run(
+          `UPDATE files SET hash = ?, source_size = ?, source_mtime_ms = ?, language = ?,
+                  extractor_version = ?, is_document = ?, catalog_epoch = ?,
+                  symbol_count = ?, reference_count = ?, diagnostic_count = ?,
+                  resolved_references = 0, unresolved_references = 0,
+                  ambiguous_references = 0, unknown_receiver_references = 0,
+                  needs_resolution = 1
+            WHERE id = ?`,
+          contribution.hash,
+          contribution.sourceSize,
+          contribution.sourceMtimeMs,
+          contribution.language,
+          contribution.extractorVersion,
+          options.document ? 1 : 0,
+          options.catalogEpoch,
+          contribution.symbols.length,
+          contribution.references.length,
+          contribution.diagnostics.length,
+          fileId,
+        );
+      }
+
+      const keys = new Map<string, number>();
+      contribution.symbols.forEach((symbol, ordinal) => {
+        if (symbol.path !== path) {
+          throw new Error(`Symbol ${symbol.id} does not belong to ${path}.`);
+        }
+        this.run(
+          `INSERT INTO symbols(
+             file_id, ordinal, key, name, qualified_name, qualified_reversed, kind,
+             start_line, start_column, end_line, end_column, signature, search_text,
+             parent_key, arity_min, arity_max, partial
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          fileId,
+          ordinal,
+          this.internSymbolId(symbol.id, keys),
+          symbol.name,
+          symbol.qualifiedName,
+          symbol.kind !== "file" && symbol.qualifiedName.includes(".")
+            ? reversed(symbol.qualifiedName)
+            : null,
+          symbol.kind,
+          symbol.span.startLine,
+          symbol.span.startColumn,
+          symbol.span.endLine,
+          symbol.span.endColumn,
+          symbol.signature,
+          searchText(symbol),
+          symbol.parentId === null ? null : this.internSymbolId(symbol.parentId, keys),
+          symbol.callArity === null ? null : symbol.callArity.min,
+          symbol.callArity === null ? null : symbol.callArity.max,
+          symbol.partial ? 1 : 0,
+        );
+      });
+      this.insertReferences(fileId, path, contribution.references, keys);
+      contribution.diagnostics.forEach((diagnostic, ordinal) => {
+        this.run(
+          `INSERT INTO diagnostics(file_id, ordinal, code, message, line_number, column_number)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          fileId,
+          ordinal,
+          diagnostic.code,
+          diagnostic.message,
+          diagnostic.line,
+          diagnostic.column,
+        );
+      });
+
+      if (options.trackDefinitions) {
+        this.recordPendingNames(
+          changedDefinitionNames(before, definitionNames(contribution.symbols)),
+        );
+        if (prior === null) this.setMeta("imports_pending", true);
+      }
+      this.markPending();
+    });
+  }
+
+  removeFile(path: string, trackDefinitions: boolean): boolean {
+    return this.transaction(() => {
+      const fileId = this.fileId(path);
+      if (fileId === null) return false;
+      if (trackDefinitions) {
+        this.recordPendingNames(this.storedDefinitions(fileId).keys());
+        this.setMeta("imports_pending", true);
+      }
+      this.run("DELETE FROM symbols WHERE file_id = ?", fileId);
+      this.run("DELETE FROM refs WHERE file_id = ?", fileId);
+      this.run("DELETE FROM diagnostics WHERE file_id = ?", fileId);
+      this.run("DELETE FROM files WHERE id = ?", fileId);
+      this.markPending();
+      return true;
+    });
+  }
+
+  replaceReferences(
+    path: string,
+    references: readonly StructuralReference[],
+    catalogEpoch: number,
+  ): void {
+    this.transaction(() => {
+      const fileId = this.fileId(path);
+      if (fileId === null) return;
+      this.run("DELETE FROM refs WHERE file_id = ?", fileId);
+      this.insertReferences(fileId, path, references, new Map());
+      this.run(
+        `UPDATE files SET reference_count = ?, catalog_epoch = ?,
+                resolved_references = 0, unresolved_references = 0,
+                ambiguous_references = 0, unknown_receiver_references = 0,
+                needs_resolution = 1
+          WHERE id = ?`,
+        references.length,
+        catalogEpoch,
+        fileId,
+      );
+      this.markPending();
+    });
+  }
+
+  markCatalogEpoch(paths: readonly string[], catalogEpoch: number): void {
+    if (paths.length === 0) return;
+    this.transaction(() => {
+      for (const path of paths) {
+        this.run("UPDATE files SET catalog_epoch = ? WHERE path = ?", catalogEpoch, path);
+      }
+    });
+  }
+
+  // ----------------------------------------------------------- cross-layer
+
+  *documentSymbols(): IterableIterator<DocumentSymbols> {
+    const documents = this.all("SELECT id, path FROM files WHERE is_document = 1 ORDER BY path");
+    for (const document of documents) {
+      yield {
+        path: document.path as string,
+        symbols: this.all(
+          "SELECT kind, name, qualified_name FROM symbols WHERE file_id = ? ORDER BY ordinal",
+          document.id as number,
+        ).map((row) => ({
+          kind: row.kind as StructuralSymbolKind,
+          name: row.name as string,
+          qualifiedName: row.qualified_name as string,
+        })),
+      };
+    }
+  }
+
+  documentFingerprint(): string {
+    const hash = createHash("sha256");
+    const rows = this.statement(
+      `SELECT s.kind AS kind, f.path AS path, s.qualified_name AS qualified_name
+         FROM symbols s JOIN files f ON f.id = s.file_id
+        WHERE f.is_document = 1
+        ORDER BY s.kind, f.path, s.qualified_name`,
+    ).iterate() as IterableIterator<Row>;
+    for (const row of rows) {
+      for (const part of [row.kind, row.path, row.qualified_name] as string[]) {
+        hash.update(`${part.length}:${part}`);
+      }
+    }
+    return hash.digest("hex");
+  }
+
+  catalogState(): CatalogState {
+    const fingerprint = this.meta("catalog_fingerprint");
+    const epoch = this.meta("catalog_epoch");
+    return {
+      fingerprint: typeof fingerprint === "string" ? fingerprint : null,
+      epoch: typeof epoch === "number" ? epoch : 0,
+    };
+  }
+
+  advanceCatalog(fingerprint: string): CatalogState {
+    return this.transaction(() => {
+      const current = this.catalogState();
+      if (current.fingerprint === fingerprint) return current;
+      // The generation only ever increases, so files stamped by an earlier
+      // catalog are always recognized as stale.
+      const next = { fingerprint, epoch: current.epoch + 1 };
+      this.setMeta("catalog_fingerprint", next.fingerprint);
+      this.setMeta("catalog_epoch", next.epoch);
+      this.markPending();
+      return next;
+    });
+  }
+
+  staleCatalogPage(catalogEpoch: number, afterPath: string | null, limit: number): string[] {
+    return this.all(
+      `SELECT path FROM files
+        WHERE is_document = 0 AND catalog_epoch <> ? AND path > ?
+        ORDER BY path LIMIT ?`,
+      catalogEpoch,
+      afterPath ?? "",
+      limit,
+    ).map((row) => row.path as string);
+  }
+
+  // -------------------------------------------------------------- resolution
+
+  markPendingResolutions(): void {
+    this.transaction(() => {
+      const pending = this.get("SELECT 1 AS found FROM pending_names LIMIT 1") !== undefined;
+      const imports = this.meta("imports_pending") === true;
+      if (!pending && !imports) return;
+      if (pending) {
+        this.run(
+          `UPDATE files SET needs_resolution = 1
+            WHERE needs_resolution = 0 AND id IN (
+              SELECT r.file_id FROM pending_names n
+               CROSS JOIN refs r ON r.target_name = n.name
+            )`,
+        );
+        this.run("DELETE FROM pending_names");
+      }
+      if (imports) {
+        this.run(
+          `UPDATE files SET needs_resolution = 1
+            WHERE needs_resolution = 0
+              AND id IN (SELECT file_id FROM refs WHERE kind = 'import')`,
+        );
+        this.setMeta("imports_pending", false);
+      }
+      this.markPending();
+    });
+  }
+
+  pendingResolutionPage(limit: number): string[] {
+    return this.all(
+      "SELECT path FROM files WHERE needs_resolution = 1 ORDER BY id LIMIT ?",
+      limit,
+    ).map((row) => row.path as string);
+  }
+
+  resolutionInput(path: string): ResolutionInput | null {
+    return this.snapshot(() => {
+      const fileId = this.fileId(path);
+      if (fileId === null) return null;
+      return {
+        symbols: this.symbolRowsOfFile(fileId).map(symbolFromRow),
+        references: this.referencesOfFile(fileId, path),
+      };
+    });
+  }
+
+  writeResolution(
+    path: string,
+    targets: readonly (string | null)[],
+    metrics: StructuralResolutionMetrics,
+  ): boolean {
+    return this.transaction(() => {
+      const fileId = this.fileId(path);
+      if (fileId === null) return false;
+      const rows = this.all(
+        "SELECT id, target_key FROM refs WHERE file_id = ? ORDER BY ordinal",
+        fileId,
+      );
+      // The file was replaced after its references were read; it stays marked.
+      if (rows.length !== targets.length) return false;
+      const keys = new Map<string, number>();
+      rows.forEach((row, index) => {
+        const target = targets[index] ?? null;
+        const key = target === null ? null : this.internSymbolId(target, keys);
+        if (key !== (row.target_key ?? null)) {
+          this.run("UPDATE refs SET target_key = ? WHERE id = ?", key, row.id as number);
+        }
+      });
+      this.run(
+        `UPDATE files SET resolved_references = ?, unresolved_references = ?,
+                ambiguous_references = ?, unknown_receiver_references = ?,
+                needs_resolution = 0
+          WHERE id = ?`,
+        metrics.resolvedReferences,
+        metrics.unresolvedReferences,
+        metrics.ambiguousReferences,
+        metrics.unknownReceiverReferences,
+        fileId,
+      );
+      this.markPending();
+      return true;
+    });
+  }
+
+  symbolLookup(): PrimableSymbolLookup {
+    return new SqliteSymbolLookup(this);
+  }
+
+  finish(header: StructuralIndexHeaderUpdate): boolean {
+    return this.transaction(() => {
+      const unresolved =
+        this.get("SELECT 1 AS found FROM files WHERE needs_resolution = 1 LIMIT 1") !== undefined ||
+        this.get("SELECT 1 AS found FROM pending_names LIMIT 1") !== undefined ||
+        this.meta("imports_pending") === true;
+      if (unresolved) return false;
+      this.setMeta("discovery_mode", header.discoveryMode);
+      this.setMeta("repository_revision", header.repositoryRevision);
+      this.setMeta("untracked_paths", header.untrackedPaths);
+      this.setMeta("extractor_fingerprint", header.extractorFingerprint);
+      this.setMeta("totals", this.computeTotals());
+      this.setMeta("build_state", "complete");
+      return true;
+    });
+  }
+
+  // ------------------------------------------------- resolver lookup support
+
+  lookupByKeys(
+    keys: readonly string[],
+    column: "name" | "qualified_name",
+  ): Map<string, StructuralSymbol[]> {
+    const found = new Map<string, StructuralSymbol[]>();
+    for (const batch of batches(keys, KEY_BATCH)) {
+      const rows = this.all(
+        `SELECT wanted.value AS lookup_key, ${SYMBOL_COLUMNS}
+           FROM json_each(?) AS wanted
+          CROSS JOIN symbols s ON s.${column} = wanted.value
+           JOIN files f ON f.id = s.file_id
+           JOIN symbol_ids i ON i.id = s.key
+           LEFT JOIN symbol_ids p ON p.id = s.parent_key
+          WHERE s.kind <> 'file'`,
+        JSON.stringify(batch),
+      );
+      for (const row of rows) {
+        const key = row.lookup_key as string;
+        const values = found.get(key) ?? [];
+        values.push(symbolFromRow(row));
+        found.set(key, values);
+      }
+    }
+    return found;
+  }
+
+  lookupBySuffixes(suffixes: readonly string[]): Map<string, StructuralSymbol[]> {
+    const found = new Map<string, StructuralSymbol[]>();
+    for (const batch of batches(suffixes, KEY_BATCH)) {
+      const rows = this.all(
+        `SELECT wanted.key AS lookup_position, ${SYMBOL_COLUMNS}
+           FROM json_each(?) AS wanted
+          CROSS JOIN symbols s
+             ON s.qualified_reversed >= wanted.value
+            AND s.qualified_reversed < (wanted.value || '/')
+           JOIN files f ON f.id = s.file_id
+           JOIN symbol_ids i ON i.id = s.key
+           LEFT JOIN symbol_ids p ON p.id = s.parent_key`,
+        JSON.stringify(batch.map(reversed)),
+      );
+      for (const row of rows) {
+        const suffix = batch[row.lookup_position as number];
+        if (suffix === undefined) continue;
+        const symbol = symbolFromRow(row);
+        if (
+          symbol.kind === "file" ||
+          (symbol.qualifiedName !== suffix && !symbol.qualifiedName.endsWith(`.${suffix}`))
+        ) {
+          continue;
+        }
+        const values = found.get(suffix) ?? [];
+        values.push(symbol);
+        found.set(suffix, values);
+      }
+    }
+    return found;
+  }
+
+  lookupFileSymbol(path: string): StructuralSymbol | undefined {
+    const row = this.get(
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS}
+        WHERE f.path = ? AND s.kind = 'file' ORDER BY s.ordinal LIMIT 1`,
+      path,
+    );
+    return row === undefined ? undefined : symbolFromRow(row);
+  }
+
+  lookupHeadings(path: string): StructuralSymbol[] {
+    return this.all(
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS}
+        WHERE f.path = ? AND s.kind = 'heading' ORDER BY s.ordinal`,
+      path,
+    ).map(symbolFromRow);
+  }
+
+  lookupPathsByBasename(name: string): string[] {
+    return this.all("SELECT path FROM files WHERE basename = ? ORDER BY path", name)
+      .map((row) => row.path as string);
+  }
+
+  // --------------------------------------------------------- materialization
+
+  /**
+   * Reads the complete index into memory. Memory grows with the repository;
+   * this exists for tests and for callers that ask for the whole index.
+   */
+  materialize(): StructuralIndex {
+    return this.snapshot(() => {
+      const header = this.header();
+      const contributions: Record<string, FileContribution> = {};
+      const resolutionByFile: Record<string, StructuralResolutionMetrics> = {};
+      // Reference names are source identifiers, so "__proto__" must stay a plain key.
+      const referenceFilesByName = Object.create(null) as Record<string, string[]>;
+      const referenceNamesByFile: Record<string, string[]> = {};
+      const edges: StructuralEdge[] = [];
+      const files = this.all(
+        `SELECT path, resolved_references, unresolved_references, ambiguous_references,
+                unknown_receiver_references
+           FROM files`,
+      ).sort((left, right) => (left.path as string).localeCompare(right.path as string));
+      for (const file of files) {
+        const path = file.path as string;
+        const contribution = this.contribution(path);
+        if (contribution === null) continue;
+        contributions[path] = contribution;
+        resolutionByFile[path] = {
+          resolvedReferences: file.resolved_references as number,
+          unresolvedReferences: file.unresolved_references as number,
+          ambiguousReferences: file.ambiguous_references as number,
+          unknownReceiverReferences: file.unknown_receiver_references as number,
+        };
+        const names = new Set<string>();
+        for (const reference of contribution.references) {
+          names.add(reference.targetName);
+          if (reference.kind === "import") names.add("__imports__");
+        }
+        referenceNamesByFile[path] = [...names].sort();
+        for (const name of referenceNamesByFile[path] ?? []) {
+          const paths = referenceFilesByName[name] ?? [];
+          paths.push(path);
+          referenceFilesByName[name] = paths;
+        }
+        edges.push(...this.edgesFrom([
+          ...new Set(contribution.references.map((reference) => reference.ownerSymbolId)),
+        ]));
+      }
+      for (const name of Object.keys(referenceFilesByName)) {
+        referenceFilesByName[name] = [...(referenceFilesByName[name] ?? [])].sort();
+      }
+      const uniqueEdges = new Map(edges.map((edge) => [edge.id, edge]));
+      return {
+        schemaVersion: STRUCTURAL_SCHEMA_VERSION,
+        discoveryMode: header.discoveryMode,
+        repositoryRevision: header.repositoryRevision,
+        untrackedPaths: header.untrackedPaths,
+        contributions,
+        edges: [...uniqueEdges.values()].sort((left, right) => left.id.localeCompare(right.id)),
+        resolution: Object.values(resolutionByFile).reduce(
+          (total, value) => ({
+            resolvedReferences: total.resolvedReferences + value.resolvedReferences,
+            unresolvedReferences: total.unresolvedReferences + value.unresolvedReferences,
+            ambiguousReferences: total.ambiguousReferences + value.ambiguousReferences,
+            unknownReceiverReferences:
+              total.unknownReceiverReferences + value.unknownReceiverReferences,
+          }),
+          emptyResolution(),
+        ),
+        resolutionByFile,
+        referenceFilesByName,
+        referenceNamesByFile,
+        extractorFingerprint: header.extractorFingerprint,
+      };
+    });
+  }
+}
+
+function configure(database: SqliteDatabase, writable: boolean): void {
+  database.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+  database.exec(`PRAGMA cache_size = -${PAGE_CACHE_KIBIBYTES}`);
+  if (!writable) {
+    database.exec("PRAGMA query_only = ON");
+    return;
+  }
+  try {
+    // Some file systems cannot provide the shared memory the write-ahead log
+    // needs; SQLite then keeps its rollback journal, which is also correct.
+    database.exec("PRAGMA journal_mode = WAL");
+  } catch {
+    // Keep the journal mode SQLite granted.
+  }
+  database.exec("PRAGMA synchronous = NORMAL");
+}
+
+function pragmaNumber(database: SqliteDatabase, name: string): number {
+  const row = database.prepare(`PRAGMA ${name}`).get() as Row | undefined;
+  return (row?.[name] ?? 0) as number;
+}
+
+function isCurrentSchema(database: SqliteDatabase): boolean {
+  return pragmaNumber(database, "application_id") === APPLICATION_ID &&
+    pragmaNumber(database, "user_version") === STRUCTURAL_SCHEMA_VERSION;
+}
+
+function isUnreadable(error: unknown): boolean {
+  const code = sqliteErrorCode(error);
+  return code === SQLITE_CORRUPT || code === SQLITE_NOTADB;
+}
+
+function removeDatabaseFiles(path: string): void {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    rmSync(`${path}${suffix}`, { force: true });
+  }
+}
+
+/** Empties a database of another version and creates the current schema. */
+function initialize(database: SqliteDatabase): void {
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    if (!isCurrentSchema(database)) {
+      const objects = database.prepare(
+        "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+      ).all() as Row[];
+      for (const kind of ["trigger", "view", "table"]) {
+        for (const object of objects) {
+          if (object.type !== kind) continue;
+          database.exec(
+            `DROP ${kind.toUpperCase()} IF EXISTS "${(object.name as string).replace(/"/g, '""')}"`,
+          );
+        }
+      }
+      database.exec(SCHEMA);
+      database.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
+      database.exec(`PRAGMA user_version = ${STRUCTURAL_SCHEMA_VERSION}`);
+    }
+    database.exec("COMMIT");
+  } catch (error) {
+    try {
+      database.exec("ROLLBACK");
+    } catch {
+      // The transaction may already be closed by the failed statement.
+    }
+    throw error;
+  }
+}
+
+/**
+ * Opens the index for reading. Returns null when no index of the current
+ * schema version exists; the caller builds one.
+ */
+export function openStructuralStore(root: string): SqliteStructuralStore | null {
+  const path = projectLayout(root).structuralIndexFile;
+  if (!existsSync(path)) return null;
+  let database: SqliteDatabase | null = null;
+  try {
+    database = openSqliteDatabase(path);
+    configure(database, false);
+    if (isCurrentSchema(database)) return new SqliteStructuralStore(database);
+    database.close();
+    return null;
+  } catch (error) {
+    try {
+      database?.close();
+    } catch {
+      // Nothing more can be released.
+    }
+    if (isUnreadable(error)) return null;
+    throw error;
+  }
+}
+
+/**
+ * Opens the index for a build, creating it when it is missing. A database of
+ * another schema version is emptied in place, an unreadable file is deleted,
+ * and the index files of earlier formats are removed.
+ */
+export function createStructuralStore(root: string): SqliteStructuralStore {
+  const layout = projectLayout(root);
+  const path = layout.structuralIndexFile;
+  mkdirSync(dirname(path), { recursive: true });
+  for (let attempt = 0; ; attempt += 1) {
+    let database: SqliteDatabase | null = null;
+    try {
+      database = openSqliteDatabase(path);
+      configure(database, true);
+      if (!isCurrentSchema(database)) {
+        initialize(database);
+        for (const legacy of layout.legacyStructuralIndexFiles) rmSync(legacy, { force: true });
+      }
+      return new SqliteStructuralStore(database);
+    } catch (error) {
+      try {
+        database?.close();
+      } catch {
+        // Nothing more can be released.
+      }
+      if (attempt > 0 || !isUnreadable(error)) throw error;
+      removeDatabaseFiles(path);
+    }
+  }
+}
+
+/** Deletes the index so the next build starts from an empty database. */
+export function discardStructuralStore(root: string): void {
+  removeDatabaseFiles(projectLayout(root).structuralIndexFile);
+}
+
+export function isUnreadableStructuralStore(error: unknown): boolean {
+  return isUnreadable(error);
+}

@@ -24,6 +24,22 @@ export function digestBytes(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+export interface IncrementalDigest {
+  update(value: string): void;
+  digest(): string;
+}
+
+/** Hashes a sequence of text parts without holding them in one string. */
+export function incrementalDigest(): IncrementalDigest {
+  const hash = createHash("sha256");
+  return {
+    update: (value) => {
+      hash.update(value);
+    },
+    digest: () => hash.digest("hex"),
+  };
+}
+
 export async function digestFile(path: string): Promise<string> {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path)) hash.update(chunk);

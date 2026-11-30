@@ -5,7 +5,6 @@ import type {
   StructuralSymbol,
 } from "../domain/structural.js";
 
-const DOCUMENT_LANGUAGES = new Set(["markdown", "strellis-json"]);
 const CATALOG_KINDS = new Set<StructuralSymbol["kind"]>([
   "heading",
   "sheet",
@@ -33,32 +32,29 @@ const STOP_NAMES = new Set([
   "value",
 ]);
 
+/** Names that uniquely identify one document path or one document symbol. */
+export type CrossLayerCatalog = ReadonlyMap<string, string>;
+
+export interface CatalogDocument {
+  path: string;
+  symbols: Iterable<Pick<StructuralSymbol, "kind" | "name" | "qualifiedName">>;
+}
+
 function addUnique(names: Map<string, Set<string>>, key: string, canonical: string): void {
   const values = names.get(key) ?? new Set<string>();
   values.add(canonical);
   names.set(key, values);
 }
 
-export function crossLayerFingerprint(
-  contributions: Record<string, FileContribution>,
-): string {
-  const parts: string[] = [];
-  for (const contribution of Object.values(contributions)) {
-    if (!DOCUMENT_LANGUAGES.has(contribution.language)) continue;
-    for (const symbol of contribution.symbols) {
-      parts.push(`${symbol.kind}:${symbol.path}:${symbol.qualifiedName}`);
-    }
-  }
-  parts.sort();
-  return parts.join("\n");
-}
-
-function buildCatalog(contributions: Record<string, FileContribution>): Map<string, string> {
+/**
+ * Builds the catalog from the document contributions, one document at a time.
+ * Only unambiguous names are kept.
+ */
+export function buildCrossLayerCatalog(documents: Iterable<CatalogDocument>): CrossLayerCatalog {
   const names = new Map<string, Set<string>>();
-  for (const contribution of Object.values(contributions)) {
-    if (!DOCUMENT_LANGUAGES.has(contribution.language)) continue;
-    addUnique(names, contribution.path, contribution.path);
-    for (const symbol of contribution.symbols) {
+  for (const document of documents) {
+    addUnique(names, document.path, document.path);
+    for (const symbol of document.symbols) {
       if (!CATALOG_KINDS.has(symbol.kind)) continue;
       if (symbol.name.length < 3 || STOP_NAMES.has(symbol.name.toLowerCase())) continue;
       if (symbol.kind === "field" && symbol.name.length < 4) continue;
@@ -78,7 +74,7 @@ function buildCatalog(contributions: Record<string, FileContribution>): Map<stri
   return catalog;
 }
 
-function catalogKey(raw: string, fromPath: string, catalog: Map<string, string>): string | null {
+function catalogKey(raw: string, fromPath: string, catalog: CrossLayerCatalog): string | null {
   const normalized = raw.replace(/\\/g, "/").trim();
   if (normalized.length < 3 || normalized.length > 240 || normalized.includes("${")) return null;
   const candidates = [normalized];
@@ -129,13 +125,14 @@ function sameReferences(left: StructuralReference[], right: StructuralReference[
   return true;
 }
 
-function appendLiterals(
+function literalReferences(
   contribution: FileContribution,
   source: string,
-  catalog: Map<string, string>,
-): FileContribution {
-  const kept = contribution.references.filter((reference) => reference.kind !== "references");
+  catalog: CrossLayerCatalog,
+): StructuralReference[] {
   const additions: StructuralReference[] = [];
+  // Without catalog entries no literal can match, so the scan is skipped.
+  if (catalog.size === 0) return additions;
   const seen = new Set<string>();
   const literal = /(["'`])((?:\\.|(?!\1).){1,240})\1/g;
   const lines = source.split(/\r?\n/);
@@ -162,24 +159,21 @@ function appendLiterals(
       });
     }
   }
-  return { ...contribution, references: [...kept, ...additions] };
+  return additions;
 }
 
-export function attachCrossLayerReferences(
-  contributions: Record<string, FileContribution>,
-  sources: ReadonlyMap<string, string>,
-): { contributions: Record<string, FileContribution>; changedPaths: string[] } {
-  const catalog = buildCatalog(contributions);
-  const next: Record<string, FileContribution> = { ...contributions };
-  const changedPaths: string[] = [];
-  for (const [path, source] of sources) {
-    const contribution = contributions[path];
-    if (contribution === undefined || DOCUMENT_LANGUAGES.has(contribution.language)) continue;
-    const updated = appendLiterals(contribution, source, catalog);
-    if (sameReferences(contribution.references, updated.references)) continue;
-    next[path] = updated;
-    changedPaths.push(path);
-  }
-  changedPaths.sort();
-  return { contributions: next, changedPaths };
+/**
+ * Replaces the literal references of one code contribution with the ones its
+ * source yields against the catalog. Returns the same contribution when its
+ * references do not change.
+ */
+export function withCrossLayerReferences(
+  contribution: FileContribution,
+  source: string,
+  catalog: CrossLayerCatalog,
+): FileContribution {
+  const kept = contribution.references.filter((reference) => reference.kind !== "references");
+  const references = [...kept, ...literalReferences(contribution, source, catalog)];
+  if (sameReferences(contribution.references, references)) return contribution;
+  return { ...contribution, references };
 }

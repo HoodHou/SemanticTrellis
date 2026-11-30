@@ -11,3 +11,11 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 export function yieldToEventLoop(): Promise<void> {
   return nextTurn();
 }
+
+/**
+ * Resolves on the next event-loop turn so a long batch of synchronous work,
+ * such as resolving many files, does not starve other requests.
+ */
+export function yieldBetweenBatches(): Promise<void> {
+  return nextTurn();
+}

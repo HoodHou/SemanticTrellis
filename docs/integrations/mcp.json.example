@@ -3,7 +3,6 @@
     "semantic_trellis": {
       "command": "node",
       "args": [
-        "--max-old-space-size=8192",
         "/absolute/path/to/SemanticTrellis/dist/mcp/stdio.js",
         "/absolute/path/to/the/target-repository"
       ]

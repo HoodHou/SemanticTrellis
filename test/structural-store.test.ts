@@ -1,102 +1,40 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildStructuralIndex,
+  grepStructure,
+  initializeProject,
+} from "../src/application/index.js";
+import {
   STRUCTURAL_SCHEMA_VERSION,
-  type StructuralEdge,
-  type StructuralIndex,
+  type FileContribution,
+  type StructuralReference,
+  type StructuralSymbol,
 } from "../src/domain/structural.js";
 import { projectLayout } from "../src/infrastructure/layout.js";
+import { openSqliteDatabase } from "../src/infrastructure/sqlite.js";
 import {
-  loadStructuralIndex,
-  readStructuralIndexFile,
-  saveStructuralIndex,
-} from "../src/infrastructure/structural-store.js";
+  createStructuralStore,
+  openStructuralStore,
+  type SqliteStructuralStore,
+} from "../src/infrastructure/sqlite-structural-store.js";
+import {
+  resolutionLookupKeys,
+  resolveFileReferences,
+  resolveStructuralGraph,
+} from "../src/structural/resolver.js";
 
+const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
 
 async function temporaryRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "semantic-trellis-store-"));
   temporaryRoots.push(root);
   return root;
-}
-
-function sampleIndex(edgeCount: number): StructuralIndex {
-  const edges: StructuralEdge[] = Array.from({ length: edgeCount }, (_, index) => ({
-    id: `src/main.ts#main->src/helper.ts#helper@${index}`,
-    from: "src/main.ts#main",
-    to: "src/helper.ts#helper",
-    kind: "call",
-    referenceId: `src/main.ts#main:call:helper:${index}`,
-  }));
-  const referenceFilesByName = Object.create(null) as Record<string, string[]>;
-  referenceFilesByName.helper = ["src/main.ts"];
-  referenceFilesByName.__proto__ = ["src/main.ts"];
-  referenceFilesByName.constructor = ["src/helper.ts"];
-  const metrics = {
-    resolvedReferences: 1,
-    unresolvedReferences: 0,
-    ambiguousReferences: 0,
-    unknownReceiverReferences: 0,
-  };
-  return {
-    schemaVersion: STRUCTURAL_SCHEMA_VERSION,
-    discoveryMode: "git",
-    repositoryRevision: "0123456789abcdef0123456789abcdef01234567",
-    untrackedPaths: ["src/helper.ts"],
-    contributions: {
-      "src/helper.ts": {
-        path: "src/helper.ts",
-        hash: "helper-hash",
-        sourceSize: 46,
-        sourceMtimeMs: 1,
-        language: "typescript",
-        extractorVersion: "test",
-        symbols: [{
-          id: "src/helper.ts#helper",
-          path: "src/helper.ts",
-          name: "helper",
-          qualifiedName: "helper",
-          kind: "function",
-          span: { startLine: 1, startColumn: 1, endLine: 1, endColumn: 46 },
-          signature: "function helper(): string // multi\nline \"quoted\" 注释",
-          parentId: "src/helper.ts#file",
-          callArity: { min: 0, max: 0 },
-          partial: false,
-        }],
-        references: [],
-        diagnostics: [],
-      },
-      "src/main.ts": {
-        path: "src/main.ts",
-        hash: "main-hash",
-        sourceSize: 80,
-        sourceMtimeMs: 2,
-        language: "typescript",
-        extractorVersion: "test",
-        symbols: [],
-        references: [{
-          id: "src/main.ts#main:call:helper:0",
-          path: "src/main.ts",
-          ownerSymbolId: "src/main.ts#main",
-          kind: "call",
-          targetName: "helper",
-          targetQualifier: null,
-          argumentCount: 0,
-          line: 2,
-          column: 40,
-        }],
-        diagnostics: [],
-      },
-    },
-    edges,
-    resolution: metrics,
-    resolutionByFile: { "src/main.ts": metrics },
-    referenceFilesByName,
-    referenceNamesByFile: { "src/main.ts": ["__proto__", "helper"] },
-    extractorFingerprint: "fingerprint",
-  };
 }
 
 afterEach(async () => {
@@ -108,73 +46,416 @@ afterEach(async () => {
   })));
 });
 
+function symbol(
+  path: string,
+  kind: StructuralSymbol["kind"],
+  qualifiedName: string,
+  overrides: Partial<StructuralSymbol> = {},
+): StructuralSymbol {
+  const name = qualifiedName.split(".").at(-1) ?? qualifiedName;
+  return {
+    id: kind === "file" ? `${path}#file` : `${path}#${kind}:${qualifiedName}`,
+    path,
+    name: kind === "file" ? path : name,
+    qualifiedName: kind === "file" ? path : qualifiedName,
+    kind,
+    span: { startLine: 1, startColumn: 1, endLine: 9, endColumn: 2 },
+    signature: kind === "file" ? path : `function ${name}()`,
+    parentId: kind === "file" ? null : `${path}#file`,
+    callArity: null,
+    partial: false,
+    ...overrides,
+  };
+}
+
+function reference(
+  owner: StructuralSymbol,
+  kind: StructuralReference["kind"],
+  targetName: string,
+  ordinal: number,
+  overrides: Partial<StructuralReference> = {},
+): StructuralReference {
+  return {
+    id: `${owner.id}#ref:${kind}:${targetName}:${ordinal}`,
+    path: owner.path,
+    ownerSymbolId: owner.id,
+    kind,
+    targetName,
+    targetQualifier: null,
+    argumentCount: 0,
+    line: 2 + ordinal,
+    column: 5,
+    ...overrides,
+  };
+}
+
+function contribution(
+  path: string,
+  symbols: StructuralSymbol[],
+  references: StructuralReference[],
+  overrides: Partial<FileContribution> = {},
+): FileContribution {
+  return {
+    path,
+    hash: `${path}-hash`,
+    sourceSize: 120,
+    sourceMtimeMs: 1_732_950_000_123.456,
+    language: "typescript",
+    extractorVersion: "test",
+    symbols,
+    references,
+    diagnostics: [],
+    ...overrides,
+  };
+}
+
+/** Contributions with the shapes that are easy to lose in a relational store. */
+function sampleContributions(): Record<string, FileContribution> {
+  const helperFile = symbol("src/helper.ts", "file", "");
+  const helper = symbol("src/helper.ts", "function", "helper", {
+    signature: 'function helper(): string // multi\nline "quoted" 注释',
+    callArity: { min: 0, max: 0 },
+  });
+  const variadic = symbol("src/helper.ts", "function", "Tools.join", {
+    callArity: { min: 1, max: null },
+    partial: true,
+  });
+  const mainFile = symbol("src/main.ts", "file", "");
+  const main = symbol("src/main.ts", "function", "main");
+  const duplicateA = symbol("src/main.ts", "variable", "copy", {
+    span: { startLine: 3, startColumn: 1, endLine: 3, endColumn: 9 },
+  });
+  const duplicateB = symbol("src/main.ts", "variable", "copy", {
+    span: { startLine: 7, startColumn: 1, endLine: 7, endColumn: 9 },
+  });
+  return {
+    "src/helper.ts": contribution("src/helper.ts", [helperFile, helper, variadic], []),
+    "src/main.ts": contribution(
+      "src/main.ts",
+      [mainFile, main, duplicateA, duplicateB],
+      [
+        reference(main, "call", "helper", 0),
+        reference(main, "call", "join", 1, { targetQualifier: "Tools.join", argumentCount: 3 }),
+        reference(main, "call", "__proto__", 2),
+        reference(main, "call", "constructor", 3, { argumentCount: null }),
+        reference(main, "import", "./helper.js", 4),
+        // An id that does not start with its owner is stored as it is.
+        reference(main, "call", "missing", 5, { id: "detached-reference-id" }),
+      ],
+      {
+        diagnostics: [{
+          path: "src/main.ts",
+          code: "sample",
+          message: "A sample diagnostic.",
+          line: 4,
+          column: 2,
+        }],
+      },
+    ),
+  };
+}
+
+/** Stores and resolves contributions the way a build does. */
+function storeContributions(
+  store: SqliteStructuralStore,
+  contributions: Record<string, FileContribution>,
+  trackDefinitions = false,
+): string[] {
+  for (const value of Object.values(contributions)) {
+    store.replaceFile(value, { document: false, catalogEpoch: 0, trackDefinitions });
+  }
+  store.markPendingResolutions();
+  const lookup = store.symbolLookup();
+  const resolved: string[] = [];
+  for (const path of store.pendingResolutionPage(100)) {
+    const input = store.resolutionInput(path);
+    if (input === null) continue;
+    lookup.useFileSymbols(input.symbols);
+    lookup.prime(resolutionLookupKeys(lookup, input.references));
+    const resolution = resolveFileReferences(lookup, input.references);
+    store.writeResolution(
+      path,
+      resolution.targets.map((target) => target?.id ?? null),
+      resolution.metrics,
+    );
+    resolved.push(path);
+  }
+  expect(store.finish({
+    discoveryMode: "git",
+    repositoryRevision: "0123456789abcdef0123456789abcdef01234567",
+    untrackedPaths: ["src/helper.ts"],
+    extractorFingerprint: "fingerprint",
+  })).toBe(true);
+  return resolved.sort();
+}
+
+async function repository(): Promise<string> {
+  const root = await temporaryRoot();
+  await mkdir(join(root, "src"));
+  await execFileAsync("git", ["init", "--quiet"], { cwd: root, windowsHide: true });
+  await writeFile(
+    join(root, "src", "helper.ts"),
+    "export function helper(): number { return 1; }\n",
+    "utf8",
+  );
+  await writeFile(
+    join(root, "src", "main.ts"),
+    'import { helper } from "./helper.js";\nexport function main(): number { return helper(); }\n',
+    "utf8",
+  );
+  await initializeProject(root);
+  return root;
+}
+
 describe("structural index store", () => {
-  it("round-trips an index through newline-delimited records", async () => {
+  it("round-trips contributions and resolves them like the in-memory resolver", async () => {
     const root = await temporaryRoot();
-    const index = sampleIndex(3);
-    await saveStructuralIndex(root, index);
+    const contributions = sampleContributions();
+    const expected = resolveStructuralGraph(contributions);
+    const store = createStructuralStore(root);
+    let index;
+    try {
+      storeContributions(store, contributions);
+      index = store.materialize();
+      expect(store.totals()).toMatchObject({
+        files: 2,
+        symbols: 7,
+        references: 6,
+        diagnostics: 1,
+        diagnosticFiles: 1,
+        edges: expected.edges.length,
+        resolution: expected.metrics,
+      });
+      expect(store.contribution("src/main.ts")).toEqual(contributions["src/main.ts"]);
+      expect(store.contribution("src/absent.ts")).toBeNull();
+    } finally {
+      store.close();
+    }
 
-    const loaded = await readStructuralIndexFile(projectLayout(root).structuralIndexFile);
-
-    expect(loaded).toEqual(index);
-    expect(Object.keys(loaded?.referenceFilesByName ?? {}).sort()).toEqual([
+    expect(index.schemaVersion).toBe(STRUCTURAL_SCHEMA_VERSION);
+    expect(index.contributions).toEqual(contributions);
+    expect(expected.edges.length).toBeGreaterThanOrEqual(2);
+    expect(index.edges).toEqual(expected.edges);
+    expect(index.resolution).toEqual(expected.metrics);
+    expect(index.resolutionByFile).toEqual(expected.metricsByFile);
+    expect(index).toMatchObject({
+      discoveryMode: "git",
+      repositoryRevision: "0123456789abcdef0123456789abcdef01234567",
+      untrackedPaths: ["src/helper.ts"],
+      extractorFingerprint: "fingerprint",
+    });
+    // Reference names are source identifiers and must stay plain keys.
+    expect(Object.keys(index.referenceFilesByName).sort()).toEqual([
+      "./helper.js",
+      "__imports__",
       "__proto__",
       "constructor",
       "helper",
+      "join",
+      "missing",
     ]);
-    expect(loaded?.referenceFilesByName.__proto__).toEqual(["src/main.ts"]);
-    expect(await loadStructuralIndex(root)).toBe(index);
+    expect(index.referenceFilesByName.__proto__).toEqual(["src/main.ts"]);
+    expect(index.referenceNamesByFile["src/helper.ts"]).toEqual([]);
   });
 
-  it("splits large collections so no record approaches the string limit", async () => {
+  it("leaves one database file and no connection behind", async () => {
     const root = await temporaryRoot();
-    const index = sampleIndex(30_000);
-    await saveStructuralIndex(root, index);
+    const store = createStructuralStore(root);
+    storeContributions(store, sampleContributions());
+    store.close();
 
-    const path = projectLayout(root).structuralIndexFile;
-    const lines = (await readFile(path, "utf8")).split("\n").filter(Boolean);
-    const edgeRecords = lines.filter((line) => line.startsWith('{"record":"edges"'));
-
-    expect(edgeRecords.length).toBeGreaterThan(1);
-    expect(Math.max(...lines.map((line) => line.length))).toBeLessThan(2 * 1024 * 1024);
-    expect((await readStructuralIndexFile(path))?.edges).toEqual(index.edges);
+    const layout = projectLayout(root);
+    expect(await readdir(layout.localDirectory)).toEqual(["structural-index.sqlite"]);
+    // No handle is held, so the local state can be removed on every platform.
+    await rm(layout.localDirectory, { recursive: true });
+    expect(openStructuralStore(root)).toBeNull();
   });
 
-  it("treats a truncated or foreign document as a missing index", async () => {
+  it("marks only the files that reference a changed definition", async () => {
     const root = await temporaryRoot();
-    await saveStructuralIndex(root, sampleIndex(3));
-    const path = projectLayout(root).structuralIndexFile;
-    const lines = (await readFile(path, "utf8")).split("\n").filter(Boolean);
-
-    await writeFile(path, `${lines.slice(0, -1).join("\n")}\n`, "utf8");
-    expect(await readStructuralIndexFile(path)).toBeNull();
-
-    await writeFile(path, `${lines.slice(0, 2).join("\n")}\n{"record":"edg`, "utf8");
-    expect(await readStructuralIndexFile(path)).toBeNull();
-
-    const olderHeader = lines[0]?.replace(
-      `"schemaVersion":${STRUCTURAL_SCHEMA_VERSION}`,
-      '"schemaVersion":8',
+    const contributions = sampleContributions();
+    const unrelatedFile = symbol("src/unrelated.ts", "file", "");
+    const unrelated = symbol("src/unrelated.ts", "function", "unrelated");
+    contributions["src/unrelated.ts"] = contribution(
+      "src/unrelated.ts",
+      [unrelatedFile, unrelated],
+      [reference(unrelated, "call", "elsewhere", 0)],
     );
-    await writeFile(path, `${[olderHeader, ...lines.slice(1)].join("\n")}\n`, "utf8");
-    expect(await readStructuralIndexFile(path)).toBeNull();
-    expect(await loadStructuralIndex(root)).toBeNull();
+    const store = createStructuralStore(root);
+    try {
+      expect(storeContributions(store, contributions)).toEqual([
+        "src/helper.ts",
+        "src/main.ts",
+        "src/unrelated.ts",
+      ]);
+
+      // A body-only edit keeps every definition, so only the file itself is resolved.
+      const sameDefinitions = { ...contributions["src/helper.ts"]!, hash: "edited" };
+      expect(storeContributions(store, { "src/helper.ts": sameDefinitions }, true)).toEqual([
+        "src/helper.ts",
+      ]);
+
+      // Renaming helper changes a name that src/main.ts references.
+      const helperFile = symbol("src/helper.ts", "file", "");
+      const renamed = contribution(
+        "src/helper.ts",
+        [helperFile, symbol("src/helper.ts", "function", "helperRenamed")],
+        [],
+      );
+      expect(storeContributions(store, { "src/helper.ts": renamed }, true)).toEqual([
+        "src/helper.ts",
+        "src/main.ts",
+      ]);
+      const index = store.materialize();
+      expect(index.edges.some((edge) => edge.to === "src/helper.ts#function:helper")).toBe(false);
+
+      // Removing a file changes the file set, so files with imports are resolved again.
+      expect(store.removeFile("src/unrelated.ts", true)).toBe(true);
+      expect(store.header().complete).toBe(false);
+      store.markPendingResolutions();
+      expect(store.pendingResolutionPage(10)).toEqual(["src/main.ts"]);
+    } finally {
+      store.close();
+    }
   });
 
-  it("ignores the legacy single-document index and removes it on save", async () => {
+  it("removes the index files of earlier formats when the database is created", async () => {
     const root = await temporaryRoot();
     const layout = projectLayout(root);
     await mkdir(layout.localDirectory, { recursive: true });
-    await writeFile(
-      layout.legacyStructuralIndexFile,
-      JSON.stringify({ schemaVersion: 8, discoveryMode: "git", contributions: {}, edges: [] }),
-      "utf8",
-    );
+    for (const legacy of layout.legacyStructuralIndexFiles) {
+      await writeFile(legacy, '{"record":"header","schemaVersion":9}\n', "utf8");
+    }
+    expect(openStructuralStore(root)).toBeNull();
 
-    expect(await loadStructuralIndex(root)).toBeNull();
+    createStructuralStore(root).close();
 
-    await saveStructuralIndex(root, sampleIndex(1));
-    await expect(stat(layout.legacyStructuralIndexFile)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(await loadStructuralIndex(root)).not.toBeNull();
+    for (const legacy of layout.legacyStructuralIndexFiles) {
+      await expect(stat(legacy)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    const store = openStructuralStore(root);
+    expect(store?.header().complete).toBe(false);
+    expect(store?.fileCount()).toBe(0);
+    store?.close();
+  });
+
+  it("empties a database of another schema version in place", async () => {
+    const root = await temporaryRoot();
+    const layout = projectLayout(root);
+    const store = createStructuralStore(root);
+    storeContributions(store, sampleContributions());
+    store.close();
+    const database = openSqliteDatabase(layout.structuralIndexFile);
+    database.exec(`PRAGMA user_version = ${STRUCTURAL_SCHEMA_VERSION - 1}`);
+    database.exec("CREATE TABLE earlier_format (value TEXT)");
+    database.close();
+
+    expect(openStructuralStore(root)).toBeNull();
+
+    const recreated = createStructuralStore(root);
+    try {
+      expect(recreated.fileCount()).toBe(0);
+      expect(recreated.header().complete).toBe(false);
+      expect(recreated.contribution("src/main.ts")).toBeNull();
+    } finally {
+      recreated.close();
+    }
+    const inspected = openSqliteDatabase(layout.structuralIndexFile);
+    const tables = inspected
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'earlier_format'")
+      .all();
+    inspected.close();
+    expect(tables).toEqual([]);
+  });
+
+  it("replaces a file that is not a database", async () => {
+    const root = await temporaryRoot();
+    const layout = projectLayout(root);
+    await mkdir(layout.localDirectory, { recursive: true });
+    await writeFile(layout.structuralIndexFile, "this is not a database ".repeat(200), "utf8");
+
+    expect(openStructuralStore(root)).toBeNull();
+
+    const store = createStructuralStore(root);
+    try {
+      storeContributions(store, sampleContributions());
+      expect(store.header().complete).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rebuilds from the earlier record format through a normal build", async () => {
+    const root = await repository();
+    const layout = projectLayout(root);
+    await mkdir(layout.localDirectory, { recursive: true });
+    await writeFile(layout.legacyStructuralIndexFiles[0]!, '{"record":"header"}\n', "utf8");
+
+    const built = await buildStructuralIndex(root);
+
+    expect(built.metrics.parsedFiles).toBe(2);
+    await expect(stat(layout.legacyStructuralIndexFiles[0]!)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(Object.keys(built.index.contributions)).toEqual(["src/helper.ts", "src/main.ts"]);
+    expect((await buildStructuralIndex(root)).metrics.parsedFiles).toBe(0);
+  });
+
+  it("returns metrics without loading the index until a caller asks for it", async () => {
+    const root = await repository();
+    const built = await buildStructuralIndex(root);
+
+    // Copying or serializing a result must not read the whole index.
+    expect(Object.keys(built)).toEqual(["metrics"]);
+    expect(JSON.stringify(built)).not.toContain("contributions");
+    expect({ ...built }).toEqual({ metrics: built.metrics });
+
+    const index = built.index;
+    expect(Object.keys(index.contributions)).toEqual(["src/helper.ts", "src/main.ts"]);
+    expect(built.index).toBe(index);
+    expect(built.metrics).toMatchObject({
+      symbols: Object.values(index.contributions)
+        .reduce((total, value) => total + value.symbols.length, 0),
+      edges: index.edges.length,
+    });
+  });
+
+  it("matches anchored expressions per line and skips files without the literal", async () => {
+    const root = await repository();
+    await buildStructuralIndex(root);
+
+    // The match starts the second line of its file, not the file itself.
+    const anchored = await grepStructure(root, "^export function main", { fixed: false });
+    expect(anchored).toMatchObject({ totalHits: 1, filesSearched: 2 });
+    expect(anchored.groups[0]?.hits[0]).toMatchObject({ line: 2, column: 1 });
+
+    const insensitive = await grepStructure(root, "EXPORT FUNCTION HELPER", { ignoreCase: true });
+    expect(insensitive.totalHits).toBe(1);
+    expect(insensitive.groups[0]?.path).toBe("src/helper.ts");
+
+    const absent = await grepStructure(root, "no such text");
+    expect(absent).toMatchObject({ totalHits: 0, filesSearched: 2, groups: [] });
+  });
+
+  it("finishes an interrupted build without parsing stored files again", async () => {
+    const root = await repository();
+    const complete = await buildStructuralIndex(root);
+    const helper = complete.index.contributions["src/helper.ts"]!;
+
+    // A build that stops after storing a file leaves the index incomplete.
+    const store = createStructuralStore(root);
+    store.replaceFile(helper, { document: false, catalogEpoch: 1, trackDefinitions: true });
+    expect(store.header().complete).toBe(false);
+    store.close();
+
+    const grep = await grepStructure(root, "helper(", { repairStale: true });
+    expect(grep.totalHits).toBe(2);
+    const reopened = openStructuralStore(root);
+    expect(reopened?.header().complete).toBe(true);
+    reopened?.close();
+
+    const resumed = await buildStructuralIndex(root);
+    expect(resumed.metrics).toMatchObject({ parsedFiles: 0, reusedFiles: 2 });
+    expect(resumed.index.edges).toEqual(complete.index.edges);
   });
 });

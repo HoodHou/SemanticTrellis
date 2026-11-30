@@ -28,6 +28,10 @@ describe("MCP stdio entry point", () => {
       stderr: "pipe",
     });
     const client = new Client({ name: "semantic-trellis-stdio-test", version: "1.0.0" });
+    let stderr = "";
+    transport.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
     await client.connect(transport);
     try {
       const status = await client.callTool({
@@ -46,5 +50,9 @@ describe("MCP stdio entry point", () => {
     } finally {
       await client.close();
     }
+    // The structural index loads the built-in SQLite module; its experimental
+    // notice must not reach the host's log.
+    expect(stderr).toContain("[semantic-trellis] MCP server ready");
+    expect(stderr).not.toContain("ExperimentalWarning");
   });
 });

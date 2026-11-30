@@ -1,14 +1,16 @@
 import { basename } from "node:path";
-import type {
-  StructuralEdge,
-  StructuralIndex,
-  StructuralSymbol,
-  StructuralSymbolSearchHit,
-  StructuralSymbolSuggestion,
-  StructuralTrace,
-  TraceDirection,
+import {
+  isLowerCaseTestPath,
+  type StructuralEdge,
+  type StructuralSymbol,
+  type StructuralSymbolKind,
+  type StructuralSymbolSearchHit,
+  type StructuralSymbolSuggestion,
+  type StructuralTrace,
+  type TraceDirection,
 } from "../domain/structural.js";
-import { symbolsById } from "./resolver.js";
+import { BoundedBest } from "./bounded-best.js";
+import { structuralReader, type StructuralIndexSource } from "./memory-index.js";
 
 const CALLABLE_SEARCH_KINDS = new Set<StructuralSymbol["kind"]>([
   "function",
@@ -30,27 +32,18 @@ const TEST_INTENT_TERMS = new Set([
   "verification",
   "coverage",
 ]);
+const CALLABLE_BONUS = 8;
+const TYPE_BONUS = 4;
+const TEST_PATH_FACTOR = 0.25;
 // Points for the symbol whose comments or body best state the query. One
 // generic identifier term matched in every field scores about 200 and an exact
 // rare identifier about 450, so source evidence outranks the first but not the
 // second.
 const SOURCE_EVIDENCE_WEIGHT = 400;
-
-function allSymbols(index: StructuralIndex): StructuralSymbol[] {
-  return Object.values(index.contributions).flatMap((contribution) => contribution.symbols);
-}
-
-function traceEdges(
-  edges: StructuralEdge[],
-  frontier: Set<string>,
-  direction: TraceDirection,
-): StructuralEdge[] {
-  return edges.filter((edge) => {
-    if (direction === "incoming") return frontier.has(edge.to);
-    if (direction === "outgoing") return frontier.has(edge.from);
-    return frontier.has(edge.from) || frontier.has(edge.to);
-  });
-}
+// The most a symbol can score beyond its source evidence when it contains
+// neither the query nor a term: in-degree, curated provenance, and kind.
+const EVIDENCE_ONLY_BONUS = 12 + 6 + CALLABLE_BONUS;
+const EVIDENCE_BATCH = 200;
 
 function adjacent(edge: StructuralEdge, frontier: Set<string>, direction: TraceDirection): string[] {
   if (direction === "incoming") return frontier.has(edge.to) ? [edge.from] : [];
@@ -61,13 +54,13 @@ function adjacent(edge: StructuralEdge, frontier: Set<string>, direction: TraceD
   return values;
 }
 
-export function resolveSymbolQuery(index: StructuralIndex, query: string): StructuralSymbol[] {
-  const symbols = allSymbols(index);
-  const byId = symbols.filter((symbol) => symbol.id === query);
+export function resolveSymbolQuery(source: StructuralIndexSource, query: string): StructuralSymbol[] {
+  const reader = structuralReader(source);
+  const byId = reader.symbolsWithId(query);
   if (byId.length > 0) return byId;
-  const byQualifiedName = symbols.filter((symbol) => symbol.qualifiedName === query);
+  const byQualifiedName = reader.symbolsByQualifiedName(query);
   if (byQualifiedName.length > 0) return byQualifiedName;
-  return symbols.filter((symbol) => symbol.name === query);
+  return reader.symbolsByName(query);
 }
 
 function normalizedWords(value: string): string[] {
@@ -91,8 +84,12 @@ function normalizedSearchTerm(value: string): string {
   return value;
 }
 
-function suggestionScore(symbol: StructuralSymbol, query: string): number {
-  const normalized = query.trim().toLowerCase();
+/** `normalized` is the trimmed, lower-cased query and `queryWords` its words. */
+function suggestionScore(
+  symbol: StructuralSymbol,
+  normalized: string,
+  queryWords: readonly string[],
+): number {
   const name = symbol.name.toLowerCase();
   const qualifiedName = symbol.qualifiedName.toLowerCase();
   if (name === normalized || qualifiedName === normalized) return 100;
@@ -100,25 +97,146 @@ function suggestionScore(symbol: StructuralSymbol, query: string): number {
   if (qualifiedName.startsWith(normalized) || qualifiedName.endsWith(`.${normalized}`)) return 60;
   if (name.includes(normalized)) return 45;
   if (qualifiedName.includes(normalized)) return 35;
-  const queryWords = normalizedWords(normalized);
   const symbolWords = new Set(normalizedWords(`${symbol.name} ${symbol.qualifiedName}`));
   return queryWords.reduce((score, word) => score + (symbolWords.has(word) ? 8 : 0), 0);
 }
 
 export function suggestStructuralSymbols(
-  index: StructuralIndex,
+  source: StructuralIndexSource,
   query: string,
   limit = 5,
 ): StructuralSymbolSuggestion[] {
-  return allSymbols(index)
-    .map((symbol) => ({ symbol, score: suggestionScore(symbol, query) }))
-    .filter((item) => item.score > 0)
-    .sort((left, right) => right.score - left.score || left.symbol.id.localeCompare(right.symbol.id))
-    .slice(0, Math.max(1, Math.floor(limit)));
+  const reader = structuralReader(source);
+  const normalized = query.trim().toLowerCase();
+  // Every positive suggestion score implies that the query or one of its
+  // words occurs in the symbol's name or qualified name.
+  const queryWords = normalizedWords(normalized);
+  const needles = [...new Set([normalized, ...queryWords])];
+  const best = new BoundedBest<StructuralSymbolSuggestion>(
+    Math.max(1, Math.floor(limit)),
+    (left, right) => right.score - left.score || left.symbol.id.localeCompare(right.symbol.id),
+  );
+  for (const candidate of reader.searchCandidates(needles, null, false)) {
+    const score = suggestionScore(candidate.symbol, normalized, queryWords);
+    if (score > 0) best.offer({ symbol: candidate.symbol, score });
+  }
+  return best.values();
+}
+
+interface SearchContext {
+  normalized: string;
+  queryWords: string[];
+  terms: string[];
+  idf: Map<string, number>;
+  totalQueryWeight: number;
+  testIntent: boolean;
+  curatedByPath: ReadonlyMap<string, readonly string[]>;
+  sourceEvidence: ReadonlyMap<string, number>;
+}
+
+function scoreSymbol(
+  symbol: StructuralSymbol,
+  degree: number,
+  context: SearchContext,
+): StructuralSymbolSearchHit | null {
+  const { normalized, terms, idf, totalQueryWeight, testIntent } = context;
+  const name = symbol.name.toLowerCase();
+  const qualifiedName = symbol.qualifiedName.toLowerCase();
+  const signature = symbol.signature.toLowerCase();
+  const path = symbol.path.toLowerCase();
+  const matchedFields = new Set<string>();
+  const matchedTerms = new Set<string>();
+  let score = suggestionScore(symbol, normalized, context.queryWords);
+  if (name.includes(normalized)) matchedFields.add("name");
+  else if (qualifiedName.includes(normalized)) matchedFields.add("qualifiedName");
+  for (const term of terms) {
+    const weight = idf.get(term) ?? 1;
+    let matched = false;
+    if (name.includes(term)) {
+      score += 14 * weight;
+      matchedFields.add("name");
+      matched = true;
+    }
+    if (qualifiedName.includes(term)) {
+      score += 9 * weight;
+      matchedFields.add("qualifiedName");
+      matched = true;
+    }
+    if (signature.includes(term)) {
+      score += 5 * weight;
+      matchedFields.add("signature");
+      matched = true;
+    }
+    if (path.includes(term)) {
+      score += 3 * weight;
+      matchedFields.add("path");
+      matched = true;
+    }
+    if (matched) matchedTerms.add(term);
+  }
+  if (matchedTerms.size > 0 && totalQueryWeight > 0) {
+    const matchedWeight = [...matchedTerms].reduce(
+      (total, term) => total + (idf.get(term) ?? 1),
+      0,
+    );
+    const coverage = matchedWeight / totalQueryWeight;
+    score += coverage * 20;
+    if (terms.length > 1 && matchedTerms.size === terms.length) score += 12;
+  }
+  const evidence = context.sourceEvidence.get(symbol.id) ?? 0;
+  if (evidence > 0) {
+    score += SOURCE_EVIDENCE_WEIGHT * evidence;
+    matchedFields.add("source");
+  }
+  if (score > 0) score += Math.min(12, Math.log2(degree + 1) * 2);
+  const curatedNodeIds = [...new Set(context.curatedByPath.get(symbol.path) ?? [])].sort();
+  if (curatedNodeIds.length > 0 && score > 0) score += 6;
+  if (CALLABLE_SEARCH_KINDS.has(symbol.kind)) {
+    score += CALLABLE_BONUS;
+  } else if (TYPE_SEARCH_KINDS.has(symbol.kind)) {
+    score += TYPE_BONUS;
+  }
+  if (isLowerCaseTestPath(path) && !testIntent) score *= TEST_PATH_FACTOR;
+  if (score <= 0) return null;
+  return {
+    symbol,
+    score: Number(score.toFixed(3)),
+    matchedFields: [...matchedFields].sort(),
+    inDegree: degree,
+    curatedNodeIds,
+  };
+}
+
+interface KindTier {
+  kinds: StructuralSymbolKind[];
+  testPath: boolean | null;
+  score: number;
+}
+
+/**
+ * A callable or type that matches nothing still scores by its kind. These
+ * tiers list those scores from best to worst, so a search reads a tier only
+ * while it can still change the result.
+ */
+function kindTiers(testIntent: boolean): KindTier[] {
+  const callables = [...CALLABLE_SEARCH_KINDS];
+  const types = [...TYPE_SEARCH_KINDS];
+  if (testIntent) {
+    return [
+      { kinds: callables, testPath: null, score: CALLABLE_BONUS },
+      { kinds: types, testPath: null, score: TYPE_BONUS },
+    ];
+  }
+  return [
+    { kinds: callables, testPath: false, score: CALLABLE_BONUS },
+    { kinds: types, testPath: false, score: TYPE_BONUS },
+    { kinds: callables, testPath: true, score: CALLABLE_BONUS * TEST_PATH_FACTOR },
+    { kinds: types, testPath: true, score: TYPE_BONUS * TEST_PATH_FACTOR },
+  ];
 }
 
 export function searchStructuralSymbols(
-  index: StructuralIndex,
+  source: StructuralIndexSource,
   query: string,
   limit = 20,
   curatedByPath: ReadonlyMap<string, readonly string[]> = new Map(),
@@ -127,121 +245,97 @@ export function searchStructuralSymbols(
 ): StructuralSymbolSearchHit[] {
   const normalized = query.trim().toLowerCase();
   if (!normalized) return [];
-  const terms = [...new Set(
-    normalizedWords(normalized).map(normalizedSearchTerm),
-  )];
+  const reader = structuralReader(source);
+  const queryWords = normalizedWords(normalized);
+  const terms = [...new Set(queryWords.map(normalizedSearchTerm))];
   const prefix = pathPrefix
     ?.replace(/\\/g, "/")
     .replace(/^\.\//, "")
     .replace(/\/+$/, "") || null;
-  const inDegree = new Map<string, number>();
-  for (const edge of index.edges) inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
-  const documents = allSymbols(index)
-    .filter(
-      (symbol) =>
-        prefix === null || symbol.path === prefix || symbol.path.startsWith(`${prefix}/`),
-    )
-    .map((symbol) => ({
-      symbol,
-      name: symbol.name.toLowerCase(),
-      qualifiedName: symbol.qualifiedName.toLowerCase(),
-      signature: symbol.signature.toLowerCase(),
-      path: symbol.path.toLowerCase(),
-    }));
-  const documentFrequency = new Map(
-    terms.map((term) => [
-      term,
-      documents.filter((document) =>
-        document.name.includes(term) ||
-        document.qualifiedName.includes(term) ||
-        document.signature.includes(term) ||
-        document.path.includes(term),
-      ).length,
-    ]),
-  );
-  const idf = new Map(
-    terms.map((term) => [
-      term,
-      Math.log((documents.length + 1) / ((documentFrequency.get(term) ?? 0) + 1)) + 1,
-    ]),
-  );
-  const searchableTerms = terms.filter((term) => (documentFrequency.get(term) ?? 0) > 0);
-  const totalQueryWeight = searchableTerms.reduce(
-    (total, term) => total + (idf.get(term) ?? 1),
-    0,
-  );
-  const testIntent = terms.some((term) => TEST_INTENT_TERMS.has(term));
-  const hits: StructuralSymbolSearchHit[] = [];
-  for (const document of documents) {
-    const { symbol, name, qualifiedName, signature, path } = document;
-    const matchedFields = new Set<string>();
-    const matchedTerms = new Set<string>();
-    let score = suggestionScore(symbol, normalized);
-    if (name.includes(normalized)) matchedFields.add("name");
-    else if (qualifiedName.includes(normalized)) matchedFields.add("qualifiedName");
-    for (const term of terms) {
-      const weight = idf.get(term) ?? 1;
-      let matched = false;
-      if (name.includes(term)) {
-        score += 14 * weight;
-        matchedFields.add("name");
-        matched = true;
+  return reader.snapshot(() => {
+    const statistics = reader.termFrequencies(terms, prefix);
+    const documentFrequency = new Map(
+      terms.map((term, index) => [term, statistics.frequencies[index] ?? 0]),
+    );
+    const idf = new Map(
+      terms.map((term) => [
+        term,
+        Math.log((statistics.documents + 1) / ((documentFrequency.get(term) ?? 0) + 1)) + 1,
+      ]),
+    );
+    const searchableTerms = terms.filter((term) => (documentFrequency.get(term) ?? 0) > 0);
+    const context: SearchContext = {
+      normalized,
+      queryWords,
+      terms,
+      idf,
+      totalQueryWeight: searchableTerms.reduce((total, term) => total + (idf.get(term) ?? 1), 0),
+      testIntent: terms.some((term) => TEST_INTENT_TERMS.has(term)),
+      curatedByPath,
+      sourceEvidence,
+    };
+    const keep = Math.max(1, Math.floor(limit));
+    const best = new BoundedBest<StructuralSymbolSearchHit>(
+      keep,
+      (left, right) => right.score - left.score || left.symbol.id.localeCompare(right.symbol.id),
+    );
+    // A symbol that contains neither the query nor a term scores only by kind.
+    const needles = [...new Set([normalized, ...terms])];
+    const scoredEvidence = new Set<string>();
+    for (const candidate of reader.searchCandidates(needles, prefix, true)) {
+      if (sourceEvidence.has(candidate.symbol.id)) scoredEvidence.add(candidate.symbol.id);
+      const hit = scoreSymbol(candidate.symbol, candidate.inDegree, context);
+      if (hit !== null) best.offer(hit);
+    }
+    // Symbols that only source text matches are not among the candidates.
+    // They are read from the strongest evidence down, until none can still
+    // enter the result.
+    const evidenceOnly = [...sourceEvidence]
+      .filter(([id, evidence]) => evidence > 0 && !scoredEvidence.has(id))
+      .sort((left, right) => right[1] - left[1]);
+    for (let start = 0; start < evidenceOnly.length; start += EVIDENCE_BATCH) {
+      const batch = evidenceOnly.slice(start, start + EVIDENCE_BATCH);
+      const strongest = batch[0]?.[1] ?? 0;
+      const worst = best.worst;
+      if (
+        best.full &&
+        worst !== undefined &&
+        worst.score > SOURCE_EVIDENCE_WEIGHT * strongest + EVIDENCE_ONLY_BONUS + 0.001
+      ) {
+        break;
       }
-      if (qualifiedName.includes(term)) {
-        score += 9 * weight;
-        matchedFields.add("qualifiedName");
-        matched = true;
+      const ids = batch.map(([id]) => id);
+      const degrees = reader.inDegrees(ids);
+      for (const symbol of reader.symbolsWithIds(ids)) {
+        if (prefix !== null && symbol.path !== prefix && !symbol.path.startsWith(`${prefix}/`)) {
+          continue;
+        }
+        const hit = scoreSymbol(symbol, degrees.get(symbol.id) ?? 0, context);
+        if (hit !== null) best.offer(hit);
       }
-      if (signature.includes(term)) {
-        score += 5 * weight;
-        matchedFields.add("signature");
-        matched = true;
+    }
+    for (const tier of kindTiers(context.testIntent)) {
+      const worst = best.worst;
+      if (best.full && worst !== undefined && worst.score > tier.score) break;
+      const firstIds = new BoundedBest<string>(keep, (left, right) => left.localeCompare(right));
+      for (const id of reader.unmatchedSymbolIds(needles, tier.kinds, tier.testPath, prefix)) {
+        // A symbol with source evidence was scored above.
+        if ((sourceEvidence.get(id) ?? 0) > 0) continue;
+        firstIds.offer(id);
       }
-      if (path.includes(term)) {
-        score += 3 * weight;
-        matchedFields.add("path");
-        matched = true;
+      const ids = firstIds.values();
+      if (ids.length === 0) continue;
+      const symbols = reader.symbolsById(ids);
+      const degrees = reader.inDegrees(ids);
+      for (const id of ids) {
+        const symbol = symbols.get(id);
+        if (symbol === undefined) continue;
+        const hit = scoreSymbol(symbol, degrees.get(id) ?? 0, context);
+        if (hit !== null) best.offer(hit);
       }
-      if (matched) matchedTerms.add(term);
     }
-    if (matchedTerms.size > 0 && totalQueryWeight > 0) {
-      const matchedWeight = [...matchedTerms].reduce(
-        (total, term) => total + (idf.get(term) ?? 1),
-        0,
-      );
-      const coverage = matchedWeight / totalQueryWeight;
-      score += coverage * 20;
-      if (terms.length > 1 && matchedTerms.size === terms.length) score += 12;
-    }
-    const evidence = sourceEvidence.get(symbol.id) ?? 0;
-    if (evidence > 0) {
-      score += SOURCE_EVIDENCE_WEIGHT * evidence;
-      matchedFields.add("source");
-    }
-    const degree = inDegree.get(symbol.id) ?? 0;
-    if (score > 0) score += Math.min(12, Math.log2(degree + 1) * 2);
-    const curatedNodeIds = [...new Set(curatedByPath.get(symbol.path) ?? [])].sort();
-    if (curatedNodeIds.length > 0 && score > 0) score += 6;
-    if (CALLABLE_SEARCH_KINDS.has(symbol.kind)) {
-      score += 8;
-    } else if (TYPE_SEARCH_KINDS.has(symbol.kind)) {
-      score += 4;
-    }
-    const testPath = /(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|\.(?:test|spec)\./.test(path);
-    if (testPath && !testIntent) score *= 0.25;
-    if (score > 0) {
-      hits.push({
-        symbol,
-        score: Number(score.toFixed(3)),
-        matchedFields: [...matchedFields].sort(),
-        inDegree: degree,
-        curatedNodeIds,
-      });
-    }
-  }
-  return hits
-    .sort((left, right) => right.score - left.score || left.symbol.id.localeCompare(right.symbol.id))
-    .slice(0, Math.max(1, Math.floor(limit)));
+    return best.values();
+  });
 }
 
 function isTestPath(path: string): boolean {
@@ -261,124 +355,132 @@ function calleeRoleBias(path: string): number {
 }
 
 export function selectCalleeCruxSymbols(
-  index: StructuralIndex,
+  source: StructuralIndexSource,
   hits: readonly StructuralSymbolSearchHit[],
   query: string,
   limit = 2,
 ): StructuralSymbol[] {
+  const reader = structuralReader(source);
   const selected = new Set(hits.map((hit) => hit.symbol.id));
-  const byId = symbolsById(index);
-  const inDegree = new Map<string, number>();
-  const outgoing = new Map<string, StructuralEdge[]>();
-  for (const edge of index.edges) {
-    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
-    if (edge.kind !== "call" && edge.kind !== "invoke" && edge.kind !== "construct") continue;
-    const values = outgoing.get(edge.from) ?? [];
-    values.push(edge);
-    outgoing.set(edge.from, values);
-  }
-  const terms = [...new Set(normalizedWords(query.trim().toLowerCase()).map(normalizedSearchTerm))];
-  const testIntent = terms.some((term) => TEST_INTENT_TERMS.has(term));
-  const ranked: Array<{ symbol: StructuralSymbol; score: number; crossFile: boolean }> = [];
-  const seen = new Set<string>();
-  hits.forEach((hit, hitIndex) => {
-    for (const edge of outgoing.get(hit.symbol.id) ?? []) {
-      const symbol = byId.get(edge.to);
-      if (symbol === undefined || selected.has(symbol.id) || seen.has(symbol.id)) continue;
-      if (symbol.kind === "file") continue;
-      if (!testIntent && (isTestPath(symbol.path) || isSyntheticTestCallback(symbol))) continue;
-      seen.add(symbol.id);
-      const haystack = `${symbol.name} ${symbol.qualifiedName} ${symbol.signature}`.toLowerCase();
-      const overlap = terms.reduce((total, term) => total + (haystack.includes(term) ? 1 : 0), 0);
-      const importance = Math.log2((inDegree.get(symbol.id) ?? 0) + 1);
-      ranked.push({
-        symbol,
-        crossFile: symbol.path !== hit.symbol.path,
-        score: overlap * 10 + importance + calleeRoleBias(symbol.path) + (hits.length - hitIndex),
-      });
+  return reader.snapshot(() => {
+    const outgoing = new Map<string, StructuralEdge[]>();
+    const targetIds = new Set<string>();
+    for (const edge of reader.edgesFrom([...selected])) {
+      if (edge.kind !== "call" && edge.kind !== "invoke" && edge.kind !== "construct") continue;
+      const values = outgoing.get(edge.from) ?? [];
+      values.push(edge);
+      outgoing.set(edge.from, values);
+      targetIds.add(edge.to);
     }
+    const byId = reader.symbolsById([...targetIds]);
+    const inDegree = reader.inDegrees([...targetIds]);
+    const terms = [...new Set(normalizedWords(query.trim().toLowerCase()).map(normalizedSearchTerm))];
+    const testIntent = terms.some((term) => TEST_INTENT_TERMS.has(term));
+    const ranked: Array<{ symbol: StructuralSymbol; score: number; crossFile: boolean }> = [];
+    const seen = new Set<string>();
+    hits.forEach((hit, hitIndex) => {
+      for (const edge of outgoing.get(hit.symbol.id) ?? []) {
+        const symbol = byId.get(edge.to);
+        if (symbol === undefined || selected.has(symbol.id) || seen.has(symbol.id)) continue;
+        if (symbol.kind === "file") continue;
+        if (!testIntent && (isTestPath(symbol.path) || isSyntheticTestCallback(symbol))) continue;
+        seen.add(symbol.id);
+        const haystack = `${symbol.name} ${symbol.qualifiedName} ${symbol.signature}`.toLowerCase();
+        const overlap = terms.reduce((total, term) => total + (haystack.includes(term) ? 1 : 0), 0);
+        const importance = Math.log2((inDegree.get(symbol.id) ?? 0) + 1);
+        ranked.push({
+          symbol,
+          crossFile: symbol.path !== hit.symbol.path,
+          score: overlap * 10 + importance + calleeRoleBias(symbol.path) + (hits.length - hitIndex),
+        });
+      }
+    });
+    const pool = ranked.some((item) => item.crossFile)
+      ? ranked.filter((item) => item.crossFile)
+      : ranked;
+    return pool
+      .sort((left, right) => right.score - left.score || left.symbol.id.localeCompare(right.symbol.id))
+      .slice(0, Math.max(0, Math.floor(limit)))
+      .map((item) => item.symbol);
   });
-  const pool = ranked.some((item) => item.crossFile)
-    ? ranked.filter((item) => item.crossFile)
-    : ranked;
-  return pool
-    .sort((left, right) => right.score - left.score || left.symbol.id.localeCompare(right.symbol.id))
-    .slice(0, Math.max(0, Math.floor(limit)))
-    .map((item) => item.symbol);
 }
 
 export function traceStructuralGraph(
-  index: StructuralIndex,
+  source: StructuralIndexSource,
   query: string,
   direction: TraceDirection = "incoming",
   depth = 1,
 ): StructuralTrace {
-  const focus = resolveSymbolQuery(index, query);
+  const reader = structuralReader(source);
   const safeDepth = Math.max(0, Math.floor(depth));
-  if (focus.length === 0) {
+  return reader.snapshot(() => {
+    const focus = resolveSymbolQuery(reader, query);
+    if (focus.length === 0) {
+      return {
+        query,
+        direction,
+        depth: safeDepth,
+        found: false,
+        focus: [],
+        symbols: [],
+        edges: [],
+        ambiguous: false,
+        suggestions: suggestStructuralSymbols(reader, query),
+      };
+    }
+    const selected = new Set(focus.map((symbol) => symbol.id));
+    const traversed = new Map<string, StructuralEdge>();
+    let frontier = new Set(selected);
+
+    for (let level = 0; level < safeDepth; level += 1) {
+      const next = new Set<string>();
+      const ids = [...frontier];
+      const edges = [
+        ...(direction === "outgoing" ? [] : reader.edgesTo(ids)),
+        ...(direction === "incoming" ? [] : reader.edgesFrom(ids)),
+      ];
+      for (const edge of edges) {
+        traversed.set(edge.id, edge);
+        for (const symbolId of adjacent(edge, frontier, direction)) {
+          if (!selected.has(symbolId)) {
+            selected.add(symbolId);
+            next.add(symbolId);
+          }
+        }
+      }
+      if (next.size === 0) break;
+      frontier = next;
+    }
+
+    const byId = reader.symbolsById([...selected]);
     return {
       query,
       direction,
       depth: safeDepth,
-      found: false,
-      focus: [],
-      symbols: [],
-      edges: [],
-      ambiguous: false,
-      suggestions: suggestStructuralSymbols(index, query),
+      found: true,
+      focus: [...focus].sort((left, right) => left.id.localeCompare(right.id)),
+      symbols: [...selected]
+        .map((id) => byId.get(id))
+        .filter((symbol): symbol is StructuralSymbol => symbol !== undefined)
+        .sort((left, right) => left.id.localeCompare(right.id)),
+      edges: [...traversed.values()].sort((left, right) => left.id.localeCompare(right.id)),
+      ambiguous: focus.length > 1,
+      suggestions: [],
     };
-  }
-  const selected = new Set(focus.map((symbol) => symbol.id));
-  const traversedEdgeIds = new Set<string>();
-  let frontier = new Set(selected);
-
-  for (let level = 0; level < safeDepth; level += 1) {
-    const next = new Set<string>();
-    for (const edge of traceEdges(index.edges, frontier, direction)) {
-      traversedEdgeIds.add(edge.id);
-      for (const symbolId of adjacent(edge, frontier, direction)) {
-        if (!selected.has(symbolId)) {
-          selected.add(symbolId);
-          next.add(symbolId);
-        }
-      }
-    }
-    if (next.size === 0) break;
-    frontier = next;
-  }
-
-  const byId = symbolsById(index);
-  return {
-    query,
-    direction,
-    depth: safeDepth,
-    found: true,
-    focus: [...focus].sort((left, right) => left.id.localeCompare(right.id)),
-    symbols: [...selected]
-      .map((id) => byId.get(id))
-      .filter((symbol): symbol is StructuralSymbol => symbol !== undefined)
-      .sort((left, right) => left.id.localeCompare(right.id)),
-    edges: index.edges
-      .filter((edge) => traversedEdgeIds.has(edge.id))
-      .sort((left, right) => left.id.localeCompare(right.id)),
-    ambiguous: focus.length > 1,
-    suggestions: [],
-  };
+  });
 }
 
-export function symbolsForFile(index: StructuralIndex, fileQuery: string): StructuralSymbol[] {
+export function symbolsForFile(source: StructuralIndexSource, fileQuery: string): StructuralSymbol[] {
+  const reader = structuralReader(source);
   const normalized = fileQuery.replace(/\\/g, "/");
-  const exact = index.contributions[normalized];
-  if (exact !== undefined) return [...exact.symbols];
+  if (reader.file(normalized) !== null) return reader.symbolsInFile(normalized);
 
-  const matches = Object.values(index.contributions).filter(
-    (contribution) => basename(contribution.path) === basename(normalized),
-  );
+  const matches = reader.filesByBasename(basename(normalized));
   if (matches.length === 0) throw new Error(`No indexed file matches ${fileQuery}.`);
   if (matches.length > 1) {
     throw new Error(
       `File name is ambiguous: ${matches.map((match) => match.path).sort().join(", ")}`,
     );
   }
-  return [...(matches[0]?.symbols ?? [])];
+  return reader.symbolsInFile(matches[0]?.path ?? "");
 }

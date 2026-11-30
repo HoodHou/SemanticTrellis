@@ -1,4 +1,5 @@
 import type { StructuralSymbol } from "../domain/structural.js";
+import type { SymbolOutline } from "../ports/structural-index.js";
 
 // Identifiers are matched by name. Text in a script without word boundaries
 // (Chinese, Japanese, Korean) lives in comments, so queries in those scripts
@@ -29,6 +30,20 @@ const CONTAINER_KINDS = new Set<StructuralSymbol["kind"]>([
   "type",
   "enum",
 ]);
+
+/** A symbol given either in full or as the outline a reader returns. */
+export type EvidenceSymbol = Pick<StructuralSymbol, "id" | "kind" | "span"> | SymbolOutline;
+
+function outlineOf(symbol: EvidenceSymbol): SymbolOutline {
+  if (!("span" in symbol)) return symbol;
+  return {
+    id: symbol.id,
+    name: "",
+    kind: symbol.kind,
+    startLine: symbol.span.startLine,
+    endLine: symbol.span.endLine,
+  };
+}
 
 /**
  * Evidence one symbol collected: every matched term, and the terms matched on
@@ -98,21 +113,21 @@ function lineNumberAt(starts: readonly number[], offset: number): number {
   return low + 1;
 }
 
-function contains(outer: StructuralSymbol, inner: StructuralSymbol): boolean {
-  return outer.span.startLine <= inner.span.startLine && outer.span.endLine >= inner.span.endLine;
+function contains(outer: SymbolOutline, inner: SymbolOutline): boolean {
+  return outer.startLine <= inner.startLine && outer.endLine >= inner.endLine;
 }
 
 function innermostSymbol(
-  symbols: readonly StructuralSymbol[],
+  symbols: readonly SymbolOutline[],
   line: number,
-): StructuralSymbol | null {
-  let best: StructuralSymbol | null = null;
+): SymbolOutline | null {
+  let best: SymbolOutline | null = null;
   let bestSize = Number.POSITIVE_INFINITY;
   for (const symbol of symbols) {
-    if (symbol.span.startLine > line || symbol.span.endLine < line) continue;
+    if (symbol.startLine > line || symbol.endLine < line) continue;
     const size = symbol.kind === "file"
       ? Number.MAX_SAFE_INTEGER
-      : symbol.span.endLine - symbol.span.startLine;
+      : symbol.endLine - symbol.startLine;
     if (size < bestSize) {
       best = symbol;
       bestSize = size;
@@ -153,9 +168,12 @@ function termOccurrences(source: string, matcher: SourceTermMatcher): number[] {
  * that sits directly above a declaration, with only comments, blank lines, or
  * annotations between them, belongs to that declaration instead; this is how
  * documentation comments, which precede a symbol's span, reach their symbol.
+ *
+ * The symbols may be given as a function, which is called only when the source
+ * contains a term, so a caller reading from a store skips files without one.
  */
 export function collectTermEvidence(
-  symbols: readonly StructuralSymbol[],
+  fileSymbols: readonly EvidenceSymbol[] | (() => readonly EvidenceSymbol[]),
   source: string,
   matcher: SourceTermMatcher,
   evidence: Map<string, SymbolTermEvidence>,
@@ -163,27 +181,29 @@ export function collectTermEvidence(
   const occurrences = termOccurrences(source, matcher);
   if (occurrences.length === 0) return;
 
+  const symbols = (typeof fileSymbols === "function" ? fileSymbols() : fileSymbols)
+    .map(outlineOf);
   const starts = lineStarts(source);
   const textOf = (line: number): string =>
     source.slice(starts[line - 1] ?? source.length, starts[line] ?? source.length);
   const declarations = symbols
     .filter((symbol) => symbol.kind !== "file")
-    .sort((left, right) => left.span.startLine - right.span.startLine);
+    .sort((left, right) => left.startLine - right.startLine);
 
-  const documentedSymbol = (line: number, container: StructuralSymbol | null): StructuralSymbol | null => {
+  const documentedSymbol = (line: number, container: SymbolOutline | null): SymbolOutline | null => {
     if (container !== null && !CONTAINER_KINDS.has(container.kind)) return null;
     if (!COMMENT_LINE.test(textOf(line))) return null;
     let low = 0;
     let high = declarations.length;
     while (low < high) {
       const middle = (low + high) >> 1;
-      if ((declarations[middle]?.span.startLine ?? 0) > line) high = middle;
+      if ((declarations[middle]?.startLine ?? 0) > line) high = middle;
       else low = middle + 1;
     }
     const next = declarations[low];
-    if (next === undefined || next.span.startLine - line > MAX_LEADING_COMMENT_LINES) return null;
+    if (next === undefined || next.startLine - line > MAX_LEADING_COMMENT_LINES) return null;
     if (container !== null && container.kind !== "file" && !contains(container, next)) return null;
-    for (let between = line + 1; between < next.span.startLine; between += 1) {
+    for (let between = line + 1; between < next.startLine; between += 1) {
       const text = textOf(between);
       if (text.trim() === "" || COMMENT_LINE.test(text) || ANNOTATION_LINE.test(text)) continue;
       return null;
