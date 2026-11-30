@@ -33,8 +33,7 @@ function lineCountOf(source: string): number {
   return lines.at(-1) === "" ? Math.max(1, lines.length - 1) : lines.length;
 }
 
-function lineOf(source: string, needle: string): number {
-  const lines = source.split(/\r?\n/);
+function lineOf(lines: readonly string[], needle: string): number {
   const index = lines.findIndex((line) => line.includes(needle));
   return index >= 0 ? index + 1 : 1;
 }
@@ -158,13 +157,15 @@ export class StrellisJsonLanguageAdapter implements LanguageAdapter {
     const symbols: StructuralSymbol[] = [fileSymbol];
     const source = isRecord(root.source) ? root.source : null;
     const sourcePath = typeof source?.path === "string" ? source.path : null;
+    // Split once: every symbol looks up the first line that names it.
+    const lines = input.source.split(/\r?\n/);
     const artifactName = sourcePath === null ? null : basename(sourcePath);
     const artifact = artifactName === null ? null : this.symbol(
       input.path,
       artifactName,
       artifactName,
       "module",
-      lineOf(input.source, artifactName),
+      lineOf(lines,artifactName),
       fileSymbol.id,
     );
     if (artifact !== null) symbols.push(artifact);
@@ -176,7 +177,7 @@ export class StrellisJsonLanguageAdapter implements LanguageAdapter {
         sheet.name,
         `${parent.qualifiedName}/${sheet.name}`,
         "sheet",
-        lineOf(input.source, sheet.name),
+        lineOf(lines,sheet.name),
         parent.id,
       );
       symbols.push(sheetSymbol);
@@ -187,7 +188,7 @@ export class StrellisJsonLanguageAdapter implements LanguageAdapter {
           field,
           `${sheetSymbol.qualifiedName}/${field}`,
           "field",
-          lineOf(input.source, field),
+          lineOf(lines,field),
           sheetSymbol.id,
         ));
       }
@@ -197,7 +198,7 @@ export class StrellisJsonLanguageAdapter implements LanguageAdapter {
           id,
           `${sheetSymbol.qualifiedName}/${id}`,
           "variable",
-          lineOf(input.source, id),
+          lineOf(lines,id),
           sheetSymbol.id,
         ));
       }
