@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.10.6 - 2026-11-30
+
+### Fixed
+
+- Structural builds yield to the event loop after each parsed file, so native
+  parser memory is released during a build instead of accumulating until it
+  ends. A build no longer blocks other MCP requests.
+- Overlapping calls that find the index stale run one build instead of one
+  build per call, and no longer race while replacing the index file.
+- The verified source cache is bounded to 64 million characters with
+  least-recently-used eviction and drops entries for missing files.
+
+### Changed
+
+- The disposable structural index is stored as newline-delimited records in
+  `structural-index.jsonl`, written and read as a stream. Its size is no longer
+  capped by the maximum string length. Structural cache schema is version 9;
+  older local indexes are discarded and rebuilt, and the legacy
+  `structural-index.json` is removed on the first save.
+- Host configuration examples start the server with
+  `--max-old-space-size=8192`, raising the Node.js heap limit from about 4 GB
+  to 8 GB for large repositories.
+
 ## 0.10.5 - 2026-10-16
 
 ### Added

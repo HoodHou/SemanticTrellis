@@ -46,9 +46,13 @@ that field existed are read with a null delta. Entries selected
 by `mark-reviewed` participate in the curation validation token so a newer delta
 for the same path cannot be cleared by an older approval.
 
-### `.semantic-trellis/local/structural-index.json`
+### `.semantic-trellis/local/structural-index.jsonl`
 
-Disposable per-file structural contributions and their resolved edges. Each
+Disposable per-file structural contributions and their resolved edges, stored
+as newline-delimited JSON records: one header, one record per contribution,
+bounded batches for edges and lookup maps, and one end record with the
+contribution and edge counts. Both the writer and the reader stream records,
+so the document size is not limited by the maximum string length. Each
 contribution is keyed by repository-relative path, source hash, language, and
 extractor version and contains symbols, unresolved references, and parser
 diagnostics. Callable symbols include accepted argument ranges, references
@@ -59,9 +63,12 @@ metrics, and target-name reverse references for incremental edge repair. An
 unchanged file reuses its contribution without parsing. A clean Git tree whose
 revision matches the index skips the repository scan. Repeated reads compare indexed file and directory timestamps and skip Git
 status when that stamp is unchanged. The current structural
-cache schema is version 8; older local indexes are discarded and rebuilt.
+cache schema is version 9; older local indexes are discarded and rebuilt.
 Version 8 adds heading, table, and sheet symbols plus `references` edges for
-Markdown links and code-to-document or code-to-projection mentions. Each index
+Markdown links and code-to-document or code-to-projection mentions. Version 9
+replaces the single JSON document `structural-index.json` with the record
+format above; the legacy file is removed on the first save, and an index
+without a matching end record is rebuilt. Each index
 also stores an extractor fingerprint; a missing or different fingerprint forces
 one rebuild.
 

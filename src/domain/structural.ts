@@ -1,4 +1,4 @@
-export const STRUCTURAL_SCHEMA_VERSION = 8 as const;
+export const STRUCTURAL_SCHEMA_VERSION = 9 as const;
 
 export const STRUCTURAL_SYMBOL_KINDS = [
   "file",

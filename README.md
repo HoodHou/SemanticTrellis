@@ -167,7 +167,7 @@ When SemanticTrellis initializes a target repository, it creates:
   local/
     snapshot.json     Disposable repository fingerprint
     review-queue.json Pending local review work
-    structural-index.json Disposable per-file symbols and references
+    structural-index.jsonl Disposable per-file symbols and references
     agent-bootstrap.json Resumable AI-review checkpoints and coverage
     projection-index.json Disposable unsupported hashes and projection status
 ```

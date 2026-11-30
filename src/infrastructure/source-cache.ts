@@ -10,7 +10,60 @@ interface CachedSource {
   source: string;
 }
 
+export const DEFAULT_SOURCE_CACHE_CHARACTERS = 64 * 1024 * 1024;
+
+export interface SourceCacheUsage {
+  entries: number;
+  characters: number;
+  maxCharacters: number;
+}
+
+// Insertion order is recency order: the first key is the least recently used.
 const sourceCache = new Map<string, CachedSource>();
+let cachedCharacters = 0;
+let maxCachedCharacters = DEFAULT_SOURCE_CACHE_CHARACTERS;
+
+function forget(absolutePath: string): void {
+  const cached = sourceCache.get(absolutePath);
+  if (cached === undefined) return;
+  sourceCache.delete(absolutePath);
+  cachedCharacters -= cached.source.length;
+}
+
+function evictToLimit(): void {
+  for (const [absolutePath, cached] of sourceCache) {
+    if (cachedCharacters <= maxCachedCharacters) return;
+    sourceCache.delete(absolutePath);
+    cachedCharacters -= cached.source.length;
+  }
+}
+
+function remember(absolutePath: string, entry: CachedSource): void {
+  forget(absolutePath);
+  if (entry.source.length > maxCachedCharacters) return;
+  sourceCache.set(absolutePath, entry);
+  cachedCharacters += entry.source.length;
+  evictToLimit();
+}
+
+export function sourceCacheUsage(): SourceCacheUsage {
+  return {
+    entries: sourceCache.size,
+    characters: cachedCharacters,
+    maxCharacters: maxCachedCharacters,
+  };
+}
+
+/** Sets the cache budget in characters and evicts down to it immediately. */
+export function setSourceCacheLimit(maxCharacters: number): void {
+  maxCachedCharacters = Math.max(0, Math.floor(maxCharacters));
+  evictToLimit();
+}
+
+export function clearSourceCache(): void {
+  sourceCache.clear();
+  cachedCharacters = 0;
+}
 
 export class SourceHashMismatchError extends Error {
   readonly path: string;
@@ -32,24 +85,32 @@ export async function readVerifiedSource(
   expectedHash: string,
 ): Promise<string> {
   const absolutePath = resolve(root, path);
-  const fileStat = await stat(absolutePath);
+  let fileStat;
+  try {
+    fileStat = await stat(absolutePath);
+  } catch (error) {
+    forget(absolutePath);
+    throw error;
+  }
   const cached = sourceCache.get(absolutePath);
   if (
     cached?.hash === expectedHash &&
     cached.size === fileStat.size &&
     cached.mtimeMs === fileStat.mtimeMs
   ) {
+    sourceCache.delete(absolutePath);
+    sourceCache.set(absolutePath, cached);
     return cached.source;
   }
 
   const bytes = await readFile(absolutePath);
   const actualHash = digestBytes(bytes);
   if (actualHash !== expectedHash) {
-    sourceCache.delete(absolutePath);
+    forget(absolutePath);
     throw new SourceHashMismatchError(path, expectedHash, actualHash);
   }
   const source = decodeSourceText(bytes, path);
-  sourceCache.set(absolutePath, {
+  remember(absolutePath, {
     hash: actualHash,
     size: fileStat.size,
     mtimeMs: fileStat.mtimeMs,
@@ -66,5 +127,5 @@ export function rememberVerifiedSource(
   mtimeMs: number,
   source: string,
 ): void {
-  sourceCache.set(resolve(root, path), { hash, size, mtimeMs, source });
+  remember(resolve(root, path), { hash, size, mtimeMs, source });
 }

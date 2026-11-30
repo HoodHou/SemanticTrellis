@@ -11,6 +11,7 @@ export interface ProjectLayout {
   snapshotFile: string;
   reviewQueueFile: string;
   structuralIndexFile: string;
+  legacyStructuralIndexFile: string;
   agentBootstrapFile: string;
   projectionIndexFile: string;
 }
@@ -27,7 +28,8 @@ export function projectLayout(root: string): ProjectLayout {
     localDirectory,
     snapshotFile: join(localDirectory, "snapshot.json"),
     reviewQueueFile: join(localDirectory, "review-queue.json"),
-    structuralIndexFile: join(localDirectory, "structural-index.json"),
+    structuralIndexFile: join(localDirectory, "structural-index.jsonl"),
+    legacyStructuralIndexFile: join(localDirectory, "structural-index.json"),
     agentBootstrapFile: join(localDirectory, "agent-bootstrap.json"),
     projectionIndexFile: join(localDirectory, "projection-index.json"),
   };
