@@ -70,9 +70,15 @@ compared before propagation, so implementation-only edits stay within their
 owning file. Only changed and affected files are re-resolved; an unchanged
 refresh skips edge resolution and index persistence entirely.
 
+A refresh yields to the event loop after each parsed file so native parser
+memory is released during the build, and one refresh runs at a time per
+repository. Overlapping callers wait for the running refresh and then reuse its
+result instead of parsing the same files again.
+
 Read queries use the cached in-process index, probe Git deltas or source stats,
 and repair stale contributions once before retrying. Source reads are verified
-and cached by content hash, with byte-order-mark-aware decoding. Natural-language
+and cached by content hash within a bounded least-recently-used budget, with
+byte-order-mark-aware decoding. Natural-language
 `ask` retrieval combines ranked symbols, bounded verified source bodies, up to
 two direct callee cruxes, and the best matching curated-node summaries in one
 call. Symbol search and curated-graph search both weight split terms by inverse

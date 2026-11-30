@@ -7,6 +7,7 @@ import {
   type StructuralBuildResult,
   type StructuralIndex,
 } from "../domain/structural.js";
+import { yieldToEventLoop } from "../infrastructure/event-loop.js";
 import { loadConfig, loadSnapshot } from "../infrastructure/project-store.js";
 import { readGitRepositoryState } from "../infrastructure/repository-state.js";
 import { scanRepositoryDetailed } from "../infrastructure/repository-scanner.js";
@@ -307,9 +308,29 @@ async function hasStaleContribution(root: string, index: StructuralIndex): Promi
   return stale;
 }
 
-export async function buildStructuralIndex(root: string): Promise<StructuralBuildResult> {
-  const started = performance.now();
+const buildQueues = new Map<string, Promise<void>>();
+
+/**
+ * Refreshes the structural index, one build at a time per repository root.
+ *
+ * Overlapping callers wait for the running build and then take the fresh-index
+ * fast path, so a burst of stale reads scans, parses, and persists the
+ * repository once instead of once per caller.
+ */
+export function buildStructuralIndex(root: string): Promise<StructuralBuildResult> {
   const absoluteRoot = resolve(root);
+  const queued = buildQueues.get(absoluteRoot) ?? Promise.resolve();
+  const result = queued.then(() => runStructuralBuild(absoluteRoot));
+  const settled = result.then(() => undefined, () => undefined);
+  buildQueues.set(absoluteRoot, settled);
+  void settled.then(() => {
+    if (buildQueues.get(absoluteRoot) === settled) buildQueues.delete(absoluteRoot);
+  });
+  return result;
+}
+
+async function runStructuralBuild(absoluteRoot: string): Promise<StructuralBuildResult> {
+  const started = performance.now();
   const previous = await loadStructuralIndex(absoluteRoot);
   if (previous !== null && !await hasStaleContribution(absoluteRoot, previous)) {
     return cachedStructuralResult(previous, started);
@@ -398,6 +419,8 @@ export async function buildStructuralIndex(root: string): Promise<StructuralBuil
     );
     parsedFiles += 1;
     changedPaths.add(file.path);
+    // Parser trees are native memory released only between event-loop turns.
+    await yieldToEventLoop();
   }
 
   const previousPaths = new Set(Object.keys(previous?.contributions ?? {}));
