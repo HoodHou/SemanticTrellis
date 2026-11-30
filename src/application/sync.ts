@@ -1,8 +1,8 @@
 import { createReviewItems, meaningfulReviewCount, mergeReviewQueue } from "../domain/review.js";
+import type { ReviewStructure } from "../domain/review.js";
 import { createSnapshot, diffSnapshots } from "../domain/snapshot.js";
 import type { FileChangeKind } from "../domain/model.js";
 import { scanRepository } from "../infrastructure/repository-scanner.js";
-import { loadStructuralIndex } from "../infrastructure/structural-store.js";
 import {
   loadConfig,
   loadGraph,
@@ -11,7 +11,8 @@ import {
   saveReviewQueue,
   saveSnapshot,
 } from "../infrastructure/project-store.js";
-import { buildStructuralIndex } from "./structure.js";
+import { collectReviewStructure } from "../structural/review-structure.js";
+import { buildStructuralIndex, withStoredStructuralIndex } from "./structure.js";
 
 export interface SyncResult {
   files: number;
@@ -19,6 +20,13 @@ export interface SyncResult {
   byKind: Record<FileChangeKind, number>;
   pendingReviews: number;
   fullAuditRecommended: boolean;
+}
+
+/** The stored structural facts of the changed paths, or null without an index. */
+function storedReviewStructure(root: string, paths: string[]): Promise<ReviewStructure | null> {
+  return withStoredStructuralIndex(root, (index) =>
+    index === null || !index.header().complete ? null : collectReviewStructure(index, paths),
+  );
 }
 
 export async function syncProject(root: string): Promise<SyncResult> {
@@ -29,14 +37,20 @@ export async function syncProject(root: string): Promise<SyncResult> {
 
   const config = await loadConfig(root);
   const graph = await loadGraph(root);
-  const previousStructure = await loadStructuralIndex(root);
   const current = createSnapshot(await scanRepository(root, config.source, {
     previousFiles: previous.files,
   }));
   const changes = diffSnapshots(previous, current);
+  const changedPaths = changes.map((change) => change.path);
+  // The build replaces the stored rows of changed files, so their previous
+  // structure is read before it runs.
+  const previousStructure = changes.length === 0
+    ? null
+    : await storedReviewStructure(root, changedPaths);
+  if (changes.length > 0) await buildStructuralIndex(root);
   const nextStructure = changes.length === 0
-    ? previousStructure
-    : (await buildStructuralIndex(root)).index;
+    ? null
+    : await storedReviewStructure(root, changedPaths);
   const currentQueue = await loadReviewQueue(root);
   const incoming = createReviewItems(changes, graph, previousStructure, nextStructure);
   const queue = mergeReviewQueue(currentQueue, incoming);

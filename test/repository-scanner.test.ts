@@ -75,6 +75,36 @@ describe("repository scanner", () => {
     expect(forced.files[0]?.hash).not.toBe(first.files[0]?.hash);
   });
 
+  it("asks the previous-file lookup before the previous-file list", async () => {
+    const root = await mkdtemp(join(tmpdir(), "semantic-trellis-lookup-scan-"));
+    temporaryRoots.push(root);
+    await mkdir(join(root, "src"));
+    await execFileAsync("git", ["init", "--quiet"], { cwd: root, windowsHide: true });
+    await writeFile(join(root, "src", "stored.ts"), "export const stored = 1;\n", "utf8");
+    await writeFile(join(root, "src", "listed.ts"), "export const listed = 1;\n", "utf8");
+    const policy = createDefaultConfig("fixture").source;
+    const first = await scanRepositoryDetailed(root, policy);
+    const stored = first.files.find((file) => file.path === "src/stored.ts")!;
+    const listed = first.files.find((file) => file.path === "src/listed.ts")!;
+
+    const asked: string[] = [];
+    const scan = await scanRepositoryDetailed(root, policy, {
+      previousFile: (path) => {
+        asked.push(path);
+        return path === stored.path ? { ...stored, hash: "from-lookup" } : undefined;
+      },
+      previousFiles: [
+        { ...stored, hash: "from-list" },
+        { ...listed, hash: "from-list" },
+      ],
+    });
+
+    expect(asked.sort()).toEqual(["src/listed.ts", "src/stored.ts"]);
+    expect(scan.files.find((file) => file.path === stored.path)?.hash).toBe("from-lookup");
+    expect(scan.files.find((file) => file.path === listed.path)?.hash).toBe("from-list");
+    expect(scan.sources).toEqual({});
+  });
+
   it("decodes byte-order marks and Python encoding declarations", async () => {
     const root = await mkdtemp(join(tmpdir(), "semantic-trellis-encoded-scan-"));
     temporaryRoots.push(root);

@@ -10,7 +10,7 @@ npm install
 npm run verify
 ```
 
-Use Node.js 22 or newer.
+Use Node.js 22.13 or newer.
 
 ## Change workflow
 

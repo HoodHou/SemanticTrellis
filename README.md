@@ -54,7 +54,8 @@ only projections for changed sources become stale.
 
 ## Quick start
 
-Requirements: Node.js 22 or newer and npm.
+Requirements: Node.js 22.13 or newer and npm. The structural index uses the
+SQLite module built into Node.js, so no database needs to be installed.
 
 ```bash
 npm install
@@ -128,10 +129,11 @@ imports, decorators, async and nested functions, and conservative dynamic
 `invoke` edges. Lua support includes module tables, dot and colon methods,
 anonymous callbacks, and `require` imports. Each file owns its symbols, parser
 diagnostics, and unresolved references; unchanged contributions are reused by
-stat-assisted content hashes. Queries
-repair stale deltas automatically, cache verified source and parsed indexes in
-long-lived MCP processes, decode byte-order-marked source, and can return bounded
-context or complete symbol bodies. `ask` combines IDF-weighted natural-language
+stat-assisted content hashes. The index is a local SQLite database that
+queries read through indexes instead of loading it into memory. Queries repair
+stale deltas automatically, cache verified source within a fixed budget, decode
+byte-order-marked source, and can return bounded context or complete symbol
+bodies. `ask` combines IDF-weighted natural-language
 ranking and query-aware eight-line source cruxes in one call; `--full` opts into
 complete definitions. Call arity reduces safe overload ambiguity,
 equivalent C# partial types resolve as one logical target, and a target-name
@@ -167,7 +169,7 @@ When SemanticTrellis initializes a target repository, it creates:
   local/
     snapshot.json     Disposable repository fingerprint
     review-queue.json Pending local review work
-    structural-index.jsonl Disposable per-file symbols and references
+    structural-index.sqlite Disposable per-file symbols and references
     agent-bootstrap.json Resumable AI-review checkpoints and coverage
     projection-index.json Disposable unsupported hashes and projection status
 ```

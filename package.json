@@ -1,6 +1,6 @@
 {
   "name": "semantic-trellis",
-  "version": "0.10.6",
+  "version": "0.11.0",
   "private": true,
   "description": "A curated semantic graph that learns a codebase once and maintains only its deltas.",
   "type": "module",
@@ -27,7 +27,7 @@
     "verify": "npm run check && npm run test && npm run build"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "license": "MIT",
   "devDependencies": {

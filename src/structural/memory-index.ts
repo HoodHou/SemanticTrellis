@@ -1,0 +1,301 @@
+import { basename, posix } from "node:path";
+import {
+  isLowerCaseTestPath,
+  type FileContribution,
+  type StructuralEdge,
+  type StructuralIndex,
+  type StructuralSymbol,
+  type StructuralSymbolKind,
+} from "../domain/structural.js";
+import type {
+  IndexedFile,
+  StructuralIndexHeader,
+  StructuralIndexReader,
+  StructuralIndexTotals,
+  SymbolOutline,
+  SymbolSearchCandidate,
+  TermFrequencies,
+} from "../ports/structural-index.js";
+
+export type StructuralIndexSource = StructuralIndex | StructuralIndexReader;
+
+export function isStructuralIndex(source: StructuralIndexSource): source is StructuralIndex {
+  return "contributions" in source && "edges" in source;
+}
+
+function underPrefix(path: string, prefix: string | null | undefined): boolean {
+  return prefix === null || prefix === undefined ||
+    path === prefix || path.startsWith(`${prefix}/`);
+}
+
+function indexedFile(contribution: FileContribution): IndexedFile {
+  return {
+    path: contribution.path,
+    hash: contribution.hash,
+    sourceSize: contribution.sourceSize,
+    sourceMtimeMs: contribution.sourceMtimeMs,
+    language: contribution.language,
+    extractorVersion: contribution.extractorVersion,
+  };
+}
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+interface SearchDocument {
+  symbol: StructuralSymbol;
+  name: string;
+  qualifiedName: string;
+  signature: string;
+  path: string;
+}
+
+function containsNeedle(document: SearchDocument, needle: string): boolean {
+  return document.name.includes(needle) ||
+    document.qualifiedName.includes(needle) ||
+    document.signature.includes(needle) ||
+    document.path.includes(needle);
+}
+
+/**
+ * A reader over an index that is already in memory. It serves tests, small
+ * fixtures, and callers that pass a `StructuralIndex` to the query functions.
+ */
+class MemoryIndexReader implements StructuralIndexReader {
+  private orderedContributions: FileContribution[] | undefined;
+  private orderedSymbols: StructuralSymbol[] | undefined;
+  private lastById: Map<string, StructuralSymbol> | undefined;
+  private outgoing: Map<string, StructuralEdge[]> | undefined;
+  private incoming: Map<string, StructuralEdge[]> | undefined;
+
+  constructor(private readonly index: StructuralIndex) {}
+
+  private contributions(): FileContribution[] {
+    this.orderedContributions ??= Object.values(this.index.contributions)
+      .sort((left, right) => left.path.localeCompare(right.path));
+    return this.orderedContributions;
+  }
+
+  private symbols(): StructuralSymbol[] {
+    this.orderedSymbols ??= this.contributions().flatMap((contribution) => contribution.symbols);
+    return this.orderedSymbols;
+  }
+
+  private byId(): Map<string, StructuralSymbol> {
+    this.lastById ??= new Map(this.symbols().map((symbol) => [symbol.id, symbol]));
+    return this.lastById;
+  }
+
+  private edgeMaps(): void {
+    if (this.outgoing !== undefined) return;
+    const outgoing = new Map<string, StructuralEdge[]>();
+    const incoming = new Map<string, StructuralEdge[]>();
+    for (const edge of this.index.edges) {
+      const from = outgoing.get(edge.from) ?? [];
+      from.push(edge);
+      outgoing.set(edge.from, from);
+      const to = incoming.get(edge.to) ?? [];
+      to.push(edge);
+      incoming.set(edge.to, to);
+    }
+    this.outgoing = outgoing;
+    this.incoming = incoming;
+  }
+
+  header(): StructuralIndexHeader {
+    return {
+      discoveryMode: this.index.discoveryMode,
+      repositoryRevision: this.index.repositoryRevision,
+      untrackedPaths: this.index.untrackedPaths,
+      extractorFingerprint: this.index.extractorFingerprint,
+      complete: true,
+    };
+  }
+
+  totals(): StructuralIndexTotals {
+    const contributions = this.contributions();
+    return {
+      files: contributions.length,
+      symbols: contributions.reduce((total, value) => total + value.symbols.length, 0),
+      references: contributions.reduce((total, value) => total + value.references.length, 0),
+      diagnostics: contributions.reduce((total, value) => total + value.diagnostics.length, 0),
+      diagnosticFiles: contributions.filter((value) => value.diagnostics.length > 0).length,
+      edges: this.index.edges.length,
+      resolution: this.index.resolution,
+    };
+  }
+
+  snapshot<T>(read: () => T): T {
+    return read();
+  }
+
+  file(path: string): IndexedFile | null {
+    const contribution = this.index.contributions[path];
+    return contribution === undefined ? null : indexedFile(contribution);
+  }
+
+  filesByBasename(name: string): IndexedFile[] {
+    return this.contributions()
+      .filter((contribution) => basename(contribution.path) === name)
+      .map(indexedFile);
+  }
+
+  filePage(afterPath: string | null, limit: number, pathPrefix?: string | null): IndexedFile[] {
+    return this.contributions()
+      .filter((contribution) =>
+        (afterPath === null || contribution.path > afterPath) &&
+        underPrefix(contribution.path, pathPrefix),
+      )
+      .sort((left, right) => compareText(left.path, right.path))
+      .slice(0, limit)
+      .map(indexedFile);
+  }
+
+  fileCount(pathPrefix?: string | null): number {
+    return this.contributions()
+      .filter((contribution) => underPrefix(contribution.path, pathPrefix)).length;
+  }
+
+  directoryPage(afterDirectory: string | null, limit: number): string[] {
+    return [...new Set(this.contributions().map((value) => posix.dirname(value.path)))]
+      .filter((directory) => afterDirectory === null || directory > afterDirectory)
+      .sort(compareText)
+      .slice(0, limit);
+  }
+
+  contribution(path: string): FileContribution | null {
+    return this.index.contributions[path] ?? null;
+  }
+
+  symbolsInFile(path: string): StructuralSymbol[] {
+    return [...(this.index.contributions[path]?.symbols ?? [])];
+  }
+
+  symbolOutlines(path: string): SymbolOutline[] {
+    return (this.index.contributions[path]?.symbols ?? []).map((symbol) => ({
+      id: symbol.id,
+      name: symbol.name,
+      kind: symbol.kind,
+      startLine: symbol.span.startLine,
+      endLine: symbol.span.endLine,
+    }));
+  }
+
+  symbolsById(ids: readonly string[]): Map<string, StructuralSymbol> {
+    const found = new Map<string, StructuralSymbol>();
+    const byId = this.byId();
+    for (const id of ids) {
+      const symbol = byId.get(id);
+      if (symbol !== undefined) found.set(id, symbol);
+    }
+    return found;
+  }
+
+  symbolsWithId(id: string): StructuralSymbol[] {
+    return this.symbols().filter((symbol) => symbol.id === id);
+  }
+
+  symbolsByQualifiedName(qualifiedName: string): StructuralSymbol[] {
+    return this.symbols().filter((symbol) => symbol.qualifiedName === qualifiedName);
+  }
+
+  symbolsByName(name: string): StructuralSymbol[] {
+    return this.symbols().filter((symbol) => symbol.name === name);
+  }
+
+  private edgesOf(
+    symbolIds: readonly string[],
+    edges: Map<string, StructuralEdge[]> | undefined,
+  ): StructuralEdge[] {
+    const found = new Map<string, StructuralEdge>();
+    for (const id of new Set(symbolIds)) {
+      for (const edge of edges?.get(id) ?? []) found.set(edge.id, edge);
+    }
+    return [...found.values()];
+  }
+
+  edgesFrom(symbolIds: readonly string[]): StructuralEdge[] {
+    this.edgeMaps();
+    return this.edgesOf(symbolIds, this.outgoing);
+  }
+
+  edgesTo(symbolIds: readonly string[]): StructuralEdge[] {
+    this.edgeMaps();
+    return this.edgesOf(symbolIds, this.incoming);
+  }
+
+  inDegrees(symbolIds: readonly string[]): Map<string, number> {
+    this.edgeMaps();
+    const degrees = new Map<string, number>();
+    for (const id of symbolIds) {
+      const degree = this.incoming?.get(id)?.length ?? 0;
+      if (degree > 0) degrees.set(id, degree);
+    }
+    return degrees;
+  }
+
+  private *documents(pathPrefix: string | null): Generator<SearchDocument> {
+    for (const symbol of this.symbols()) {
+      if (!underPrefix(symbol.path, pathPrefix)) continue;
+      yield {
+        symbol,
+        name: symbol.name.toLowerCase(),
+        qualifiedName: symbol.qualifiedName.toLowerCase(),
+        signature: symbol.signature.toLowerCase(),
+        path: symbol.path.toLowerCase(),
+      };
+    }
+  }
+
+  termFrequencies(terms: readonly string[], pathPrefix: string | null): TermFrequencies {
+    const frequencies = terms.map(() => 0);
+    let documents = 0;
+    for (const document of this.documents(pathPrefix)) {
+      documents += 1;
+      terms.forEach((term, index) => {
+        if (containsNeedle(document, term)) frequencies[index] = (frequencies[index] ?? 0) + 1;
+      });
+    }
+    return { documents, frequencies };
+  }
+
+  *searchCandidates(
+    needles: readonly string[],
+    pathPrefix: string | null,
+    withInDegree: boolean,
+  ): IterableIterator<SymbolSearchCandidate> {
+    if (withInDegree) this.edgeMaps();
+    for (const document of this.documents(pathPrefix)) {
+      if (!needles.some((needle) => containsNeedle(document, needle))) continue;
+      yield {
+        symbol: document.symbol,
+        inDegree: withInDegree ? this.incoming?.get(document.symbol.id)?.length ?? 0 : 0,
+      };
+    }
+  }
+
+  *unmatchedSymbolIds(
+    needles: readonly string[],
+    kinds: readonly StructuralSymbolKind[],
+    testPath: boolean | null,
+    pathPrefix: string | null,
+  ): IterableIterator<string> {
+    const wanted = new Set<StructuralSymbolKind>(kinds);
+    for (const document of this.documents(pathPrefix)) {
+      if (!wanted.has(document.symbol.kind)) continue;
+      if (testPath !== null && isLowerCaseTestPath(document.path) !== testPath) continue;
+      if (needles.some((needle) => containsNeedle(document, needle))) continue;
+      yield document.symbol.id;
+    }
+  }
+}
+
+export function createMemoryIndexReader(index: StructuralIndex): StructuralIndexReader {
+  return new MemoryIndexReader(index);
+}
+
+/** Accepts either an in-memory index or a reader and returns a reader. */
+export function structuralReader(source: StructuralIndexSource): StructuralIndexReader {
+  return isStructuralIndex(source) ? createMemoryIndexReader(source) : source;
+}

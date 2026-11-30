@@ -5,9 +5,10 @@ import type {
   StructuralTrace,
   TraceDirection,
 } from "../domain/structural.js";
+import type { StructuralIndexReader } from "../ports/structural-index.js";
 import { symbolsForFile, traceStructuralGraph } from "../structural/queries.js";
 import { readVerifiedSource } from "../infrastructure/source-cache.js";
-import { ensureStructuralIndex } from "./structure.js";
+import { withStructuralIndex } from "./structure.js";
 
 export interface StructuralSourceOptions {
   includeBody?: boolean;
@@ -106,6 +107,20 @@ function contextForSymbol(
   };
 }
 
+/** The indexed source hash of each file that declares one of the symbols. */
+export function symbolSourceHashes(
+  index: StructuralIndexReader,
+  symbols: readonly StructuralSymbol[],
+): Map<string, string> {
+  const hashes = new Map<string, string>();
+  for (const symbol of symbols) {
+    if (hashes.has(symbol.path)) continue;
+    const file = index.file(symbol.path);
+    if (file !== null) hashes.set(symbol.path, file.hash);
+  }
+  return hashes;
+}
+
 export async function getSymbolSourceContexts(
   root: string,
   symbols: StructuralSymbol[],
@@ -147,19 +162,26 @@ export async function getFileSymbols(
   refresh = false,
   options: StructuralSourceOptions = {},
 ): Promise<FileSymbolsResult> {
-  const built = await ensureStructuralIndex(root, refresh, options.repairStale !== false);
-  const symbols = symbolsForFile(built.index, file).sort(
-    (left, right) => left.span.startLine - right.span.startLine,
+  return withStructuralIndex(
+    root,
+    { refresh, repairStale: options.repairStale !== false },
+    async (index, build) => {
+      // Symbols and hashes come from one view of the index; the hash then
+      // guards every source read against a file that changed afterwards.
+      const { symbols, hashes } = index.snapshot(() => {
+        const found = symbolsForFile(index, file).sort(
+          (left, right) => left.span.startLine - right.span.startLine,
+        );
+        return { symbols: found, hashes: symbolSourceHashes(index, found) };
+      });
+      return {
+        file,
+        symbols,
+        sourceContexts: await getSymbolSourceContexts(root, symbols, options, hashes),
+        build,
+      };
+    },
   );
-  const hashes = new Map(
-    Object.values(built.index.contributions).map((contribution) => [contribution.path, contribution.hash]),
-  );
-  return {
-    file,
-    symbols,
-    sourceContexts: await getSymbolSourceContexts(root, symbols, options, hashes),
-    build: built.metrics,
-  };
 }
 
 export async function traceProjectStructure(
@@ -170,14 +192,19 @@ export async function traceProjectStructure(
   refresh = false,
   options: StructuralSourceOptions = {},
 ): Promise<TraceResult> {
-  const built = await ensureStructuralIndex(root, refresh, options.repairStale !== false);
-  const trace = traceStructuralGraph(built.index, query, direction, depth);
-  const hashes = new Map(
-    Object.values(built.index.contributions).map((contribution) => [contribution.path, contribution.hash]),
+  return withStructuralIndex(
+    root,
+    { refresh, repairStale: options.repairStale !== false },
+    async (index, build) => {
+      const { trace, hashes } = index.snapshot(() => {
+        const traced = traceStructuralGraph(index, query, direction, depth);
+        return { trace: traced, hashes: symbolSourceHashes(index, traced.symbols) };
+      });
+      return {
+        trace,
+        sourceContexts: await getSymbolSourceContexts(root, trace.symbols, options, hashes),
+        build,
+      };
+    },
   );
-  return {
-    trace,
-    sourceContexts: await getSymbolSourceContexts(root, trace.symbols, options, hashes),
-    build: built.metrics,
-  };
 }

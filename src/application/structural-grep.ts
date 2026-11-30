@@ -2,10 +2,8 @@ import { performance } from "node:perf_hooks";
 import {
   STRUCTURAL_SYMBOL_KINDS,
   type SourceContext,
-  type StructuralBuildResult,
   type StructuralGrepGroup,
   type StructuralGrepResult,
-  type StructuralSymbol,
   type StructuralSymbolKind,
 } from "../domain/structural.js";
 import { loadGraph } from "../infrastructure/project-store.js";
@@ -13,7 +11,13 @@ import {
   readVerifiedSource,
   SourceHashMismatchError,
 } from "../infrastructure/source-cache.js";
-import { buildStructuralIndex, ensureStructuralIndex } from "./structure.js";
+import type {
+  IndexedFile,
+  StructuralIndexReader,
+  SymbolOutline,
+} from "../ports/structural-index.js";
+import { BoundedBest } from "../structural/bounded-best.js";
+import { buildStructuralIndex, withStructuralIndex } from "./structure.js";
 
 export interface StructuralGrepOptions {
   fixed?: boolean;
@@ -28,6 +32,10 @@ export interface StructuralGrepOptions {
   maxSourceCharacters?: number;
   maxHitsPerGroup?: number;
 }
+
+// Files read and searched together. Only this many sources are held at once.
+const FILE_WINDOW = 16;
+const RETAINED_SOURCE_FILES = 16;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -47,10 +55,6 @@ function normalizePrefix(value: string | undefined): string | null {
   if (value === undefined) return null;
   const normalized = value.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
   return normalized || null;
-}
-
-function underPrefix(path: string, prefix: string | null): boolean {
-  return prefix === null || path === prefix || path.startsWith(`${prefix}/`);
 }
 
 function symbolKindFilter(values: readonly string[] | undefined): Set<StructuralSymbolKind> | null {
@@ -81,16 +85,16 @@ function grepRank(group: StructuralGrepGroup): number {
   return score;
 }
 
-function containingSymbol(symbols: StructuralSymbol[], line: number): StructuralSymbol {
+function containingSymbol(symbols: SymbolOutline[], line: number): SymbolOutline {
   const containing = symbols.filter(
-    (symbol) => symbol.span.startLine <= line && symbol.span.endLine >= line,
+    (symbol) => symbol.startLine <= line && symbol.endLine >= line,
   );
   containing.sort((left, right) => {
     if (left.kind === "file" && right.kind !== "file") return 1;
     if (right.kind === "file" && left.kind !== "file") return -1;
-    const leftSize = left.span.endLine - left.span.startLine;
-    const rightSize = right.span.endLine - right.span.startLine;
-    return leftSize - rightSize || right.span.startLine - left.span.startLine;
+    const leftSize = left.endLine - left.startLine;
+    const rightSize = right.endLine - right.startLine;
+    return leftSize - rightSize || right.startLine - left.startLine;
   });
   const selected = containing[0] ?? symbols.find((symbol) => symbol.kind === "file");
   if (selected === undefined) throw new Error("Structural contribution has no file symbol.");
@@ -137,10 +141,52 @@ function takeContext(
   };
 }
 
-async function grepBuiltIndex(
+/** A group plus what is needed to rank it and to read its source later. */
+interface RankedGroup {
+  group: StructuralGrepGroup;
+  hash: string;
+  bodyStartLine: number;
+  bodyEndLine: number;
+  sequence: number;
+}
+
+/** Running totals and the best groups of one class of matches. */
+class GroupBucket {
+  totalHits = 0;
+  symbolAttributed = 0;
+  curatedAttributed = 0;
+  groups = 0;
+  private readonly best: BoundedBest<RankedGroup>;
+
+  constructor(limit: number) {
+    // At most `limit` groups can be returned, because each contributes a hit.
+    this.best = new BoundedBest<RankedGroup>(limit, (left, right) =>
+      grepRank(right.group) - grepRank(left.group) ||
+      right.group.inDegree - left.group.inDegree ||
+      right.group.totalHits - left.group.totalHits ||
+      left.group.path.localeCompare(right.group.path) ||
+      left.sequence - right.sequence,
+    );
+  }
+
+  add(ranked: RankedGroup): void {
+    const group = ranked.group;
+    this.groups += 1;
+    this.totalHits += group.totalHits;
+    if (group.symbolKind !== "file") this.symbolAttributed += group.totalHits;
+    if (group.curatedNodeIds.length > 0) this.curatedAttributed += group.totalHits;
+    this.best.offer(ranked);
+  }
+
+  ranked(): RankedGroup[] {
+    return this.best.values();
+  }
+}
+
+async function grepIndex(
   root: string,
   pattern: string,
-  built: StructuralBuildResult,
+  index: StructuralIndexReader,
   options: StructuralGrepOptions,
 ): Promise<StructuralGrepResult> {
   const queryStarted = performance.now();
@@ -168,121 +214,143 @@ async function grepBuiltIndex(
       curatedByPath.set(source.path, values);
     }
   }
-  const inDegree = new Map<string, number>();
-  for (const edge of built.index.edges) {
-    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
-  }
 
-  const contributions = Object.values(built.index.contributions)
-    .filter((contribution) => underPrefix(contribution.path, prefix))
-    .sort((left, right) => left.path.localeCompare(right.path));
-  const loaded = await mapWithConcurrency(contributions, 16, async (contribution) => ({
-    contribution,
-    source: await readVerifiedSource(root, contribution.path, contribution.hash),
-  }));
-  const linesByPath = new Map<string, string[]>();
-  const groups = new Map<string, StructuralGrepGroup>();
-  let totalHits = 0;
-  let symbolAttributed = 0;
-  let curatedAttributed = 0;
+  // Tests and production are ranked apart unless the caller asked for tests:
+  // test groups are returned only when no production group matched.
+  const preserveTests = (prefix !== null && isTestPath(prefix)) || kinds?.has("callback") === true;
+  const production = new GroupBucket(limit);
+  const tests = new GroupBucket(limit);
+  let sequence = 0;
+  let filesSearched = 0;
 
-  for (const { contribution, source } of loaded) {
+  const searchFile = (file: IndexedFile, source: string): void => {
     const lines = source.split(/\r?\n/);
-    linesByPath.set(contribution.path, lines);
-    const curatedNodeIds = [...new Set(curatedByPath.get(contribution.path) ?? [])].sort();
+    const curatedNodeIds = [...new Set(curatedByPath.get(file.path) ?? [])].sort();
+    const groups = new Map<string, RankedGroup>();
+    let symbols: SymbolOutline[] | null = null;
     for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
       const text = lines[lineIndex] ?? "";
       expression.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = expression.exec(text)) !== null) {
-        const symbol = containingSymbol(contribution.symbols, lineIndex + 1);
+        if (symbols === null) {
+          // The symbols are read only for a file that matches, together with
+          // the hash they belong to.
+          const current = index.snapshot(() => ({
+            file: index.file(file.path),
+            symbols: index.symbolOutlines(file.path),
+          }));
+          if (current.file?.hash !== file.hash) {
+            throw new SourceHashMismatchError(file.path, file.hash, current.file?.hash ?? "");
+          }
+          symbols = current.symbols;
+        }
+        const symbol = containingSymbol(symbols, lineIndex + 1);
         if (kinds !== null && !kinds.has(symbol.kind)) {
           if (match[0] === "") expression.lastIndex += 1;
           continue;
         }
-        totalHits += 1;
-        if (symbol.kind !== "file") symbolAttributed += 1;
-        if (curatedNodeIds.length > 0) curatedAttributed += 1;
-        const existing = groups.get(symbol.id) ?? {
-          path: contribution.path,
-          symbolId: symbol.id,
-          symbolName: symbol.name,
-          symbolKind: symbol.kind,
-          inDegree: inDegree.get(symbol.id) ?? 0,
-          curatedNodeIds,
-          totalHits: 0,
-          truncatedHits: 0,
-          hits: [],
-        };
-        existing.totalHits += 1;
-        if (existing.hits.length < maxHitsPerGroup) {
-          existing.hits.push({
+        let ranked = groups.get(symbol.id);
+        if (ranked === undefined) {
+          const declared = symbols.find((candidate) => candidate.id === symbol.id) ?? symbol;
+          ranked = {
+            group: {
+              path: file.path,
+              symbolId: symbol.id,
+              symbolName: symbol.name,
+              symbolKind: symbol.kind,
+              inDegree: 0,
+              curatedNodeIds,
+              totalHits: 0,
+              truncatedHits: 0,
+              hits: [],
+            },
+            hash: file.hash,
+            bodyStartLine: declared.startLine,
+            bodyEndLine: declared.endLine,
+            sequence: 0,
+          };
+          groups.set(symbol.id, ranked);
+        }
+        ranked.group.totalHits += 1;
+        if (ranked.group.hits.length < maxHitsPerGroup) {
+          ranked.group.hits.push({
             line: lineIndex + 1,
             column: match.index + 1,
             matchLength: match[0].length,
             text: text.trim(),
           });
         }
-        groups.set(symbol.id, existing);
         if (match[0] === "") expression.lastIndex += 1;
       }
     }
+    if (groups.size === 0) return;
+    const inDegree = index.inDegrees([...groups.keys()]);
+    for (const ranked of groups.values()) {
+      ranked.group.inDegree = inDegree.get(ranked.group.symbolId) ?? 0;
+      ranked.sequence = sequence;
+      sequence += 1;
+      const test = isTestPath(ranked.group.path) || isSyntheticTestCallback(ranked.group);
+      (preserveTests || !test ? production : tests).add(ranked);
+    }
+  };
+
+  let after: string | null = null;
+  for (;;) {
+    const page = index.filePage(after, FILE_WINDOW, prefix);
+    if (page.length === 0) break;
+    const sources = await mapWithConcurrency(
+      page,
+      FILE_WINDOW,
+      (file) => readVerifiedSource(root, file.path, file.hash),
+    );
+    page.forEach((file, position) => {
+      searchFile(file, sources[position] ?? "");
+    });
+    filesSearched += page.length;
+    after = page[page.length - 1]?.path ?? null;
   }
 
-  let groupList = [...groups.values()];
-  const preserveTests = (prefix !== null && isTestPath(prefix)) || kinds?.has("callback") === true;
-  if (!preserveTests) {
-    const production = groupList.filter((group) =>
-      !isTestPath(group.path) && !isSyntheticTestCallback(group),
-    );
-    if (production.length > 0) groupList = production;
-  }
-  totalHits = groupList.reduce((total, group) => total + group.totalHits, 0);
-  symbolAttributed = groupList.reduce(
-    (total, group) => total + (group.symbolKind === "file" ? 0 : group.totalHits),
-    0,
-  );
-  curatedAttributed = groupList.reduce(
-    (total, group) => total + (group.curatedNodeIds.length > 0 ? group.totalHits : 0),
-    0,
-  );
-  const ranked = groupList.sort(
-    (left, right) =>
-      grepRank(right) - grepRank(left) ||
-      right.inDegree - left.inDegree ||
-      right.totalHits - left.totalHits ||
-      left.path.localeCompare(right.path),
-  );
+  const selected = production.groups > 0 ? production : tests;
   const selectedGroups: StructuralGrepGroup[] = [];
   let remainingHits = limit;
   let remainingSourceCharacters = Math.max(
     0,
     Math.min(200_000, Math.floor(options.maxSourceCharacters ?? 20_000)),
   );
-  for (const group of ranked) {
+  const retainedLines = new Map<string, string[]>();
+  const linesOf = async (ranked: RankedGroup): Promise<string[]> => {
+    // Source is reread only while there is budget left to return it.
+    if (remainingSourceCharacters <= 0) return [];
+    if (options.includeBody !== true && contextLines === 0) return [];
+    let lines = retainedLines.get(ranked.group.path);
+    if (lines === undefined) {
+      lines = (await readVerifiedSource(root, ranked.group.path, ranked.hash)).split(/\r?\n/);
+      if (retainedLines.size >= RETAINED_SOURCE_FILES) retainedLines.clear();
+      retainedLines.set(ranked.group.path, lines);
+    }
+    return lines;
+  };
+  for (const ranked of selected.ranked()) {
     if (remainingHits <= 0) break;
+    const group = ranked.group;
     const hits = group.hits.slice(0, remainingHits);
     remainingHits -= hits.length;
-    const lines = linesByPath.get(group.path) ?? [];
+    const lines = await linesOf(ranked);
     const output: StructuralGrepGroup = {
       ...group,
       hits,
       truncatedHits: group.totalHits - hits.length,
     };
     if (options.includeBody === true) {
-      const symbol = built.index.contributions[group.path]?.symbols.find(
-        (candidate) => candidate.id === group.symbolId,
+      const taken = takeContext(
+        lines,
+        ranked.bodyStartLine,
+        ranked.bodyEndLine,
+        remainingSourceCharacters,
       );
-      if (symbol !== undefined) {
-        const taken = takeContext(
-          lines,
-          symbol.span.startLine,
-          symbol.span.endLine,
-          remainingSourceCharacters,
-        );
-        output.sourceContext = taken.context;
-        remainingSourceCharacters -= taken.used;
-      }
+      output.sourceContext = taken.context;
+      remainingSourceCharacters -= taken.used;
     }
     if (contextLines > 0) {
       for (const hit of hits) {
@@ -298,15 +366,16 @@ async function grepBuiltIndex(
     }
     selectedGroups.push(output);
   }
+  const totalHits = selected.totalHits;
   const storedHits = selectedGroups.reduce((total, group) => total + group.hits.length, 0);
   return {
     pattern,
-    filesSearched: contributions.length,
+    filesSearched,
     totalHits,
     groups: selectedGroups,
     truncatedHits: Math.max(0, totalHits - storedHits),
-    symbolAttributionRate: totalHits === 0 ? 0 : symbolAttributed / totalHits,
-    curatedAttributionRate: totalHits === 0 ? 0 : curatedAttributed / totalHits,
+    symbolAttributionRate: totalHits === 0 ? 0 : selected.symbolAttributed / totalHits,
+    curatedAttributionRate: totalHits === 0 ? 0 : selected.curatedAttributed / totalHits,
     queryDurationMs: Number((performance.now() - queryStarted).toFixed(3)),
   };
 }
@@ -322,16 +391,19 @@ export async function grepStructure(
   options: StructuralGrepOptions = {},
 ): Promise<StructuralGrepResult> {
   if (!pattern) throw new Error("Search pattern must not be empty.");
-  let built = await ensureStructuralIndex(
-    root,
-    options.refresh === true,
-    options.repairStale !== false,
-  );
   try {
-    return await grepBuiltIndex(root, pattern, built, options);
+    return await withStructuralIndex(
+      root,
+      { refresh: options.refresh === true, repairStale: options.repairStale !== false },
+      (index) => grepIndex(root, pattern, index, options),
+    );
   } catch (error) {
     if (options.repairStale === false || !repairable(error)) throw error;
-    built = await buildStructuralIndex(root);
-    return grepBuiltIndex(root, pattern, built, { ...options, refresh: false, repairStale: false });
+    await buildStructuralIndex(root);
+    return withStructuralIndex(
+      root,
+      { refresh: false, repairStale: false },
+      (index) => grepIndex(root, pattern, index, { ...options, refresh: false, repairStale: false }),
+    );
   }
 }

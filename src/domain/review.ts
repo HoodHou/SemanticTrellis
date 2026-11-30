@@ -16,7 +16,6 @@ import {
   type StructuralReviewNature,
 } from "./model.js";
 import type {
-  FileContribution,
   StructuralEdge,
   StructuralIndex,
   StructuralSymbol,
@@ -62,16 +61,25 @@ function emptyDelta(
   };
 }
 
-function symbolsById(index: StructuralIndex | null): Map<string, StructuralSymbol> {
-  const byId = new Map<string, StructuralSymbol>();
-  for (const contribution of Object.values(index?.contributions ?? {})) {
-    for (const symbol of contribution.symbols) byId.set(symbol.id, symbol);
-  }
-  return byId;
+/** One cross-file edge of a changed file, described by names instead of ids. */
+export interface ReviewCrossReference {
+  kind: string;
+  ownerQualifiedName: string;
+  targetName: string;
+  targetPath: string | null;
 }
 
-function comparableSymbols(contribution: FileContribution | undefined): StructuralSymbol[] {
-  return (contribution?.symbols ?? []).filter((symbol) => !IGNORED_SYMBOL_KINDS.has(symbol.kind));
+/** The structural facts of one file that review classification compares. */
+export interface ReviewFileStructure {
+  symbols: readonly StructuralSymbol[];
+  crossReferences: ReadonlyMap<string, ReviewCrossReference>;
+}
+
+/** Structural facts for the changed paths that have a contribution. */
+export type ReviewStructure = ReadonlyMap<string, ReviewFileStructure>;
+
+function comparableSymbols(symbols: readonly StructuralSymbol[] | undefined): StructuralSymbol[] {
+  return (symbols ?? []).filter((symbol) => !IGNORED_SYMBOL_KINDS.has(symbol.kind));
 }
 
 function signatureIdentity(symbol: StructuralSymbol): string {
@@ -86,8 +94,8 @@ function symbolKey(symbol: StructuralSymbol): string {
 }
 
 function symbolChangesBetween(
-  before: FileContribution | undefined,
-  after: FileContribution | undefined,
+  before: readonly StructuralSymbol[] | undefined,
+  after: readonly StructuralSymbol[] | undefined,
 ): ReviewSymbolChange[] {
   const beforeGroups = new Map<string, StructuralSymbol[]>();
   const afterGroups = new Map<string, StructuralSymbol[]>();
@@ -148,21 +156,18 @@ function symbolChangesBetween(
   return changes.slice(0, DELTA_LIMIT);
 }
 
-interface CrossReferenceRecord {
-  kind: string;
-  ownerQualifiedName: string;
-  targetName: string;
-  targetPath: string | null;
-}
-
-function crossReferenceRecords(
-  index: StructuralIndex | null,
+/**
+ * Describes the cross-file edges that start or end in `path`. `byId` needs
+ * the symbols at both ends of the given edges; an edge with an unknown end is
+ * skipped.
+ */
+export function describeCrossReferences(
   path: string,
-): Map<string, CrossReferenceRecord> {
-  const records = new Map<string, CrossReferenceRecord>();
-  if (index === null) return records;
-  const byId = symbolsById(index);
-  for (const edge of index.edges) {
+  edges: Iterable<StructuralEdge>,
+  byId: ReadonlyMap<string, StructuralSymbol>,
+): Map<string, ReviewCrossReference> {
+  const records = new Map<string, ReviewCrossReference>();
+  for (const edge of edges) {
     const described = crossReferenceRecord(edge, byId, path);
     if (described === null) continue;
     const record = described.value;
@@ -172,11 +177,32 @@ function crossReferenceRecords(
   return records;
 }
 
+/** Derives the review facts of the given paths from an index held in memory. */
+export function reviewStructureFromIndex(
+  index: StructuralIndex,
+  paths: Iterable<string>,
+): ReviewStructure {
+  const byId = new Map<string, StructuralSymbol>();
+  for (const contribution of Object.values(index.contributions)) {
+    for (const symbol of contribution.symbols) byId.set(symbol.id, symbol);
+  }
+  const structure = new Map<string, ReviewFileStructure>();
+  for (const path of new Set(paths)) {
+    const contribution = index.contributions[path];
+    if (contribution === undefined) continue;
+    structure.set(path, {
+      symbols: contribution.symbols,
+      crossReferences: describeCrossReferences(path, index.edges, byId),
+    });
+  }
+  return structure;
+}
+
 function crossReferenceRecord(
   edge: StructuralEdge,
-  byId: Map<string, StructuralSymbol>,
+  byId: ReadonlyMap<string, StructuralSymbol>,
   path: string,
-): { kind: string; value: CrossReferenceRecord } | null {
+): { kind: string; value: ReviewCrossReference } | null {
   const from = byId.get(edge.from);
   const to = byId.get(edge.to);
   if (from === undefined || to === undefined || from.path === to.path) return null;
@@ -204,12 +230,9 @@ function crossReferenceRecord(
 }
 
 function referenceChangesBetween(
-  previous: StructuralIndex | null,
-  next: StructuralIndex | null,
-  path: string,
+  before: ReadonlyMap<string, ReviewCrossReference>,
+  after: ReadonlyMap<string, ReviewCrossReference>,
 ): ReviewReferenceChange[] {
-  const before = crossReferenceRecords(previous, path);
-  const after = crossReferenceRecords(next, path);
   const changes: ReviewReferenceChange[] = [];
   for (const [key, record] of after) {
     if (before.has(key)) continue;
@@ -260,32 +283,44 @@ function movePairs(changes: FileChange[]): Map<string, { from: string; to: strin
 
 function classifyChange(
   change: FileChange,
-  previous: StructuralIndex | null,
-  next: StructuralIndex | null,
+  previous: ReviewStructure | null,
+  next: ReviewStructure | null,
   move: { from: string; to: string } | undefined,
 ): ReviewStructuralDelta {
   if (move !== undefined) return emptyDelta("file-moved", move.from, move.to);
   if (change.kind === "added") {
     return {
       ...emptyDelta("source-added"),
-      symbolChanges: symbolChangesBetween(undefined, next?.contributions[change.path]),
+      symbolChanges: symbolChangesBetween(undefined, next?.get(change.path)?.symbols),
     };
   }
   if (change.kind === "removed") {
     return {
       ...emptyDelta("source-removed"),
-      symbolChanges: symbolChangesBetween(previous?.contributions[change.path], undefined),
+      symbolChanges: symbolChangesBetween(previous?.get(change.path)?.symbols, undefined),
     };
   }
-  const before = previous?.contributions[change.path];
-  const after = next?.contributions[change.path];
+  const before = previous?.get(change.path);
+  const after = next?.get(change.path);
   if (before === undefined || after === undefined) return emptyDelta("symbol-signature-changed");
-  const symbolChanges = symbolChangesBetween(before, after);
-  const referenceChanges = referenceChangesBetween(previous, next, change.path);
+  const symbolChanges = symbolChangesBetween(before.symbols, after.symbols);
+  const referenceChanges = referenceChangesBetween(before.crossReferences, after.crossReferences);
   let nature: StructuralReviewNature = "implementation-only";
   if (symbolChanges.length > 0) nature = "symbol-signature-changed";
   else if (referenceChanges.length > 0) nature = "cross-node-reference-changed";
   return { nature, movedFrom: null, movedTo: null, symbolChanges, referenceChanges };
+}
+
+function isStructuralIndex(value: StructuralIndex | ReviewStructure): value is StructuralIndex {
+  return "contributions" in value && "edges" in value;
+}
+
+function reviewStructure(
+  value: StructuralIndex | ReviewStructure | null,
+  paths: readonly string[],
+): ReviewStructure | null {
+  if (value === null) return null;
+  return isStructuralIndex(value) ? reviewStructureFromIndex(value, paths) : value;
 }
 
 export function createInitialReviewQueue(
@@ -306,14 +341,22 @@ export function createInitialReviewQueue(
   return { schemaVersion: SCHEMA_VERSION, items };
 }
 
+/**
+ * Creates review items for a set of file changes. The structural state before
+ * and after the change is given either as per-path facts or as two complete
+ * indexes.
+ */
 export function createReviewItems(
   changes: FileChange[],
   graph: CuratedGraph,
-  previous: StructuralIndex | null = null,
-  next: StructuralIndex | null = null,
+  previous: StructuralIndex | ReviewStructure | null = null,
+  next: StructuralIndex | ReviewStructure | null = null,
 ): ReviewItem[] {
   const semanticChanges = changes.filter((change) => !isGeneratedLockfile(change.path));
   const pairs = movePairs(semanticChanges);
+  const paths = semanticChanges.map((change) => change.path);
+  const before = reviewStructure(previous, paths);
+  const after = reviewStructure(next, paths);
   return semanticChanges.map((change) => ({
     id: reviewId(change),
     path: change.path,
@@ -322,7 +365,7 @@ export function createReviewItems(
     beforeHash: change.before?.hash ?? null,
     afterHash: change.after?.hash ?? null,
     relatedNodeIds: relatedNodes(graph, change.path),
-    structuralDelta: classifyChange(change, previous, next, pairs.get(change.path)),
+    structuralDelta: classifyChange(change, before, after, pairs.get(change.path)),
   }));
 }
 

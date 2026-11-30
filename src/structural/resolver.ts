@@ -2,11 +2,11 @@ import { dirname, posix } from "node:path";
 import type {
   FileContribution,
   StructuralEdge,
-  StructuralIndex,
   StructuralReference,
   StructuralResolutionMetrics,
   StructuralSymbol,
 } from "../domain/structural.js";
+import type { ResolutionLookupKeys, SymbolLookup } from "../ports/structural-index.js";
 
 const CALL_TARGET_KINDS = new Set<StructuralSymbol["kind"]>([
   "method",
@@ -86,7 +86,10 @@ interface Selection {
   ambiguous: boolean;
 }
 
-function selectUnique(reference: StructuralReference, values: StructuralSymbol[]): Selection {
+function selectUnique(
+  reference: StructuralReference,
+  values: readonly StructuralSymbol[],
+): Selection {
   const allowed = values.filter(
     (symbol) => validTarget(reference, symbol) && acceptsArguments(reference, symbol),
   );
@@ -116,33 +119,39 @@ function qualifierSuffixes(qualifiedName: string): string[] {
   return values;
 }
 
-function scopedTarget(
+/**
+ * Visits the qualified names that scoped resolution probes for a reference,
+ * innermost scope first, until the visitor returns true.
+ */
+function visitScopedQualifiedNames(
   reference: StructuralReference,
-  byId: Map<string, StructuralSymbol>,
-  byQualifiedName: Map<string, StructuralSymbol[]>,
-): Selection {
-  let scope = byId.get(reference.ownerSymbolId);
-  let ambiguous = false;
+  lookup: SymbolLookup,
+  visit: (qualifiedName: string) => boolean,
+): void {
+  let scope = lookup.symbolById(reference.ownerSymbolId);
   while (scope !== undefined) {
-    const selected = selectUnique(
-      reference,
-      byQualifiedName.get(`${scope.qualifiedName}.${reference.targetName}`) ?? [],
-    );
-    if (selected.target !== null) return { target: selected.target, ambiguous: false };
-    ambiguous ||= selected.ambiguous;
+    if (visit(`${scope.qualifiedName}.${reference.targetName}`)) return;
     const parts = scope.qualifiedName.split(".");
     for (let length = parts.length - 1; length > 0; length -= 1) {
-      const prefix = parts.slice(0, length).join(".");
-      const prefixed = selectUnique(
-        reference,
-        byQualifiedName.get(`${prefix}.${reference.targetName}`) ?? [],
-      );
-      if (prefixed.target !== null) return { target: prefixed.target, ambiguous: false };
-      ambiguous ||= prefixed.ambiguous;
+      if (visit(`${parts.slice(0, length).join(".")}.${reference.targetName}`)) return;
     }
-    scope = scope.parentId === null ? undefined : byId.get(scope.parentId);
+    scope = scope.parentId === null ? undefined : lookup.symbolById(scope.parentId);
   }
-  return { target: null, ambiguous };
+}
+
+function scopedTarget(reference: StructuralReference, lookup: SymbolLookup): Selection {
+  const found: Selection = { target: null, ambiguous: false };
+  visitScopedQualifiedNames(reference, lookup, (qualifiedName) => {
+    const selected = selectUnique(reference, lookup.symbolsByQualifiedName(qualifiedName));
+    if (selected.target !== null) {
+      found.target = selected.target;
+      found.ambiguous = false;
+      return true;
+    }
+    found.ambiguous ||= selected.ambiguous;
+    return false;
+  });
+  return found;
 }
 
 function moduleCandidates(sourcePath: string, target: string): string[] {
@@ -191,38 +200,34 @@ function headingSlug(value: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-function resolveCrossLayerTarget(
-  reference: StructuralReference,
-  contributions: Record<string, FileContribution>,
-  byName: Map<string, StructuralSymbol[]>,
-  byQualifiedName: Map<string, StructuralSymbol[]>,
-): Selection {
-  const raw = reference.targetName.replace(/\\/g, "/");
+function crossLayerTargetName(reference: StructuralReference): string {
+  return reference.targetName.replace(/\\/g, "/");
+}
+
+function resolveCrossLayerTarget(reference: StructuralReference, lookup: SymbolLookup): Selection {
+  const raw = crossLayerTargetName(reference);
   const hashIndex = raw.indexOf("#");
   const pathPart = (hashIndex >= 0 ? raw.slice(0, hashIndex) : raw).replace(/^\.\/+/, "");
   const anchor = hashIndex >= 0 ? raw.slice(hashIndex + 1) : "";
-  if (pathPart.length > 0 && contributions[pathPart] !== undefined) {
-    const contribution = contributions[pathPart];
-    if (anchor.length > 0 && contribution !== undefined) {
+  if (pathPart.length > 0 && lookup.hasFile(pathPart)) {
+    if (anchor.length > 0) {
       const slug = headingSlug(anchor);
-      const headings = contribution.symbols.filter((symbol) =>
-        symbol.kind === "heading" &&
-        (symbol.name === anchor ||
-          symbol.qualifiedName === anchor ||
-          headingSlug(symbol.name) === slug),
+      const headings = lookup.headings(pathPart).filter((symbol) =>
+        symbol.name === anchor ||
+        symbol.qualifiedName === anchor ||
+        headingSlug(symbol.name) === slug,
       );
       if (headings.length === 1) return { target: headings[0] ?? null, ambiguous: false };
       if (headings.length > 1) return { target: null, ambiguous: true };
     }
-    const file = contribution?.symbols.find((symbol) => symbol.kind === "file") ?? null;
-    return { target: file, ambiguous: false };
+    return { target: lookup.fileSymbol(pathPart) ?? null, ambiguous: false };
   }
-  const named = (byName.get(raw) ?? []).filter((symbol) =>
+  const named = lookup.symbolsByName(raw).filter((symbol) =>
     CROSS_LAYER_TARGET_KINDS.has(symbol.kind) && symbol.kind !== "file",
   );
   if (named.length === 1) return { target: named[0] ?? null, ambiguous: false };
   if (named.length > 1) return { target: null, ambiguous: true };
-  const qualified = (byQualifiedName.get(raw) ?? []).filter((symbol) =>
+  const qualified = lookup.symbolsByQualifiedName(raw).filter((symbol) =>
     CROSS_LAYER_TARGET_KINDS.has(symbol.kind),
   );
   if (qualified.length === 1) return { target: qualified[0] ?? null, ambiguous: false };
@@ -232,34 +237,146 @@ function resolveCrossLayerTarget(
 
 function resolveImport(
   reference: StructuralReference,
-  contributions: Record<string, FileContribution>,
+  lookup: SymbolLookup,
 ): StructuralSymbol | null {
   const candidates = moduleCandidates(reference.path, reference.targetName);
   for (const candidate of candidates) {
-    const contribution = contributions[candidate];
-    const file = contribution?.symbols.find((symbol) => symbol.kind === "file");
+    const file = lookup.fileSymbol(candidate);
     if (file !== undefined) return file;
   }
-  const suffixMatches = Object.values(contributions)
-    .filter((contribution) =>
-      candidates.some((candidate) => contribution.path.endsWith(`/${candidate}`)),
-    )
-    .map((contribution) => contribution.symbols.find((symbol) => symbol.kind === "file"))
-    .filter((symbol): symbol is StructuralSymbol => symbol !== undefined);
+  const suffixMatches = lookup.fileSymbolsByPathSuffix(candidates);
   if (suffixMatches.length === 1) return suffixMatches[0] ?? null;
   return null;
 }
 
-export interface StructuralResolutionResult {
-  edges: StructuralEdge[];
-  metrics: StructuralResolutionMetrics;
-  metricsByFile: Record<string, StructuralResolutionMetrics>;
+function hasUnknownReceiver(reference: StructuralReference): boolean {
+  const qualifier = reference.targetQualifier;
+  const explicitlyScoped = qualifier?.startsWith("this.") === true ||
+    qualifier?.startsWith("base.") === true ||
+    qualifier?.startsWith("self.") === true ||
+    qualifier?.startsWith("cls.") === true;
+  return qualifier !== null &&
+    qualifier !== reference.targetName &&
+    qualifier.includes(".") &&
+    !explicitlyScoped;
 }
 
-export function resolveStructuralGraph(
+interface ReferenceResolution {
+  target: StructuralSymbol | null;
+  ambiguous: boolean;
+  unknownReceiver: boolean;
+}
+
+function resolveReference(
+  reference: StructuralReference,
+  lookup: SymbolLookup,
+): ReferenceResolution {
+  let target: StructuralSymbol | null = null;
+  let ambiguous = false;
+  if (reference.kind === "references") {
+    const selected = resolveCrossLayerTarget(reference, lookup);
+    target = selected.target;
+    ambiguous = selected.ambiguous;
+  } else if (reference.kind === "import") {
+    target = resolveImport(reference, lookup);
+  }
+  if (reference.kind !== "references" && target === null && reference.targetQualifier !== null) {
+    const qualifiedCandidates = lookup.symbolsByQualifiedName(reference.targetQualifier);
+    const localExact = selectUnique(
+      reference,
+      qualifiedCandidates.filter((symbol) => symbol.path === reference.path),
+    );
+    const exact = selectUnique(reference, qualifiedCandidates);
+    const suffix = localExact.target === null && exact.target === null
+      ? selectUnique(reference, lookup.symbolsByQualifiedSuffix(reference.targetQualifier))
+      : { target: null, ambiguous: false };
+    target = localExact.target ?? exact.target ?? suffix.target;
+    ambiguous ||= localExact.ambiguous || exact.ambiguous || suffix.ambiguous;
+  }
+  const unknownReceiver = hasUnknownReceiver(reference);
+  if (reference.kind !== "references" && target === null && !unknownReceiver) {
+    const scoped = scopedTarget(reference, lookup);
+    target = scoped.target;
+    ambiguous ||= scoped.ambiguous;
+  }
+  if (reference.kind !== "references" && target === null && !unknownReceiver) {
+    const named = selectUnique(reference, lookup.symbolsByName(reference.targetName));
+    target = named.target;
+    ambiguous ||= named.ambiguous;
+  }
+  return { target, ambiguous, unknownReceiver };
+}
+
+export interface FileResolution {
+  /** The resolved target of each reference, in order; null when unresolved. */
+  targets: Array<StructuralSymbol | null>;
+  metrics: StructuralResolutionMetrics;
+}
+
+/** Resolves the references of one file against a symbol lookup. */
+export function resolveFileReferences(
+  lookup: SymbolLookup,
+  references: readonly StructuralReference[],
+): FileResolution {
+  const metrics: StructuralResolutionMetrics = {
+    resolvedReferences: 0,
+    unresolvedReferences: 0,
+    ambiguousReferences: 0,
+    unknownReceiverReferences: 0,
+  };
+  const targets: Array<StructuralSymbol | null> = [];
+  for (const reference of references) {
+    const resolved = resolveReference(reference, lookup);
+    targets.push(resolved.target);
+    if (resolved.target !== null) {
+      metrics.resolvedReferences += 1;
+      continue;
+    }
+    if (resolved.ambiguous) metrics.ambiguousReferences += 1;
+    else metrics.unresolvedReferences += 1;
+    if (resolved.unknownReceiver) metrics.unknownReceiverReferences += 1;
+  }
+  return { targets, metrics };
+}
+
+/**
+ * The names a lookup is asked for while these references are resolved. A
+ * lookup backed by a database loads them in a few statements instead of one
+ * statement per probe. A name missing from this set is still answered, only
+ * more slowly, so the set does not affect the result.
+ */
+export function resolutionLookupKeys(
+  lookup: SymbolLookup,
+  references: readonly StructuralReference[],
+): ResolutionLookupKeys {
+  const names = new Set<string>();
+  const qualifiedNames = new Set<string>();
+  const qualifiedSuffixes = new Set<string>();
+  for (const reference of references) {
+    if (reference.kind === "references") {
+      const raw = crossLayerTargetName(reference);
+      names.add(raw);
+      qualifiedNames.add(raw);
+      continue;
+    }
+    if (reference.targetQualifier !== null) {
+      qualifiedNames.add(reference.targetQualifier);
+      qualifiedSuffixes.add(reference.targetQualifier);
+    }
+    if (hasUnknownReceiver(reference)) continue;
+    visitScopedQualifiedNames(reference, lookup, (qualifiedName) => {
+      qualifiedNames.add(qualifiedName);
+      return false;
+    });
+    names.add(reference.targetName);
+  }
+  return { names, qualifiedNames, qualifiedSuffixes };
+}
+
+/** A lookup over contributions that are already in memory. */
+export function createContributionLookup(
   contributions: Record<string, FileContribution>,
-  paths?: ReadonlySet<string>,
-): StructuralResolutionResult {
+): SymbolLookup {
   const byName = new Map<string, StructuralSymbol[]>();
   const byQualifiedName = new Map<string, StructuralSymbol[]>();
   const byQualifiedSuffix = new Map<string, StructuralSymbol[]>();
@@ -275,84 +392,61 @@ export function resolveStructuralGraph(
       }
     }
   }
+  return {
+    symbolById: (id) => byId.get(id),
+    symbolsByName: (name) => byName.get(name) ?? [],
+    symbolsByQualifiedName: (qualifiedName) => byQualifiedName.get(qualifiedName) ?? [],
+    symbolsByQualifiedSuffix: (suffix) => byQualifiedSuffix.get(suffix) ?? [],
+    hasFile: (path) => contributions[path] !== undefined,
+    fileSymbol: (path) => contributions[path]?.symbols.find((symbol) => symbol.kind === "file"),
+    headings: (path) =>
+      contributions[path]?.symbols.filter((symbol) => symbol.kind === "heading") ?? [],
+    fileSymbolsByPathSuffix: (suffixes) =>
+      Object.values(contributions)
+        .filter((contribution) =>
+          suffixes.some((suffix) => contribution.path.endsWith(`/${suffix}`)),
+        )
+        .map((contribution) => contribution.symbols.find((symbol) => symbol.kind === "file"))
+        .filter((symbol): symbol is StructuralSymbol => symbol !== undefined),
+  };
+}
 
+function structuralEdge(
+  reference: StructuralReference,
+  target: StructuralSymbol,
+): StructuralEdge {
+  return {
+    id: `${reference.ownerSymbolId}|${reference.kind}|${target.id}|${reference.id}`,
+    from: reference.ownerSymbolId,
+    to: target.id,
+    kind: reference.kind,
+    referenceId: reference.id,
+  };
+}
+
+export interface StructuralResolutionResult {
+  edges: StructuralEdge[];
+  metrics: StructuralResolutionMetrics;
+  metricsByFile: Record<string, StructuralResolutionMetrics>;
+}
+
+export function resolveStructuralGraph(
+  contributions: Record<string, FileContribution>,
+  paths?: ReadonlySet<string>,
+): StructuralResolutionResult {
+  const lookup = createContributionLookup(contributions);
   const edges = new Map<string, StructuralEdge>();
   const metricsByFile: Record<string, StructuralResolutionMetrics> = {};
   for (const contribution of Object.values(contributions)) {
     if (paths !== undefined && !paths.has(contribution.path)) continue;
-    const fileMetrics: StructuralResolutionMetrics = {
-      resolvedReferences: 0,
-      unresolvedReferences: 0,
-      ambiguousReferences: 0,
-      unknownReceiverReferences: 0,
-    };
-    for (const reference of contribution.references) {
-      let target: StructuralSymbol | null = null;
-      let ambiguous = false;
-      if (reference.kind === "references") {
-        const selected = resolveCrossLayerTarget(
-          reference,
-          contributions,
-          byName,
-          byQualifiedName,
-        );
-        target = selected.target;
-        ambiguous = selected.ambiguous;
-      } else if (reference.kind === "import") {
-        target = resolveImport(reference, contributions);
-      }
-      if (reference.kind !== "references" && target === null && reference.targetQualifier !== null) {
-        const qualifiedCandidates = byQualifiedName.get(reference.targetQualifier) ?? [];
-        const localExact = selectUnique(
-          reference,
-          qualifiedCandidates.filter((symbol) => symbol.path === reference.path),
-        );
-        const exact = selectUnique(
-          reference,
-          qualifiedCandidates,
-        );
-        const suffix = localExact.target === null && exact.target === null
-          ? selectUnique(reference, byQualifiedSuffix.get(reference.targetQualifier) ?? [])
-          : { target: null, ambiguous: false };
-        target = localExact.target ?? exact.target ?? suffix.target;
-        ambiguous ||= localExact.ambiguous || exact.ambiguous || suffix.ambiguous;
-      }
-      const qualifier = reference.targetQualifier;
-      const explicitlyScoped = qualifier?.startsWith("this.") === true ||
-        qualifier?.startsWith("base.") === true ||
-        qualifier?.startsWith("self.") === true ||
-        qualifier?.startsWith("cls.") === true;
-      const hasUnknownReceiver = qualifier !== null &&
-        qualifier !== reference.targetName &&
-        qualifier.includes(".") &&
-        !explicitlyScoped;
-      if (reference.kind !== "references" && target === null && !hasUnknownReceiver) {
-        const scoped = scopedTarget(reference, byId, byQualifiedName);
-        target = scoped.target;
-        ambiguous ||= scoped.ambiguous;
-      }
-      if (reference.kind !== "references" && target === null && !hasUnknownReceiver) {
-        const named = selectUnique(reference, byName.get(reference.targetName) ?? []);
-        target = named.target;
-        ambiguous ||= named.ambiguous;
-      }
-      if (target === null) {
-        if (ambiguous) fileMetrics.ambiguousReferences += 1;
-        else fileMetrics.unresolvedReferences += 1;
-        if (hasUnknownReceiver) fileMetrics.unknownReceiverReferences += 1;
-        continue;
-      }
-      fileMetrics.resolvedReferences += 1;
-      const id = `${reference.ownerSymbolId}|${reference.kind}|${target.id}|${reference.id}`;
-      edges.set(id, {
-        id,
-        from: reference.ownerSymbolId,
-        to: target.id,
-        kind: reference.kind,
-        referenceId: reference.id,
-      });
-    }
-    metricsByFile[contribution.path] = fileMetrics;
+    const resolved = resolveFileReferences(lookup, contribution.references);
+    contribution.references.forEach((reference, index) => {
+      const target = resolved.targets[index];
+      if (target === null || target === undefined) return;
+      const edge = structuralEdge(reference, target);
+      edges.set(edge.id, edge);
+    });
+    metricsByFile[contribution.path] = resolved.metrics;
   }
   const metrics = Object.values(metricsByFile).reduce<StructuralResolutionMetrics>(
     (total, value) => ({
@@ -380,12 +474,4 @@ export function resolveStructuralEdges(
   contributions: Record<string, FileContribution>,
 ): StructuralEdge[] {
   return resolveStructuralGraph(contributions).edges;
-}
-
-export function symbolsById(index: StructuralIndex): Map<string, StructuralSymbol> {
-  return new Map(
-    Object.values(index.contributions)
-      .flatMap((contribution) => contribution.symbols)
-      .map((symbol) => [symbol.id, symbol]),
-  );
 }

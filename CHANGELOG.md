@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.11.0 - 2026-11-30
+
+### Changed
+
+- The disposable structural index is one SQLite database,
+  `.semantic-trellis/local/structural-index.sqlite`, read through indexes. No
+  process loads the whole index any more, so heap no longer grows with the
+  number of symbols, references, or edges. On generated C# repositories of
+  3.6 to 28.5 MB, heap after a first build went from 73-363 MB to 36-59 MB, and
+  what still grows is the bounded source cache. A 57 MB repository builds
+  within a 200 MB heap limit that 0.10.6 exhausts at 14 MB. See ADR 0024.
+- Node.js 22.13 or newer is required. The index uses the SQLite module built
+  into Node.js, so no package is added.
+- Structural cache schema is version 10. Older local indexes are discarded and
+  rebuilt once, and `structural-index.jsonl` and `structural-index.json` are
+  removed. The first sync after upgrading has no earlier structural state, so
+  it labels changed files `symbol-signature-changed`.
+- A build holds one file's source and contribution at a time and replaces only
+  the rows of changed files. An interrupted build resumes: stored files whose
+  hash still matches are not parsed again.
+- Grep reads sources in small batches and keeps only the groups it can return,
+  instead of holding every source file for the whole call.
+- `buildStructuralIndex` still returns `index`, but it is read from the
+  database on first access. Query functions accept a reader as well as an
+  in-memory index, and `withStructuralIndex` opens one for a read.
+
 ## 0.10.6 - 2026-11-30
 
 ### Fixed

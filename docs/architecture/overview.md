@@ -62,22 +62,28 @@ The maintenance engine compares the current repository inventory with the last
 local snapshot. It emits added, changed, and removed files and maps those files
 to curated nodes through source provenance.
 
-Symbol-level maintenance removes a changed file's previous contribution and
-inserts the new one while replaying unchanged contributions. A persisted
-target-name reverse index identifies unchanged files whose references may be
-affected by changed definitions. Resolution-relevant symbol identities are
-compared before propagation, so implementation-only edits stay within their
-owning file. Only changed and affected files are re-resolved; an unchanged
-refresh skips edge resolution and index persistence entirely.
+The structural index is one SQLite database that no process loads as a whole.
+Symbol-level maintenance replaces a changed file's rows in one transaction and
+leaves every other file's rows in place. A target-name index identifies
+unchanged files whose references may be affected by changed definitions.
+Resolution-relevant symbol identities are compared before propagation, so
+implementation-only edits stay within their owning file. Only changed and
+affected files are re-resolved; an unchanged refresh skips edge resolution and
+writes nothing.
 
-A refresh yields to the event loop after each parsed file so native parser
-memory is released during the build, and one refresh runs at a time per
-repository. Overlapping callers wait for the running refresh and then reuse its
-result instead of parsing the same files again.
+A refresh holds one file's source and contribution at a time. It yields to the
+event loop after each parsed file so native parser memory is released during
+the build, and one refresh runs at a time per repository. Overlapping callers
+wait for the running refresh and then reuse its result instead of parsing the
+same files again. An interrupted refresh leaves the index marked incomplete;
+the next one reuses every stored file whose hash still matches and resolves
+the files that are still marked.
 
-Read queries use the cached in-process index, probe Git deltas or source stats,
-and repair stale contributions once before retrying. Source reads are verified
-and cached by content hash within a bounded least-recently-used budget, with
+Read queries open the index, probe Git deltas or source stats, repair stale
+contributions once before retrying, and close the index again. Each query
+reads the rows it needs through indexes, so its memory follows the size of its
+result instead of the size of the repository. Source reads are verified and
+cached by content hash within a bounded least-recently-used budget, with
 byte-order-mark-aware decoding. Natural-language
 `ask` retrieval combines ranked symbols, bounded verified source bodies, up to
 two direct callee cruxes, and the best matching curated-node summaries in one
@@ -148,11 +154,14 @@ Application use cases
     |----------------------|
 Domain rules        Infrastructure adapters
     |                       |
-Provider ports       File system and JSON storage
+Provider ports       File system, JSON, and SQLite storage
 ```
 
 The domain layer is platform independent. AI providers, parser runtimes,
-databases, and MCP are adapters at the boundary.
+databases, and MCP are adapters at the boundary. Structural queries and the
+resolver read the index through ports in `src/ports/structural-index.ts`. The
+SQLite adapter in `src/infrastructure/` implements them, and a reader over an
+in-memory index in `src/structural/` serves tests and small fixtures.
 
 ## Agent boundary
 
@@ -180,5 +189,4 @@ unless the exact patch operation explicitly carries `overrideLocked: true`.
 - symbol contribution index;
 - impact propagation engine;
 - interactive review UI;
-- MCP and coding-agent integrations;
-- local database projection for large repositories.
+- MCP and coding-agent integrations.

@@ -46,31 +46,43 @@ that field existed are read with a null delta. Entries selected
 by `mark-reviewed` participate in the curation validation token so a newer delta
 for the same path cannot be cleared by an older approval.
 
-### `.semantic-trellis/local/structural-index.jsonl`
+### `.semantic-trellis/local/structural-index.sqlite`
 
 Disposable per-file structural contributions and their resolved edges, stored
-as newline-delimited JSON records: one header, one record per contribution,
-bounded batches for edges and lookup maps, and one end record with the
-contribution and edge counts. Both the writer and the reader stream records,
-so the document size is not limited by the maximum string length. Each
-contribution is keyed by repository-relative path, source hash, language, and
-extractor version and contains symbols, unresolved references, and parser
-diagnostics. Callable symbols include accepted argument ranges, references
-include observed argument counts, C# declarations record partial identity, and
-Python and Lua dynamic calls use the `invoke` relation.
-The index also stores repository revision/untracked state, per-file resolution
-metrics, and target-name reverse references for incremental edge repair. An
-unchanged file reuses its contribution without parsing. A clean Git tree whose
-revision matches the index skips the repository scan. Repeated reads compare indexed file and directory timestamps and skip Git
-status when that stamp is unchanged. The current structural
-cache schema is version 9; older local indexes are discarded and rebuilt.
-Version 8 adds heading, table, and sheet symbols plus `references` edges for
-Markdown links and code-to-document or code-to-projection mentions. Version 9
-replaces the single JSON document `structural-index.json` with the record
-format above; the legacy file is removed on the first save, and an index
-without a matching end record is rebuilt. Each index
-also stores an extractor fingerprint; a missing or different fingerprint forces
-one rebuild.
+in one SQLite database that is read through indexes and never loaded as a
+whole. Each contribution is keyed by repository-relative path, source hash,
+language, and extractor version and contains symbols, unresolved references,
+and parser diagnostics. Callable symbols include accepted argument ranges,
+references include observed argument counts, C# declarations record partial
+identity, and Python and Lua dynamic calls use the `invoke` relation.
+
+The database has one table each for files, symbols, references, and parser
+diagnostics, a table that maps each symbol id to an integer key, a table of
+definition names that changed since the last resolution pass, and a key-value
+table for the header. A resolved edge is a reference row that carries the key
+of its target symbol; there is no separate edge table. Indexes on symbol name,
+qualified name, reference owner, reference target, and reference target name
+replace the lookup maps that earlier versions kept in memory.
+
+The header stores repository revision and untracked state, the extractor
+fingerprint, metric totals, and whether the last build completed. Each file
+row stores its resolution metrics. An unchanged file reuses its rows without
+parsing, and a changed file replaces only its own rows. A clean Git tree whose
+revision matches the index skips the repository scan. Repeated reads compare
+indexed file and directory timestamps and skip Git status when that stamp is
+unchanged. A missing or different extractor fingerprint forces one rebuild.
+
+The current structural cache schema is version 10, stored in the database's
+`user_version`. A database of another version is emptied and rebuilt, and a
+file that is not a database is replaced. Version 8 adds heading, table, and
+sheet symbols plus `references` edges for Markdown links and code-to-document
+or code-to-projection mentions. Version 9 stored newline-delimited records in
+`structural-index.jsonl`, and earlier versions one JSON document in
+`structural-index.json`; both files are removed when the database is created.
+
+While a process has the index open, SQLite keeps `structural-index.sqlite-wal`
+and `structural-index.sqlite-shm` next to it and removes them when the last
+connection closes. No process keeps the index open between calls.
 
 ### `.semantic-trellis/local/agent-bootstrap.json`
 

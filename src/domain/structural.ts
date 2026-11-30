@@ -1,4 +1,4 @@
-export const STRUCTURAL_SCHEMA_VERSION = 9 as const;
+export const STRUCTURAL_SCHEMA_VERSION = 10 as const;
 
 export const STRUCTURAL_SYMBOL_KINDS = [
   "file",
@@ -38,6 +38,21 @@ export const STRUCTURAL_REFERENCE_KINDS = [
 ] as const;
 
 export type StructuralReferenceKind = (typeof STRUCTURAL_REFERENCE_KINDS)[number];
+
+/** Languages whose contributions describe documents instead of code. */
+export const STRUCTURAL_DOCUMENT_LANGUAGES: ReadonlySet<string> = new Set([
+  "markdown",
+  "strellis-json",
+]);
+
+export function isStructuralDocumentLanguage(language: string): boolean {
+  return STRUCTURAL_DOCUMENT_LANGUAGES.has(language);
+}
+
+/** Whether a lower-cased repository-relative path belongs to a test tree. */
+export function isLowerCaseTestPath(lowerCasePath: string): boolean {
+  return /(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|\.(?:test|spec)\./.test(lowerCasePath);
+}
 
 export interface SourceSpan {
   startLine: number;
@@ -104,6 +119,13 @@ export interface StructuralEdge {
   referenceId: string;
 }
 
+/**
+ * A complete structural index held in memory.
+ *
+ * The persisted index is a database that is read through
+ * `StructuralIndexReader`; this value form is for tests, small fixtures, and
+ * callers that explicitly ask for the whole index.
+ */
 export interface StructuralIndex {
   schemaVersion: typeof STRUCTURAL_SCHEMA_VERSION;
   discoveryMode: "git" | "filesystem";
@@ -146,7 +168,11 @@ export interface StructuralBuildMetrics {
 }
 
 export interface StructuralBuildResult {
-  index: StructuralIndex;
+  /**
+   * The complete index, read from the store on first access. This grows with
+   * the repository; queries should use a `StructuralIndexReader` instead.
+   */
+  readonly index: StructuralIndex;
   metrics: StructuralBuildMetrics;
 }
 

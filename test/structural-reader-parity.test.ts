@@ -1,0 +1,264 @@
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  buildStructuralIndex,
+  initializeProject,
+  withStructuralIndex,
+} from "../src/application/index.js";
+import { reviewStructureFromIndex } from "../src/domain/review.js";
+import type { StructuralIndex, TraceDirection } from "../src/domain/structural.js";
+import type { StructuralIndexReader } from "../src/ports/structural-index.js";
+import { createMemoryIndexReader } from "../src/structural/memory-index.js";
+import {
+  resolveSymbolQuery,
+  searchStructuralSymbols,
+  selectCalleeCruxSymbols,
+  suggestStructuralSymbols,
+  symbolsForFile,
+  traceStructuralGraph,
+} from "../src/structural/queries.js";
+import { collectReviewStructure } from "../src/structural/review-structure.js";
+
+const execFileAsync = promisify(execFile);
+
+const FILES: Record<string, string> = {
+  "src/domain/order.ts": [
+    "export interface Order { id: string; total: number }",
+    "export class OrderBook {",
+    "  private readonly orders: Order[] = [];",
+    "  add(order: Order): void { this.orders.push(order); }",
+    "  total(): number { return sumTotals(this.orders); }",
+    "}",
+    "export function sumTotals(orders: Order[]): number {",
+    "  return orders.reduce((total, order) => total + order.total, 0);",
+    "}",
+    "",
+  ].join("\n"),
+  "src/domain/pricing.ts": [
+    'import { sumTotals, type Order } from "./order.js";',
+    "export function applyDiscount(orders: Order[], rate: number): number {",
+    "  return sumTotals(orders) * (1 - rate);",
+    "}",
+    "export function validateRate(rate: number): boolean {",
+    "  return rate >= 0 && rate <= 1;",
+    "}",
+    "",
+  ].join("\n"),
+  "src/application/checkout.ts": [
+    'import { OrderBook } from "../domain/order.js";',
+    'import { applyDiscount, validateRate } from "../domain/pricing.js";',
+    'import { saveReceipt } from "../infrastructure/receipts.js";',
+    "export function checkout(book: OrderBook, rate: number): number {",
+    '  if (!validateRate(rate)) throw new Error("docs/pricing.md");',
+    "  const total = applyDiscount([], rate) + book.total();",
+    "  saveReceipt(total);",
+    "  return total;",
+    "}",
+    "export function checkoutAll(books: OrderBook[], rate: number): number {",
+    "  return books.reduce((total, book) => total + checkout(book, rate), 0);",
+    "}",
+    "",
+  ].join("\n"),
+  "src/infrastructure/receipts.ts": [
+    "export function saveReceipt(total: number): void {",
+    "  void total;",
+    "}",
+    "export function loadReceipts(): number[] {",
+    "  return [];",
+    "}",
+    "",
+  ].join("\n"),
+  "test/checkout.test.ts": [
+    'import { checkout } from "../src/application/checkout.js";',
+    'import { OrderBook } from "../src/domain/order.js";',
+    "export function verifyCheckout(): number {",
+    "  return checkout(new OrderBook(), 0);",
+    "}",
+    "",
+  ].join("\n"),
+  "docs/pricing.md": [
+    "# Pricing",
+    "",
+    "## Discount rules",
+    "",
+    "See [orders](../src/domain/order.ts).",
+    "",
+  ].join("\n"),
+};
+
+const SEARCHES = [
+  "checkout",
+  "sum totals",
+  "apply discount rate",
+  "orders",
+  "OrderBook.total",
+  "receipt",
+  "verify checkout",
+  "test",
+  "pricing",
+  "zzz-nothing-matches",
+  "a",
+  "+",
+  "validate rates and discounts for every order book total",
+  // More distinct terms than one statement carries inline.
+  `${Array.from({ length: 70 }, (_, index) => `word${index}`).join(" ")} checkout total`,
+];
+
+let root: string;
+let index: StructuralIndex;
+let memory: StructuralIndexReader;
+
+function withStore<T>(read: (reader: StructuralIndexReader) => T): Promise<T> {
+  return withStructuralIndex(root, { repairStale: false }, (reader) => read(reader));
+}
+
+beforeAll(async () => {
+  root = await mkdtemp(join(tmpdir(), "semantic-trellis-parity-"));
+  for (const [path, content] of Object.entries(FILES)) {
+    const absolute = join(root, ...path.split("/"));
+    await mkdir(dirname(absolute), { recursive: true });
+    await writeFile(absolute, content, "utf8");
+  }
+  await execFileAsync("git", ["init", "--quiet"], { cwd: root, windowsHide: true });
+  await initializeProject(root);
+  index = (await buildStructuralIndex(root)).index;
+  memory = createMemoryIndexReader(index);
+});
+
+afterAll(async () => {
+  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+describe("structural readers", () => {
+  it("builds an index with cross-file and cross-layer edges", () => {
+    expect(Object.keys(index.contributions).sort()).toEqual(Object.keys(FILES).sort());
+    expect(index.edges.some((edge) => edge.kind === "call")).toBe(true);
+    expect(index.edges.some((edge) => edge.kind === "import")).toBe(true);
+    expect(index.edges.some((edge) => edge.kind === "references")).toBe(true);
+  });
+
+  it("returns the same search hits from memory and from the database", async () => {
+    const curated = new Map([["src/domain/order.ts", ["orders-node"]]]);
+    await withStore((reader) => {
+      for (const query of SEARCHES) {
+        for (const limit of [1, 3, 20, 200]) {
+          for (const prefix of [null, "src", "src/domain", "test", "src/domain/order.ts"]) {
+            expect(
+              searchStructuralSymbols(reader, query, limit, curated, prefix),
+              `${query} | ${limit} | ${prefix}`,
+            ).toEqual(searchStructuralSymbols(memory, query, limit, curated, prefix));
+          }
+        }
+      }
+    });
+  });
+
+  it("fills the hit list with callables and types when nothing matches", async () => {
+    const hits = await withStore((reader) =>
+      searchStructuralSymbols(reader, "zzz-nothing-matches", 200),
+    );
+    expect(hits.length).toBeGreaterThan(0);
+    expect(hits.every((hit) => hit.matchedFields.length === 0)).toBe(true);
+    expect(new Set(hits.map((hit) => hit.score))).toEqual(new Set([8, 4, 2]));
+    expect(hits).toEqual(searchStructuralSymbols(index, "zzz-nothing-matches", 200));
+  });
+
+  it("returns the same traces, suggestions, and symbol lookups", async () => {
+    const directions: TraceDirection[] = ["incoming", "outgoing", "both"];
+    const queries = [
+      "sumTotals",
+      "checkout",
+      "OrderBook.total",
+      "src/domain/order.ts#function:sumTotals",
+      "Pricing",
+      "total",
+      "sumTotal",
+      "nothing here",
+      "",
+    ];
+    await withStore((reader) => {
+      for (const query of queries) {
+        expect(resolveSymbolQuery(reader, query), query)
+          .toEqual(resolveSymbolQuery(memory, query));
+        expect(suggestStructuralSymbols(reader, query, 5), query)
+          .toEqual(suggestStructuralSymbols(memory, query, 5));
+        for (const direction of directions) {
+          for (const depth of [0, 1, 3]) {
+            expect(
+              traceStructuralGraph(reader, query, direction, depth),
+              `${query} | ${direction} | ${depth}`,
+            ).toEqual(traceStructuralGraph(memory, query, direction, depth));
+          }
+        }
+      }
+    });
+  });
+
+  it("returns the same callee cruxes and file symbols", async () => {
+    await withStore((reader) => {
+      for (const query of ["checkout", "apply discount", "verify checkout"]) {
+        const hits = searchStructuralSymbols(memory, query, 4);
+        expect(selectCalleeCruxSymbols(reader, hits, query, 2), query)
+          .toEqual(selectCalleeCruxSymbols(memory, hits, query, 2));
+      }
+      for (const file of ["src/domain/order.ts", "pricing.ts", "docs/pricing.md"]) {
+        expect(symbolsForFile(reader, file), file).toEqual(symbolsForFile(memory, file));
+      }
+    });
+    await expect(withStore((reader) => symbolsForFile(reader, "absent.ts")))
+      .rejects.toThrow("No indexed file matches absent.ts.");
+  });
+
+  it("reads the same primitives through both readers", async () => {
+    const ids = Object.values(index.contributions)
+      .flatMap((contribution) => contribution.symbols)
+      .map((symbol) => symbol.id);
+    const sortEdges = <T extends { id: string }>(edges: T[]): T[] =>
+      [...edges].sort((left, right) => left.id.localeCompare(right.id));
+    await withStore((reader) => {
+      expect(reader.header()).toEqual(memory.header());
+      expect(reader.totals()).toEqual(memory.totals());
+      expect(reader.fileCount()).toBe(memory.fileCount());
+      expect(reader.fileCount("src/domain")).toBe(2);
+      expect(reader.filePage(null, 100)).toEqual(memory.filePage(null, 100));
+      expect(reader.filePage("src/domain/order.ts", 2, "src")).toEqual(
+        memory.filePage("src/domain/order.ts", 2, "src"),
+      );
+      expect(reader.directoryPage(null, 100)).toEqual(memory.directoryPage(null, 100));
+      expect(reader.symbolsById(ids)).toEqual(memory.symbolsById(ids));
+      expect(sortEdges(reader.edgesFrom(ids))).toEqual(sortEdges(memory.edgesFrom(ids)));
+      expect(sortEdges(reader.edgesTo(ids))).toEqual(sortEdges(index.edges));
+      expect(reader.inDegrees(ids)).toEqual(memory.inDegrees(ids));
+      expect(reader.termFrequencies(["total", "order", "zzz"], null)).toEqual(
+        memory.termFrequencies(["total", "order", "zzz"], null),
+      );
+      expect(reader.termFrequencies(["total"], "src/domain")).toEqual(
+        memory.termFrequencies(["total"], "src/domain"),
+      );
+      for (const path of Object.keys(FILES)) {
+        expect(reader.contribution(path)).toEqual(index.contributions[path]);
+        expect(reader.symbolsInFile(path)).toEqual(memory.symbolsInFile(path));
+        expect(reader.symbolOutlines(path)).toEqual(memory.symbolOutlines(path));
+      }
+      expect(reader.symbolOutlines("src/absent.ts")).toEqual([]);
+    });
+  });
+
+  it("derives the same review facts as the complete index", async () => {
+    const paths = [...Object.keys(FILES), "src/absent.ts"];
+    const expected = reviewStructureFromIndex(index, paths);
+    const actual = await withStore((reader) => collectReviewStructure(reader, paths));
+    expect([...actual.keys()].sort()).toEqual([...expected.keys()].sort());
+    for (const [path, facts] of expected) {
+      expect(actual.get(path)?.symbols, path).toEqual(facts.symbols);
+      expect([...(actual.get(path)?.crossReferences ?? [])], path)
+        .toEqual([...facts.crossReferences]);
+    }
+    expect([...(expected.get("src/domain/order.ts")?.crossReferences ?? [])].length)
+      .toBeGreaterThan(0);
+  });
+});

@@ -160,6 +160,8 @@ export interface RepositoryInventory {
 
 export interface RepositoryScanOptions {
   previousFiles?: readonly FileRecord[] | undefined;
+  /** Looked up before `previousFiles`; lets a caller answer from a store. */
+  previousFile?: ((path: string) => FileRecord | undefined) | undefined;
   captureSource?: ((path: string) => boolean) | undefined;
   forceHash?: boolean | ReadonlySet<string> | undefined;
 }
@@ -230,7 +232,8 @@ export async function scanRepositoryDetailed(
   );
   const sources: Record<string, string> = {};
   const files = await mapWithConcurrency(candidates, 16, async (candidate) => {
-    const previous = previousByPath.get(candidate.relativePath);
+    const previous = options.previousFile?.(candidate.relativePath) ??
+      previousByPath.get(candidate.relativePath);
     if (
       !mustHash(candidate.relativePath, options.forceHash) &&
       previous !== undefined &&

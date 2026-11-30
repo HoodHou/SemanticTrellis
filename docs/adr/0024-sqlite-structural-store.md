@@ -1,6 +1,6 @@
 # ADR 0024: Store the structural index in SQLite
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-30
 
 ## Context
@@ -61,8 +61,8 @@ siblings while a connection is open.
 
 | Table | Content |
 | --- | --- |
-| `meta` | Discovery mode, repository revision, untracked paths, extractor fingerprint, cross-layer fingerprint, build state, metric totals |
-| `files` | One row per contribution: path, basename, lowercase path, hash, size, modification time, language, extractor version, test-path flag, row counts, resolution metrics, needs-resolution flag |
+| `meta` | Discovery mode, repository revision, untracked paths, extractor fingerprint, cross-layer fingerprint and generation, build state, metric totals |
+| `files` | One row per contribution: path, basename, directory, lowercase path, hash, size, modification time, language, extractor version, test-path flag, document flag, cross-layer generation, row counts, resolution metrics, needs-resolution flag |
 | `symbol_ids` | Integer key for each symbol id string |
 | `symbols` | File, ordinal, key, name, qualified name, reversed qualified name, kind, span, signature, lowercase search text, parent key, call arity, partial flag |
 | `refs` | File, ordinal, reference id, owner key, kind, target name, target qualifier, argument count, line, column, resolved target key |
@@ -80,6 +80,7 @@ when it starts with the owner symbol id, and is rebuilt on read.
 | --- | --- |
 | `files(path)`, unique | `contributions[path]` |
 | `files(basename)` | The basename scan in `symbolsForFile` and the path-suffix scan for imports |
+| `files(directory)` | The directory list of the freshness stamp |
 | `symbol_ids(value)`, unique, and `symbols(key)` | `symbolsById` |
 | `symbols(file_id, ordinal)` | `contribution.symbols` |
 | `symbols(name)` | The resolver's name map and lookup by name |
@@ -132,9 +133,10 @@ The build never holds more than one file's source and contribution.
    records changed definition names in `pending_names`, and marks the file as
    needing resolution. The build yields to the event loop after each parsed
    file, as ADR 0023 requires.
-5. When the cross-layer fingerprint differs from the stored one, reread each
-   unchanged code file, one at a time, and rewrite its references only when
-   they differ.
+5. When the cross-layer fingerprint differs from the stored one, start a new
+   catalog generation. Reread each code file that carries an older
+   generation, one at a time, and rewrite its references only when they
+   differ.
 6. Mark the files that reference a pending name through the target-name
    index. When the file set changed, also mark the files that have imports.
 7. Resolve each marked file in its own transaction: load its references,
@@ -224,24 +226,54 @@ tell it which files are left to resolve.
   after the upgrade has no previous structural state, so it labels changed
   files `symbol-signature-changed` instead of clearing them.
 - An incremental build writes the changed rows instead of the whole index.
-- A first build writes rows and resolves through indexed lookups, which is
-  slower than in-heap maps. A throwaway probe on Node.js 24.13.0, on Windows
-  with the CPU saturated by other processes, wrote 200,000 symbol rows and
-  720,000 reference rows at 27,000-59,000 rows per second with the heap at
-  4 MB. The database was 190-270 MB.
-- Each query pays to open and close the database; the same probe measured
-  1.4-5 ms.
+- A first build stores rows and resolves through indexed lookups. On 80
+  generated files, 14.2 MB of source, parsing took 25.3 s, storing rows 1.5 s,
+  and resolving 1.8 s; resolving the same contributions in memory took 0.4 s.
+  The database is 48 MB.
+- Each query opens and closes the database. On the same sample a file-symbol
+  read takes 8 ms and a two-level trace 9 ms.
 - A read that spans several event-loop turns can observe rows committed by a
   build in another process. Each file's rows are consistent with each other
   and are bound to a source hash that is verified before source is returned.
+- Keys of removed symbols stay in `symbol_ids` until the index is rebuilt, so
+  a long-lived index grows slightly with every renamed or deleted symbol.
 - The index can no longer be inspected as text. The `sqlite3` shell reads it.
 
 ## Verification
 
-The change is accepted when `npm run verify` passes and a measurement on
-synthetic repositories of 20, 40, and 80 generated C# files of about 180 KB
-each shows `heapUsed` after a forced garbage collection staying roughly flat
-for a first build and for repeated grep, ask, and trace calls, where 0.10.6
-grows linearly. The measurement reports the source cache separately, because
-that cache fills up to its fixed budget, and reports first-build and
-incremental-build time against 0.10.6.
+Measured with `benchmarks/structural-store-memory.mjs` on Windows with Node.js
+24.13.0 while other processes loaded the CPU. The repositories are generated
+C# files of about 180 KB. Heap is `heapUsed` after a forced garbage
+collection, in megabytes.
+
+| Files | Source | 0.10.6 after first build | After first build | After 15 queries | Source cache | Without source cache |
+| --- | --- | --- | --- | --- | --- | --- |
+| 20 | 3.6 | 72.9 | 35.8 | 36.2 | 3.6 | 32.2 |
+| 40 | 7.1 | 113.6 | 37.2 | 37.7 | 7.1 | 30.1 |
+| 80 | 14.2 | 197.5 | 44.5 | 44.9 | 14.2 | 30.3 |
+| 160 | 28.5 | 362.7 | 58.9 | 59.2 | 28.5 | 30.4 |
+| 320 | 57.0 | not measured | 87.6 | 87.8 | 57.0 | 30.6 |
+| 640 | 114.0 | not measured | 94.6 | 95.5 | 63.9 | 30.7 |
+
+- Without the source cache the heap stays between 30 and 33 MB at every size.
+  The source cache holds each parsed source until it reaches the fixed budget
+  from ADR 0023, which the 640-file run does.
+- With `--max-old-space-size=200` the 320-file build and its queries complete
+  and peak resident memory is 573 MB. 0.10.6 runs out of heap under that
+  limit at 80 files.
+- Without a heap limit, peak resident memory was 402, 532, 569, 662, 734, and
+  1,028 MB. It still rises with the amount parsed. The limited run shows that
+  part of it is heap that V8 had not collected yet; the rest was not
+  attributed. 0.10.6 reached 984 MB at 160 files.
+- After one changed file the build took between 0.4 and 1.1 s at every size.
+  0.10.6 took between 1.3 and 4.0 s at 80 files and 3.3 s at 160.
+- Whole-build timings varied by up to three times between runs under that
+  load. Measured back to back at 80 files, the first build took 41.5 s and
+  0.10.6 took 40.2 s.
+- 0.10.6 and this change each indexed an identical copy of this repository,
+  112 files. Index contents and the results of ask, search, trace, grep, file
+  symbols, incremental builds, sync, review context, and bootstrap evidence
+  were equal in 1,001 comparisons. File modification times and the commit
+  hash differ between the copies and were ignored.
+- Three processes that built one repository at the same time, cold and after
+  two rounds of edits, produced the index of a single build.

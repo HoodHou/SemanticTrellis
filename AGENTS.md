@@ -46,6 +46,9 @@ Before changing architecture or storage behavior, read:
 - A bootstrap cannot be marked complete until chunk and file coverage are 100%
   and the curated graph audit is clean.
 - Every node must be able to cite repository-relative source paths.
+- Product code reads the structural index through `StructuralIndexReader` and
+  must not load the complete index into memory. Only
+  `src/infrastructure/sqlite.ts` imports `node:sqlite`.
 - New storage formats require a schema version and an ADR.
 - ADR identifiers are immutable after publication; gaps are allowed when a
   proposal is withdrawn or intentionally excluded.

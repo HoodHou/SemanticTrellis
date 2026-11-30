@@ -1,151 +1,105 @@
 import { performance } from "node:perf_hooks";
 import { readFile, stat } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
+import type { FileRecord } from "../domain/model.js";
 import {
-  STRUCTURAL_SCHEMA_VERSION,
+  isStructuralDocumentLanguage,
   type FileContribution,
+  type StructuralBuildMetrics,
   type StructuralBuildResult,
   type StructuralIndex,
 } from "../domain/structural.js";
-import { yieldToEventLoop } from "../infrastructure/event-loop.js";
+import { digestBytes, incrementalDigest } from "../infrastructure/digest.js";
+import { yieldBetweenBatches, yieldToEventLoop } from "../infrastructure/event-loop.js";
 import { loadConfig, loadSnapshot } from "../infrastructure/project-store.js";
 import { readGitRepositoryState } from "../infrastructure/repository-state.js";
 import { scanRepositoryDetailed } from "../infrastructure/repository-scanner.js";
-import { rememberVerifiedSource } from "../infrastructure/source-cache.js";
-import { loadStructuralIndex, saveStructuralIndex } from "../infrastructure/structural-store.js";
-import { decodeSourceText } from "../infrastructure/text-decoder.js";
-import { digestBytes } from "../infrastructure/digest.js";
 import {
-  attachCrossLayerReferences,
-  crossLayerFingerprint,
+  readVerifiedSource,
+  rememberVerifiedSource,
+} from "../infrastructure/source-cache.js";
+import {
+  createStructuralStore,
+  discardStructuralStore,
+  isUnreadableStructuralStore,
+  openStructuralStore,
+  type SqliteStructuralStore,
+} from "../infrastructure/sqlite-structural-store.js";
+import { decodeSourceText } from "../infrastructure/text-decoder.js";
+import type { LanguageAdapter } from "../ports/language-adapter.js";
+import type {
+  StructuralIndexHeaderUpdate,
+  StructuralIndexReader,
+  StructuralIndexWriter,
+} from "../ports/structural-index.js";
+import {
+  buildCrossLayerCatalog,
+  withCrossLayerReferences,
+  type CrossLayerCatalog,
 } from "../structural/cross-layer.js";
 import { EXTRACTOR_FINGERPRINT, pathMayHaveStructure } from "../structural/freshness.js";
-import { resolveStructuralGraph } from "../structural/resolver.js";
+import { resolutionLookupKeys, resolveFileReferences } from "../structural/resolver.js";
 
-function contributionReferenceNames(contribution: FileContribution): string[] {
-  const names = new Set<string>();
-  for (const reference of contribution.references) {
-    names.add(reference.targetName);
-    if (reference.kind === "import") names.add("__imports__");
-  }
-  return [...names].sort();
-}
-
-function resolutionDefinitionsByName(
-  contribution: FileContribution | undefined,
-): Map<string, string[]> {
-  const values = new Map<string, string[]>();
-  for (const symbol of contribution?.symbols ?? []) {
-    if (symbol.kind === "file") continue;
-    const definitions = values.get(symbol.name) ?? [];
-    definitions.push(`${symbol.kind}:${symbol.id}`);
-    values.set(symbol.name, definitions);
-  }
-  for (const definitions of values.values()) definitions.sort();
-  return values;
-}
-
-function changedDefinitionNames(
-  before: FileContribution | undefined,
-  after: FileContribution | undefined,
-): string[] {
-  const beforeByName = resolutionDefinitionsByName(before);
-  const afterByName = resolutionDefinitionsByName(after);
-  const names = new Set([...beforeByName.keys(), ...afterByName.keys()]);
-  return [...names]
-    .filter((name) => {
-      const beforeDefinitions = beforeByName.get(name) ?? [];
-      const afterDefinitions = afterByName.get(name) ?? [];
-      return beforeDefinitions.length !== afterDefinitions.length ||
-        beforeDefinitions.some((definition, index) => definition !== afterDefinitions[index]);
-    })
-    .sort();
-}
-
-function recordedStrings(record: Record<string, string[]>, key: string): string[] {
-  const value = record[key];
-  return Array.isArray(value) ? value : [];
-}
-
-function removeReferenceFile(
-  path: string,
-  referenceFilesByName: Record<string, string[]>,
-  referenceNamesByFile: Record<string, string[]>,
-): void {
-  const storedNames = referenceNamesByFile[path];
-  for (const name of Array.isArray(storedNames) ? storedNames : []) {
-    const storedPaths = referenceFilesByName[name];
-    const remaining = (Array.isArray(storedPaths) ? storedPaths : [])
-      .filter((candidate) => candidate !== path);
-    if (remaining.length === 0) delete referenceFilesByName[name];
-    else referenceFilesByName[name] = remaining;
-  }
-  delete referenceNamesByFile[path];
-}
-
-function addReferenceFile(
-  contribution: FileContribution,
-  referenceFilesByName: Record<string, string[]>,
-  referenceNamesByFile: Record<string, string[]>,
-): void {
-  const names = contributionReferenceNames(contribution);
-  referenceNamesByFile[contribution.path] = names;
-  for (const name of names) {
-    const storedPaths = referenceFilesByName[name];
-    referenceFilesByName[name] = [
-      ...new Set([
-        ...(Array.isArray(storedPaths) ? storedPaths : []),
-        contribution.path,
-      ]),
-    ].sort();
-  }
-}
-
-function aggregateResolution(
-  values: Record<string, StructuralIndex["resolution"]>,
-): StructuralIndex["resolution"] {
-  return Object.values(values).reduce(
-    (total, value) => ({
-      resolvedReferences: total.resolvedReferences + value.resolvedReferences,
-      unresolvedReferences: total.unresolvedReferences + value.unresolvedReferences,
-      ambiguousReferences: total.ambiguousReferences + value.ambiguousReferences,
-      unknownReceiverReferences:
-        total.unknownReceiverReferences + value.unknownReceiverReferences,
-    }),
-    {
-      resolvedReferences: 0,
-      unresolvedReferences: 0,
-      ambiguousReferences: 0,
-      unknownReceiverReferences: 0,
-    },
-  );
-}
+const FILE_PAGE = 512;
+const RESOLUTION_PAGE = 128;
+const YIELD_INTERVAL_MS = 25;
+const FINISH_ATTEMPTS = 5;
 
 function directoryAllowed(path: string, excluded: ReadonlySet<string>): boolean {
   return !path.split("/").some((segment) => excluded.has(segment.toLowerCase()));
 }
 
-function cachedStructuralResult(index: StructuralIndex, started: number): StructuralBuildResult {
-  const values = Object.values(index.contributions);
+function indexedMetrics(reader: StructuralIndexReader, durationMs: number): StructuralBuildMetrics {
+  const totals = reader.totals();
   return {
-    index,
-    metrics: {
-      discoveryMode: index.discoveryMode,
-      filesDiscovered: values.length,
-      filesSupported: values.length,
-      parsedFiles: 0,
-      reusedFiles: values.length,
-      removedFiles: 0,
-      resolvedFiles: 0,
-      symbols: values.reduce((total, contribution) => total + contribution.symbols.length, 0),
-      references: values.reduce((total, contribution) => total + contribution.references.length, 0),
-      diagnostics: values.reduce((total, contribution) => total + contribution.diagnostics.length, 0),
-      diagnosticFiles: values.filter((contribution) => contribution.diagnostics.length > 0).length,
-      edges: index.edges.length,
-      ...index.resolution,
-      durationMs: Number((performance.now() - started).toFixed(3)),
-    },
+    discoveryMode: reader.header().discoveryMode,
+    filesDiscovered: totals.files,
+    filesSupported: totals.files,
+    parsedFiles: 0,
+    reusedFiles: totals.files,
+    removedFiles: 0,
+    resolvedFiles: 0,
+    symbols: totals.symbols,
+    references: totals.references,
+    diagnostics: totals.diagnostics,
+    diagnosticFiles: totals.diagnosticFiles,
+    edges: totals.edges,
+    ...totals.resolution,
+    durationMs,
   };
+}
+
+function elapsed(started: number): number {
+  return Number((performance.now() - started).toFixed(3));
+}
+
+/**
+ * Reads the complete structural index into memory. Memory grows with the
+ * repository; queries should read through `withStructuralIndex` instead.
+ */
+export function materializeStructuralIndex(root: string): StructuralIndex {
+  const store = openStructuralStore(resolve(root));
+  if (store === null) throw new Error("The structural index has not been built.");
+  try {
+    return store.materialize();
+  } finally {
+    store.close();
+  }
+}
+
+function buildResult(root: string, metrics: StructuralBuildMetrics): StructuralBuildResult {
+  let index: StructuralIndex | undefined;
+  const result = { metrics } as StructuralBuildResult;
+  // Not enumerable, so copying or serializing a result never loads the index.
+  Object.defineProperty(result, "index", {
+    enumerable: false,
+    configurable: true,
+    get(): StructuralIndex {
+      index ??= materializeStructuralIndex(root);
+      return index;
+    },
+  });
+  return result;
 }
 
 interface FreshDirectoryStamp {
@@ -155,67 +109,83 @@ interface FreshDirectoryStamp {
 
 const freshDirectoryStamps = new Map<string, FreshDirectoryStamp>();
 
-async function directoryStamp(root: string, index: StructuralIndex): Promise<string> {
-  const directories = [...new Set([
-    root,
-    ...Object.keys(index.contributions).map((path) => resolve(root, dirname(path))),
-  ])].sort();
-  const stamps = await Promise.all(directories.map(async (directory) => {
-    try {
-      const fileStat = await stat(directory);
-      return `${directory}:${fileStat.mtimeMs}`;
-    } catch {
-      return `${directory}:missing`;
-    }
-  }));
-  return stamps.join("\n");
+async function directoryStampPart(directory: string): Promise<string> {
+  try {
+    const fileStat = await stat(directory);
+    return `${directory}:${fileStat.mtimeMs}\n`;
+  } catch {
+    return `${directory}:missing\n`;
+  }
 }
 
-async function indexedFilesDiffer(root: string, index: StructuralIndex): Promise<boolean> {
-  const contributions = Object.values(index.contributions);
-  let next = 0;
-  let differs = false;
-  await Promise.all(Array.from({ length: Math.min(32, contributions.length) }, async () => {
-    while (!differs && next < contributions.length) {
-      const current = contributions[next];
-      next += 1;
-      if (current === undefined) continue;
-      try {
-        const fileStat = await stat(resolve(root, current.path));
-        if (fileStat.size !== current.sourceSize || fileStat.mtimeMs !== current.sourceMtimeMs) {
+/** A digest of the modification times of the root and every indexed directory. */
+async function directoryStamp(root: string, reader: StructuralIndexReader): Promise<string> {
+  const digest = incrementalDigest();
+  digest.update(await directoryStampPart(root));
+  let after: string | null = null;
+  for (;;) {
+    const page = reader.directoryPage(after, FILE_PAGE);
+    if (page.length === 0) break;
+    const parts = await Promise.all(
+      page.map((directory) => directoryStampPart(resolve(root, directory))),
+    );
+    for (const part of parts) digest.update(part);
+    after = page[page.length - 1] ?? null;
+  }
+  return digest.digest();
+}
+
+async function indexedFilesDiffer(root: string, reader: StructuralIndexReader): Promise<boolean> {
+  let after: string | null = null;
+  for (;;) {
+    const page = reader.filePage(after, FILE_PAGE);
+    if (page.length === 0) return false;
+    let next = 0;
+    let differs = false;
+    await Promise.all(Array.from({ length: Math.min(32, page.length) }, async () => {
+      while (!differs && next < page.length) {
+        const current = page[next];
+        next += 1;
+        if (current === undefined) continue;
+        try {
+          const fileStat = await stat(resolve(root, current.path));
+          if (fileStat.size !== current.sourceSize || fileStat.mtimeMs !== current.sourceMtimeMs) {
+            differs = true;
+          }
+        } catch {
           differs = true;
         }
-      } catch {
-        differs = true;
       }
-    }
-  }));
-  return differs;
+    }));
+    if (differs) return true;
+    after = page[page.length - 1]?.path ?? null;
+  }
 }
 
-async function hasStaleContribution(root: string, index: StructuralIndex): Promise<boolean> {
-  if (index.extractorFingerprint !== EXTRACTOR_FINGERPRINT) {
+async function hasStaleContribution(root: string, reader: StructuralIndexReader): Promise<boolean> {
+  const header = reader.header();
+  if (!header.complete || header.extractorFingerprint !== EXTRACTOR_FINGERPRINT) {
     freshDirectoryStamps.delete(root);
     return true;
   }
-  if (index.discoveryMode === "git") {
-    if (await indexedFilesDiffer(root, index)) {
+  if (header.discoveryMode === "git") {
+    if (await indexedFilesDiffer(root, reader)) {
       freshDirectoryStamps.delete(root);
       return true;
     }
-    const directories = await directoryStamp(root, index);
+    const directories = await directoryStamp(root, reader);
     const fresh = freshDirectoryStamps.get(root);
     if (
       fresh !== undefined &&
-      fresh.revision === index.repositoryRevision &&
+      fresh.revision === header.repositoryRevision &&
       fresh.directories === directories
     ) {
       return false;
     }
   }
   const gitState = await readGitRepositoryState(root);
-  if (index.discoveryMode === "git" && gitState !== null) {
-    if (gitState.revision !== index.repositoryRevision) {
+  if (header.discoveryMode === "git" && gitState !== null) {
+    if (gitState.revision !== header.repositoryRevision) {
       return true;
     }
     const config = await loadConfig(root);
@@ -224,15 +194,15 @@ async function hasStaleContribution(root: string, index: StructuralIndex): Promi
     const relevantTracked = gitState.changedPaths.filter((path) =>
       !untracked.has(path) &&
       directoryAllowed(path, excluded) &&
-      (pathMayHaveStructure(path) || index.contributions[path] !== undefined),
+      (pathMayHaveStructure(path) || reader.file(path) !== null),
     );
     const structuralUntracked = gitState.untrackedPaths.filter((path) =>
       directoryAllowed(path, excluded) && pathMayHaveStructure(path),
     );
     if (relevantTracked.length === 0 && structuralUntracked.length === 0) {
       freshDirectoryStamps.set(root, {
-        revision: index.repositoryRevision ?? "",
-        directories: await directoryStamp(root, index),
+        revision: header.repositoryRevision ?? "",
+        directories: await directoryStamp(root, reader),
       });
       return false;
     }
@@ -253,24 +223,24 @@ async function hasStaleContribution(root: string, index: StructuralIndex): Promi
       }
     }
     untrackedPaths.sort();
-    if (JSON.stringify(untrackedPaths) !== JSON.stringify(index.untrackedPaths)) {
+    if (JSON.stringify(untrackedPaths) !== JSON.stringify(header.untrackedPaths)) {
       return true;
     }
     for (const path of gitState.changedPaths) {
-      const contribution = index.contributions[path];
+      const indexed = reader.file(path);
       const adapter = registry.adapterFor(path);
       if (!allowed(path)) {
-        if (contribution !== undefined) {
+        if (indexed !== null) {
           return true;
         }
         continue;
       }
-      if (contribution === undefined || adapter?.version !== contribution.extractorVersion) {
+      if (indexed === null || adapter?.version !== indexed.extractorVersion) {
         return true;
       }
       try {
         const bytes = await readFile(resolve(root, path));
-        if (digestBytes(bytes) !== contribution.hash) {
+        if (digestBytes(bytes) !== indexed.hash) {
           return true;
         }
       } catch {
@@ -278,34 +248,12 @@ async function hasStaleContribution(root: string, index: StructuralIndex): Promi
       }
     }
     freshDirectoryStamps.set(root, {
-      revision: index.repositoryRevision ?? "",
-      directories: await directoryStamp(root, index),
+      revision: header.repositoryRevision ?? "",
+      directories: await directoryStamp(root, reader),
     });
     return false;
   }
-
-  const contributions = Object.values(index.contributions);
-  let next = 0;
-  let stale = false;
-  await Promise.all(Array.from({ length: Math.min(32, contributions.length) }, async () => {
-    while (!stale && next < contributions.length) {
-      const current = contributions[next];
-      next += 1;
-      if (current === undefined) continue;
-      try {
-        const fileStat = await stat(resolve(root, current.path));
-        if (
-          fileStat.size !== current.sourceSize ||
-          fileStat.mtimeMs !== current.sourceMtimeMs
-        ) {
-          stale = true;
-        }
-      } catch {
-        stale = true;
-      }
-    }
-  }));
-  return stale;
+  return indexedFilesDiffer(root, reader);
 }
 
 const buildQueues = new Map<string, Promise<void>>();
@@ -330,10 +278,177 @@ export function buildStructuralIndex(root: string): Promise<StructuralBuildResul
 }
 
 async function runStructuralBuild(absoluteRoot: string): Promise<StructuralBuildResult> {
+  try {
+    return await refreshStructuralIndex(absoluteRoot);
+  } catch (error) {
+    if (!isUnreadableStructuralStore(error)) throw error;
+    // The index is disposable: an unreadable database is rebuilt from source.
+    discardStructuralStore(absoluteRoot);
+    return refreshStructuralIndex(absoluteRoot);
+  }
+}
+
+interface ParsedSource {
+  source: string;
+  hash: string;
+  size: number;
+  mtimeMs: number;
+}
+
+/** Reads one file for parsing and binds the source to the bytes that were read. */
+async function readSourceForParsing(root: string, file: FileRecord): Promise<ParsedSource> {
+  const absolutePath = resolve(root, file.path);
+  const bytes = await readFile(absolutePath);
+  const hash = digestBytes(bytes);
+  const source = decodeSourceText(bytes, file.path);
+  if (hash === file.hash) {
+    return { source, hash, size: file.size, mtimeMs: file.mtimeMs ?? 0 };
+  }
+  // The file changed after the scan; index what was read, not what was scanned.
+  const fileStat = await stat(absolutePath);
+  return { source, hash, size: bytes.length, mtimeMs: fileStat.mtimeMs };
+}
+
+interface BuildCounters {
+  filesSupported: number;
+  parsedFiles: number;
+  reusedFiles: number;
+  parsedDocuments: number;
+}
+
+async function refreshFile(
+  root: string,
+  store: StructuralIndexWriter,
+  file: FileRecord,
+  adapter: LanguageAdapter,
+  catalog: (() => CrossLayerCatalog) | null,
+  catalogEpoch: number,
+  trackDefinitions: boolean,
+  counters: BuildCounters,
+): Promise<void> {
+  counters.filesSupported += 1;
+  const prior = store.file(file.path);
+  if (
+    prior !== null &&
+    prior.hash === file.hash &&
+    prior.extractorVersion === adapter.version
+  ) {
+    if (prior.sourceSize !== file.size || prior.sourceMtimeMs !== (file.mtimeMs ?? 0)) {
+      store.touchFile(file.path, file.size, file.mtimeMs ?? 0);
+    }
+    counters.reusedFiles += 1;
+    return;
+  }
+  const parsed = await readSourceForParsing(root, file);
+  let contribution: FileContribution = adapter.extract({
+    path: file.path,
+    hash: parsed.hash,
+    size: parsed.size,
+    mtimeMs: parsed.mtimeMs,
+    source: parsed.source,
+  });
+  const document = isStructuralDocumentLanguage(contribution.language);
+  if (!document && catalog !== null) {
+    contribution = withCrossLayerReferences(contribution, parsed.source, catalog());
+  }
+  store.replaceFile(contribution, { document, catalogEpoch, trackDefinitions });
+  rememberVerifiedSource(root, file.path, parsed.hash, parsed.size, parsed.mtimeMs, parsed.source);
+  counters.parsedFiles += 1;
+  if (document) counters.parsedDocuments += 1;
+  // Parser trees are native memory released only between event-loop turns.
+  await yieldToEventLoop();
+}
+
+/** Rescans the literal references of code files that predate the catalog. */
+async function refreshLiteralReferences(
+  root: string,
+  store: StructuralIndexWriter,
+  catalog: CrossLayerCatalog,
+  catalogEpoch: number,
+): Promise<void> {
+  let after: string | null = null;
+  for (;;) {
+    const page = store.staleCatalogPage(catalogEpoch, after, RESOLUTION_PAGE);
+    if (page.length === 0) return;
+    const unchanged: string[] = [];
+    for (const path of page) {
+      const contribution = store.contribution(path);
+      if (contribution === null) continue;
+      let source: string;
+      try {
+        source = await readVerifiedSource(root, path, contribution.hash);
+      } catch {
+        // The file changed or disappeared; the next build parses it again.
+        continue;
+      }
+      const updated = withCrossLayerReferences(contribution, source, catalog);
+      if (updated === contribution) unchanged.push(path);
+      else store.replaceReferences(path, updated.references, catalogEpoch);
+    }
+    store.markCatalogEpoch(unchanged, catalogEpoch);
+    after = page[page.length - 1] ?? null;
+    await yieldBetweenBatches();
+  }
+}
+
+/** Resolves every file that is marked, one transaction per file. */
+async function resolvePendingFiles(store: StructuralIndexWriter): Promise<number> {
+  store.markPendingResolutions();
+  const lookup = store.symbolLookup();
+  let resolvedFiles = 0;
+  let lastYield = performance.now();
+  for (;;) {
+    const page = store.pendingResolutionPage(RESOLUTION_PAGE);
+    if (page.length === 0) return resolvedFiles;
+    let progressed = false;
+    for (const path of page) {
+      const input = store.resolutionInput(path);
+      if (input === null) continue;
+      lookup.useFileSymbols(input.symbols);
+      lookup.prime(resolutionLookupKeys(lookup, input.references));
+      const resolved = resolveFileReferences(lookup, input.references);
+      const stored = store.writeResolution(
+        path,
+        resolved.targets.map((target) => target?.id ?? null),
+        resolved.metrics,
+      );
+      if (stored) {
+        resolvedFiles += 1;
+        progressed = true;
+      }
+      if (performance.now() - lastYield >= YIELD_INTERVAL_MS) {
+        await yieldBetweenBatches();
+        lastYield = performance.now();
+      }
+    }
+    if (!progressed) {
+      throw new Error("Structural resolution made no progress; another process is rewriting the index.");
+    }
+  }
+}
+
+function sameHeader(
+  current: ReturnType<StructuralIndexReader["header"]>,
+  next: StructuralIndexHeaderUpdate,
+): boolean {
+  return current.complete &&
+    current.discoveryMode === next.discoveryMode &&
+    current.repositoryRevision === next.repositoryRevision &&
+    current.extractorFingerprint === next.extractorFingerprint &&
+    JSON.stringify(current.untrackedPaths) === JSON.stringify(next.untrackedPaths);
+}
+
+async function refreshStructuralIndex(absoluteRoot: string): Promise<StructuralBuildResult> {
   const started = performance.now();
-  const previous = await loadStructuralIndex(absoluteRoot);
-  if (previous !== null && !await hasStaleContribution(absoluteRoot, previous)) {
-    return cachedStructuralResult(previous, started);
+  const existing = openStructuralStore(absoluteRoot);
+  if (existing !== null) {
+    try {
+      if (!await hasStaleContribution(absoluteRoot, existing)) {
+        return buildResult(absoluteRoot, indexedMetrics(existing, elapsed(started)));
+      }
+    } finally {
+      existing.close();
+    }
   }
   const config = await loadConfig(absoluteRoot);
   const snapshot = await loadSnapshot(absoluteRoot);
@@ -343,273 +458,242 @@ async function runStructuralBuild(absoluteRoot: string): Promise<StructuralBuild
   const { createDefaultLanguageRegistry } = await import("../structural/registry.js");
   const registry = createDefaultLanguageRegistry();
   const repositoryState = await readGitRepositoryState(absoluteRoot);
-  const previousFileMap = new Map(
-    (snapshot?.files ?? []).map((file) => [file.path, file]),
-  );
-  for (const contribution of Object.values(previous?.contributions ?? {})) {
-    previousFileMap.set(contribution.path, {
-      path: contribution.path,
-      hash: contribution.hash,
-      size: contribution.sourceSize,
-      mtimeMs: contribution.sourceMtimeMs,
+  const store = createStructuralStore(absoluteRoot);
+  try {
+    const previous = store.header();
+    // An empty index resolves every file, so definition changes need no tracking.
+    const trackDefinitions = store.fileCount() > 0;
+    const snapshotFiles = new Map((snapshot?.files ?? []).map((file) => [file.path, file]));
+    const forceHash = repositoryState === null
+      ? false
+      : previous.repositoryRevision !== repositoryState.revision
+        ? true
+        : new Set(repositoryState.changedPaths);
+    const scan = await scanRepositoryDetailed(absoluteRoot, config.source, {
+      previousFile: (path) => {
+        const indexed = store.file(path);
+        return indexed === null
+          ? snapshotFiles.get(path)
+          : {
+            path,
+            hash: indexed.hash,
+            size: indexed.sourceSize,
+            mtimeMs: indexed.sourceMtimeMs,
+          };
+      },
+      forceHash,
     });
-  }
-  const previousFiles = [...previousFileMap.values()];
-  const forceHash = repositoryState === null
-    ? false
-    : previous?.repositoryRevision !== repositoryState.revision
-      ? true
-      : new Set(repositoryState.changedPaths);
-  const scan = await scanRepositoryDetailed(absoluteRoot, config.source, {
-    previousFiles,
-    captureSource: (path) => registry.adapterFor(path) !== null,
-    forceHash,
-  });
-  const contributions: Record<string, FileContribution> = {};
-  const parsedSources = new Map<string, string>();
-  let filesSupported = 0;
-  let parsedFiles = 0;
-  let reusedFiles = 0;
-  let metadataChanged = false;
-  const changedPaths = new Set<string>();
 
-  for (const file of scan.files) {
-    const adapter = registry.adapterFor(file.path);
-    if (adapter === null) continue;
-    filesSupported += 1;
-    const prior = previous?.contributions[file.path];
+    const supported = new Map<string, LanguageAdapter>();
+    for (const file of scan.files) {
+      const adapter = registry.adapterFor(file.path);
+      if (adapter !== null) supported.set(file.path, adapter);
+    }
+
+    let removedFiles = 0;
+    let after: string | null = null;
+    for (;;) {
+      const page = store.filePage(after, FILE_PAGE);
+      if (page.length === 0) break;
+      for (const indexed of page) {
+        if (supported.has(indexed.path)) continue;
+        if (store.removeFile(indexed.path, trackDefinitions)) removedFiles += 1;
+      }
+      after = page[page.length - 1]?.path ?? null;
+    }
+
+    const counters: BuildCounters = {
+      filesSupported: 0,
+      parsedFiles: 0,
+      reusedFiles: 0,
+      parsedDocuments: 0,
+    };
+    // Documents first: the cross-layer catalog must be complete before any
+    // code file attaches its literal references.
+    for (const file of scan.files) {
+      const adapter = supported.get(file.path);
+      if (adapter === undefined || !isStructuralDocumentLanguage(adapter.id)) continue;
+      await refreshFile(absoluteRoot, store, file, adapter, null, 0, trackDefinitions, counters);
+    }
+
+    let catalogState = store.catalogState();
     if (
-      prior !== undefined &&
-      prior.hash === file.hash &&
-      prior.extractorVersion === adapter.version
+      catalogState.fingerprint === null ||
+      !previous.complete ||
+      removedFiles > 0 ||
+      counters.parsedDocuments > 0
     ) {
-      if (prior.sourceSize !== file.size || prior.sourceMtimeMs !== (file.mtimeMs ?? 0)) {
-        contributions[file.path] = {
-          ...prior,
-          sourceSize: file.size,
-          sourceMtimeMs: file.mtimeMs ?? 0,
-        };
-        metadataChanged = true;
-      } else {
-        contributions[file.path] = prior;
-      }
-      reusedFiles += 1;
-      continue;
+      catalogState = store.advanceCatalog(store.documentFingerprint());
     }
-    const source = scan.sources[file.path] ?? decodeSourceText(
-      await readFile(resolve(absoluteRoot, file.path)),
-      file.path,
-    );
-    const extracted = adapter.extract({
-      path: file.path,
-      hash: file.hash,
-      size: file.size,
-      mtimeMs: file.mtimeMs ?? 0,
-      source,
-    });
-    contributions[file.path] = extracted;
-    parsedSources.set(file.path, source);
-    rememberVerifiedSource(
-      absoluteRoot,
-      file.path,
-      file.hash,
-      file.size,
-      file.mtimeMs ?? 0,
-      source,
-    );
-    parsedFiles += 1;
-    changedPaths.add(file.path);
-    // Parser trees are native memory released only between event-loop turns.
-    await yieldToEventLoop();
-  }
+    let catalog: CrossLayerCatalog | null = null;
+    const currentCatalog = (): CrossLayerCatalog => {
+      catalog ??= buildCrossLayerCatalog(store.documentSymbols());
+      return catalog;
+    };
 
-  const previousPaths = new Set(Object.keys(previous?.contributions ?? {}));
-  for (const path of Object.keys(contributions)) previousPaths.delete(path);
-  const removedFiles = previousPaths.size;
-  for (const path of previousPaths) changedPaths.add(path);
-  const crossLayerSources = new Map(parsedSources);
-  if (crossLayerFingerprint(previous?.contributions ?? {}) !== crossLayerFingerprint(contributions)) {
-    for (const path of Object.keys(contributions)) {
-      if (crossLayerSources.has(path)) continue;
-      if (contributions[path]?.language === "markdown" || contributions[path]?.language === "strellis-json") {
-        continue;
+    for (const file of scan.files) {
+      const adapter = supported.get(file.path);
+      if (adapter === undefined || isStructuralDocumentLanguage(adapter.id)) continue;
+      await refreshFile(
+        absoluteRoot,
+        store,
+        file,
+        adapter,
+        currentCatalog,
+        catalogState.epoch,
+        trackDefinitions,
+        counters,
+      );
+    }
+
+    if (store.staleCatalogPage(catalogState.epoch, null, 1).length > 0) {
+      await refreshLiteralReferences(absoluteRoot, store, currentCatalog(), catalogState.epoch);
+    }
+    catalog = null;
+
+    let resolvedFiles = await resolvePendingFiles(store);
+    const header: StructuralIndexHeaderUpdate = {
+      discoveryMode: scan.discoveryMode,
+      repositoryRevision: repositoryState?.revision ?? null,
+      untrackedPaths: (repositoryState?.untrackedPaths ?? [])
+        .filter((path) => store.file(path) !== null),
+      extractorFingerprint: EXTRACTOR_FINGERPRINT,
+    };
+    if (!sameHeader(store.header(), header)) {
+      let finished = store.finish(header);
+      for (let attempt = 1; !finished && attempt < FINISH_ATTEMPTS; attempt += 1) {
+        // Another process stored rows in the meantime; resolve them as well.
+        resolvedFiles += await resolvePendingFiles(store);
+        finished = store.finish(header);
       }
-      try {
-        const bytes = await readFile(resolve(absoluteRoot, path));
-        crossLayerSources.set(path, decodeSourceText(bytes, path));
-      } catch {
-        // A file that disappeared is already represented as a removed contribution.
+      if (!finished) {
+        throw new Error("The structural index is being rewritten by another process.");
       }
     }
-  }
-  const crossLayer = attachCrossLayerReferences(contributions, crossLayerSources);
-  for (const path of crossLayer.changedPaths) {
-    const updated = crossLayer.contributions[path];
-    if (updated !== undefined) contributions[path] = updated;
-    changedPaths.add(path);
-  }
-  const contributionsChanged = previous === null ||
-    parsedFiles > 0 ||
-    removedFiles > 0 ||
-    crossLayer.changedPaths.length > 0;
-  let edges;
-  let resolution;
-  let resolutionByFile: StructuralIndex["resolutionByFile"];
-  let referenceFilesByName: StructuralIndex["referenceFilesByName"];
-  let referenceNamesByFile: StructuralIndex["referenceNamesByFile"];
-  let resolvedFiles = 0;
 
-  if (previous === null) {
-    const resolved = resolveStructuralGraph(contributions);
-    edges = resolved.edges;
-    resolution = resolved.metrics;
-    resolutionByFile = resolved.metricsByFile;
-    referenceFilesByName = Object.create(null) as StructuralIndex["referenceFilesByName"];
-    referenceNamesByFile = Object.create(null) as StructuralIndex["referenceNamesByFile"];
-    resolvedFiles = Object.keys(contributions).length;
-    for (const contribution of Object.values(contributions)) {
-      addReferenceFile(contribution, referenceFilesByName, referenceNamesByFile);
-    }
-  } else if (contributionsChanged) {
-    referenceFilesByName = { ...previous.referenceFilesByName };
-    referenceNamesByFile = { ...previous.referenceNamesByFile };
-    const touchedNames = new Set<string>();
-    let fileSetChanged = removedFiles > 0;
-    for (const path of changedPaths) {
-      const before = previous.contributions[path];
-      const after = contributions[path];
-      if (before === undefined || after === undefined) fileSetChanged = true;
-      for (const name of changedDefinitionNames(before, after)) touchedNames.add(name);
-    }
-
-    const affectedPaths = new Set(changedPaths);
-    for (const name of touchedNames) {
-      for (const path of recordedStrings(previous.referenceFilesByName, name)) {
-        affectedPaths.add(path);
-      }
-    }
-    if (fileSetChanged) {
-      for (const path of previous.referenceFilesByName.__imports__ ?? []) affectedPaths.add(path);
-    }
-
-    for (const path of changedPaths) {
-      removeReferenceFile(path, referenceFilesByName, referenceNamesByFile);
-      const contribution = contributions[path];
-      if (contribution !== undefined) {
-        addReferenceFile(contribution, referenceFilesByName, referenceNamesByFile);
-      }
-    }
-    for (const name of touchedNames) {
-      for (const path of recordedStrings(referenceFilesByName, name)) affectedPaths.add(path);
-    }
-    if (fileSetChanged) {
-      for (const path of referenceFilesByName.__imports__ ?? []) affectedPaths.add(path);
-    }
-
-    const oldReferenceIds = new Set<string>();
-    for (const path of affectedPaths) {
-      for (const reference of previous.contributions[path]?.references ?? []) {
-        oldReferenceIds.add(reference.id);
-      }
-    }
-    const currentAffectedPaths = new Set(
-      [...affectedPaths].filter((path) => contributions[path] !== undefined),
-    );
-    const partial = resolveStructuralGraph(contributions, currentAffectedPaths);
-    resolvedFiles = currentAffectedPaths.size;
-    const edgeMap = new Map(
-      previous.edges
-        .filter((edge) => !oldReferenceIds.has(edge.referenceId))
-        .map((edge) => [edge.id, edge]),
-    );
-    for (const edge of partial.edges) edgeMap.set(edge.id, edge);
-    edges = [...edgeMap.values()].sort((left, right) => left.id.localeCompare(right.id));
-
-    resolutionByFile = { ...previous.resolutionByFile };
-    for (const path of affectedPaths) delete resolutionByFile[path];
-    Object.assign(resolutionByFile, partial.metricsByFile);
-    resolution = aggregateResolution(resolutionByFile);
-  } else {
-    edges = previous.edges;
-    resolution = previous.resolution;
-    resolutionByFile = previous.resolutionByFile;
-    referenceFilesByName = previous.referenceFilesByName;
-    referenceNamesByFile = previous.referenceNamesByFile;
-  }
-  const index: StructuralIndex = {
-    schemaVersion: STRUCTURAL_SCHEMA_VERSION,
-    discoveryMode: scan.discoveryMode,
-    repositoryRevision: repositoryState?.revision ?? null,
-    untrackedPaths: (repositoryState?.untrackedPaths ?? [])
-      .filter((path) => contributions[path] !== undefined),
-    contributions,
-    edges,
-    resolution,
-    resolutionByFile,
-    referenceFilesByName,
-    referenceNamesByFile,
-    extractorFingerprint: EXTRACTOR_FINGERPRINT,
-  };
-  const repositoryStateChanged = previous?.repositoryRevision !== index.repositoryRevision ||
-    JSON.stringify(previous?.untrackedPaths ?? []) !== JSON.stringify(index.untrackedPaths);
-  if (
-    contributionsChanged ||
-    metadataChanged ||
-    repositoryStateChanged ||
-    previous?.discoveryMode !== scan.discoveryMode
-  ) {
-    await saveStructuralIndex(absoluteRoot, index);
-  }
-
-  const values = Object.values(contributions);
-  return {
-    index,
-    metrics: {
+    const totals = store.totals();
+    return buildResult(absoluteRoot, {
       discoveryMode: scan.discoveryMode,
       filesDiscovered: scan.files.length,
-      filesSupported,
-      parsedFiles,
-      reusedFiles,
+      filesSupported: counters.filesSupported,
+      parsedFiles: counters.parsedFiles,
+      reusedFiles: counters.reusedFiles,
       removedFiles,
       resolvedFiles,
-      symbols: values.reduce((total, contribution) => total + contribution.symbols.length, 0),
-      references: values.reduce((total, contribution) => total + contribution.references.length, 0),
-      diagnostics: values.reduce((total, contribution) => total + contribution.diagnostics.length, 0),
-      diagnosticFiles: values.filter((contribution) => contribution.diagnostics.length > 0).length,
-      edges: edges.length,
-      ...resolution,
-      durationMs: Number((performance.now() - started).toFixed(3)),
-    },
-  };
+      symbols: totals.symbols,
+      references: totals.references,
+      diagnostics: totals.diagnostics,
+      diagnosticFiles: totals.diagnosticFiles,
+      edges: totals.edges,
+      ...totals.resolution,
+      durationMs: elapsed(started),
+    });
+  } finally {
+    store.close();
+  }
+}
+
+interface OpenIndex {
+  store: SqliteStructuralStore;
+  metrics: StructuralBuildMetrics;
+}
+
+async function openBuiltIndex(absoluteRoot: string): Promise<OpenIndex> {
+  const metrics = (await buildStructuralIndex(absoluteRoot)).metrics;
+  const store = openStructuralStore(absoluteRoot);
+  if (store === null) throw new Error("The structural index is unavailable after a build.");
+  return { store, metrics };
+}
+
+async function openOrBuildIndex(absoluteRoot: string, refresh: boolean): Promise<OpenIndex> {
+  if (refresh) return openBuiltIndex(absoluteRoot);
+  const store = openStructuralStore(absoluteRoot);
+  if (store === null) return openBuiltIndex(absoluteRoot);
+  try {
+    if (store.header().complete) return { store, metrics: indexedMetrics(store, 0) };
+  } catch (error) {
+    store.close();
+    throw error;
+  }
+  store.close();
+  return openBuiltIndex(absoluteRoot);
+}
+
+async function openEnsuredIndex(
+  absoluteRoot: string,
+  refresh: boolean,
+  repairStale: boolean,
+): Promise<OpenIndex> {
+  // A read that does not repair staleness still waits for a running build,
+  // so it never observes rows that are only partly resolved.
+  if (!refresh && !repairStale) await buildQueues.get(absoluteRoot);
+  const opened = await openOrBuildIndex(absoluteRoot, refresh);
+  if (refresh || !repairStale) return opened;
+  let stale: boolean;
+  try {
+    stale = opened.store.header().discoveryMode === "filesystem" ||
+      await hasStaleContribution(absoluteRoot, opened.store);
+  } catch (error) {
+    opened.store.close();
+    throw error;
+  }
+  if (!stale) return opened;
+  opened.store.close();
+  return openBuiltIndex(absoluteRoot);
+}
+
+export interface StructuralReadOptions {
+  refresh?: boolean | undefined;
+  repairStale?: boolean | undefined;
+}
+
+/**
+ * Runs a read against the structural index and releases it afterwards.
+ *
+ * The index is built when it is missing and, unless `repairStale` is false,
+ * refreshed when it is stale. The reader is valid only inside `read`.
+ */
+export async function withStructuralIndex<T>(
+  root: string,
+  options: StructuralReadOptions,
+  read: (index: StructuralIndexReader, build: StructuralBuildMetrics) => Promise<T> | T,
+): Promise<T> {
+  const opened = await openEnsuredIndex(
+    resolve(root),
+    options.refresh === true,
+    options.repairStale !== false,
+  );
+  try {
+    return await read(opened.store, opened.metrics);
+  } finally {
+    opened.store.close();
+  }
+}
+
+/**
+ * Runs a read against the index as it is stored, without building or
+ * refreshing it. `read` receives null when no index exists.
+ */
+export async function withStoredStructuralIndex<T>(
+  root: string,
+  read: (index: StructuralIndexReader | null) => Promise<T> | T,
+): Promise<T> {
+  const store = openStructuralStore(resolve(root));
+  try {
+    return await read(store);
+  } finally {
+    store?.close();
+  }
 }
 
 export async function loadOrBuildStructuralIndex(
   root: string,
   refresh = false,
 ): Promise<StructuralBuildResult> {
-  if (refresh) return buildStructuralIndex(root);
-  const index = await loadStructuralIndex(root);
-  if (index === null) return buildStructuralIndex(root);
-  const values = Object.values(index.contributions);
-  return {
-    index,
-    metrics: {
-      discoveryMode: index.discoveryMode,
-      filesDiscovered: values.length,
-      filesSupported: values.length,
-      parsedFiles: 0,
-      reusedFiles: values.length,
-      removedFiles: 0,
-      resolvedFiles: 0,
-      symbols: values.reduce((total, contribution) => total + contribution.symbols.length, 0),
-      references: values.reduce((total, contribution) => total + contribution.references.length, 0),
-      diagnostics: values.reduce((total, contribution) => total + contribution.diagnostics.length, 0),
-      diagnosticFiles: values.filter((contribution) => contribution.diagnostics.length > 0).length,
-      edges: index.edges.length,
-      ...index.resolution,
-      durationMs: 0,
-    },
-  };
+  const absoluteRoot = resolve(root);
+  const opened = await openOrBuildIndex(absoluteRoot, refresh);
+  opened.store.close();
+  return buildResult(absoluteRoot, opened.metrics);
 }
 
 export async function ensureStructuralIndex(
@@ -617,12 +701,8 @@ export async function ensureStructuralIndex(
   refresh = false,
   repairStale = true,
 ): Promise<StructuralBuildResult> {
-  const built = await loadOrBuildStructuralIndex(root, refresh);
-  if (!refresh && repairStale && built.index.discoveryMode === "filesystem") {
-    return buildStructuralIndex(root);
-  }
-  if (!refresh && repairStale && await hasStaleContribution(root, built.index)) {
-    return buildStructuralIndex(root);
-  }
-  return built;
+  const absoluteRoot = resolve(root);
+  const opened = await openEnsuredIndex(absoluteRoot, refresh, repairStale);
+  opened.store.close();
+  return buildResult(absoluteRoot, opened.metrics);
 }
