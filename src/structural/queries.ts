@@ -30,6 +30,11 @@ const TEST_INTENT_TERMS = new Set([
   "verification",
   "coverage",
 ]);
+// Points for the symbol whose comments or body best state the query. One
+// generic identifier term matched in every field scores about 200 and an exact
+// rare identifier about 450, so source evidence outranks the first but not the
+// second.
+const SOURCE_EVIDENCE_WEIGHT = 400;
 
 function allSymbols(index: StructuralIndex): StructuralSymbol[] {
   return Object.values(index.contributions).flatMap((contribution) => contribution.symbols);
@@ -118,6 +123,7 @@ export function searchStructuralSymbols(
   limit = 20,
   curatedByPath: ReadonlyMap<string, readonly string[]> = new Map(),
   pathPrefix: string | null = null,
+  sourceEvidence: ReadonlyMap<string, number> = new Map(),
 ): StructuralSymbolSearchHit[] {
   const normalized = query.trim().toLowerCase();
   if (!normalized) return [];
@@ -206,6 +212,11 @@ export function searchStructuralSymbols(
       const coverage = matchedWeight / totalQueryWeight;
       score += coverage * 20;
       if (terms.length > 1 && matchedTerms.size === terms.length) score += 12;
+    }
+    const evidence = sourceEvidence.get(symbol.id) ?? 0;
+    if (evidence > 0) {
+      score += SOURCE_EVIDENCE_WEIGHT * evidence;
+      matchedFields.add("source");
     }
     const degree = inDegree.get(symbol.id) ?? 0;
     if (score > 0) score += Math.min(12, Math.log2(degree + 1) * 2);

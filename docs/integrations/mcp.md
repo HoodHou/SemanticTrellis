@@ -104,7 +104,9 @@ rejects the write if the graph, patch, or a review entry selected by
 `mark-reviewed` changed. Unrelated review items do not invalidate the token.
 
 Use `semantic_trellis_ask` when the task needs source. Use grep or trace when
-the identifier is already known.
+the identifier is already known. Ask and symbol search rank by identifiers; a
+question written in Chinese, Japanese, or Korean is also matched against
+comments and bodies in source text.
 
 ## Host configuration
 
