@@ -125,6 +125,28 @@ function sameReferences(left: StructuralReference[], right: StructuralReference[
   return true;
 }
 
+interface SourceLiteral {
+  raw: string;
+  line: number;
+  column: number;
+}
+
+/** Every quoted literal of up to 240 characters, line by line. */
+function* sourceLiterals(source: string): Generator<SourceLiteral> {
+  const literal = /(["'`])((?:\\.|(?!\1).){1,240})\1/g;
+  const lines = source.split(/\r?\n/);
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex] ?? "";
+    for (const match of line.matchAll(literal)) {
+      yield {
+        raw: (match[2] ?? "").replace(/\\(["'`\\])/g, "$1"),
+        line: lineIndex + 1,
+        column: (match.index ?? 0) + 1,
+      };
+    }
+  }
+}
+
 function literalReferences(
   contribution: FileContribution,
   source: string,
@@ -134,32 +156,85 @@ function literalReferences(
   // Without catalog entries no literal can match, so the scan is skipped.
   if (catalog.size === 0) return additions;
   const seen = new Set<string>();
-  const literal = /(["'`])((?:\\.|(?!\1).){1,240})\1/g;
-  const lines = source.split(/\r?\n/);
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-    const line = lines[lineIndex] ?? "";
-    for (const match of line.matchAll(literal)) {
-      const raw = (match[2] ?? "").replace(/\\(["'`\\])/g, "$1");
-      const target = catalogKey(raw, contribution.path, catalog);
-      if (target === null) continue;
-      const owner = ownerAt(contribution, lineIndex + 1);
-      const identity = `${owner}|${target}`;
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-      additions.push({
-        id: `${owner}#ref:references:${target}:${additions.length}`,
-        path: contribution.path,
-        ownerSymbolId: owner,
-        kind: "references",
-        targetName: target,
-        targetQualifier: null,
-        argumentCount: null,
-        line: lineIndex + 1,
-        column: (match.index ?? 0) + 1,
-      });
-    }
+  for (const literal of sourceLiterals(source)) {
+    const target = catalogKey(literal.raw, contribution.path, catalog);
+    if (target === null) continue;
+    const owner = ownerAt(contribution, literal.line);
+    const identity = `${owner}|${target}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    additions.push({
+      id: `${owner}#ref:references:${target}:${additions.length}`,
+      path: contribution.path,
+      ownerSymbolId: owner,
+      kind: "references",
+      targetName: target,
+      targetQualifier: null,
+      argumentCount: null,
+      line: literal.line,
+      column: literal.column,
+    });
   }
   return additions;
+}
+
+// Above this many changed names a substring check per name costs more than
+// scanning the file's literals once.
+const MAX_FILTER_NAMES = 64;
+
+/**
+ * Tells which code files a change of the catalog can affect, so the others
+ * keep their literal references without being loaded from the index.
+ */
+export interface CatalogChange {
+  /** Catalog names that were added, removed, or now identify something else. */
+  changedNames: number;
+  /** False when no literal in the source can resolve to a changed name. */
+  mayAffect(source: string): boolean;
+  /** Whether any literal in the source resolves differently after the change. */
+  affects(source: string, fromPath: string): boolean;
+}
+
+export function compareCatalogs(before: CrossLayerCatalog, after: CrossLayerCatalog): CatalogChange {
+  const changed: string[] = [];
+  for (const [name, canonical] of before) {
+    if (after.get(name) !== canonical) changed.push(name);
+  }
+  for (const name of after.keys()) {
+    if (!before.has(name)) changed.push(name);
+  }
+  // A literal names a catalog entry by its text, or by a relative path whose
+  // last segment is in the text. The part after the last slash must therefore
+  // occur in the source verbatim, unless it holds a character that literals
+  // escape or the source builds the name from a relative path.
+  let tails: string[] | null = changed.length > MAX_FILTER_NAMES ? null : [];
+  for (const name of changed) {
+    if (tails === null) break;
+    const tail = name.slice(name.lastIndexOf("/") + 1);
+    if (tail.length === 0 || /["'`\\]/.test(tail)) tails = null;
+    else tails.push(tail);
+  }
+  const names = tails === null ? null : [...new Set(tails)];
+  return {
+    changedNames: changed.length,
+    mayAffect(source: string): boolean {
+      if (changed.length === 0) return false;
+      if (names === null) return true;
+      if (source.includes("./") || source.includes(".\\")) return true;
+      return names.some((name) => source.includes(name));
+    },
+    affects(source: string, fromPath: string): boolean {
+      if (changed.length === 0) return false;
+      for (const literal of sourceLiterals(source)) {
+        if (
+          catalogKey(literal.raw, fromPath, before) !== catalogKey(literal.raw, fromPath, after)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+  };
 }
 
 /**

@@ -19,23 +19,34 @@ function toPosixPath(path: string): string {
   return path.replace(/\\/g, "/");
 }
 
-function excludedDirectories(policy: SourcePolicy): Set<string> {
-  return new Set(policy.excludeDirectories.map((name) => name.toLowerCase()));
+/** The source policy with its lookups built once for a whole scan. */
+interface ScanPolicy {
+  excludedDirectories: ReadonlySet<string>;
+  extensions: ReadonlySet<string>;
+  maxFileBytes: number;
+  /**
+   * Skip paths with another extension before reading their metadata. An
+   * inventory needs every artifact; a source scan needs only eligible ones.
+   */
+  sourcesOnly: boolean;
 }
 
-function directoryAllowed(relativePath: string, policy: SourcePolicy): boolean {
+function scanPolicy(policy: SourcePolicy, sourcesOnly: boolean): ScanPolicy {
+  return {
+    excludedDirectories: new Set(policy.excludeDirectories.map((name) => name.toLowerCase())),
+    extensions: new Set(policy.extensions.map((extension) => extension.toLowerCase())),
+    maxFileBytes: policy.maxFileBytes,
+    sourcesOnly,
+  };
+}
+
+function directoryAllowed(relativePath: string, policy: ScanPolicy): boolean {
   const segments = toPosixPath(relativePath).split("/");
-  const excluded = excludedDirectories(policy);
-  return !segments.some((segment) => excluded.has(segment.toLowerCase()));
+  return !segments.some((segment) => policy.excludedDirectories.has(segment.toLowerCase()));
 }
 
-function extensionAllowed(relativePath: string, policy: SourcePolicy): boolean {
-  const extensions = new Set(policy.extensions.map((extension) => extension.toLowerCase()));
-  return extensions.has(extname(relativePath).toLowerCase());
-}
-
-function sourceAllowed(candidate: Candidate, policy: SourcePolicy): boolean {
-  return extensionAllowed(candidate.relativePath, policy) && candidate.size <= policy.maxFileBytes;
+function extensionAllowed(relativePath: string, policy: ScanPolicy): boolean {
+  return policy.extensions.has(extname(relativePath).toLowerCase());
 }
 
 async function gitVisiblePaths(root: string): Promise<string[] | null> {
@@ -59,12 +70,13 @@ async function gitVisiblePaths(root: string): Promise<string[] | null> {
 async function collectGitCandidates(
   root: string,
   paths: string[],
-  policy: SourcePolicy,
+  policy: ScanPolicy,
 ): Promise<Candidate[]> {
   const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
   const candidates = await mapWithConcurrency(paths, 32, async (gitPath): Promise<Candidate | null> => {
     const relativePath = toPosixPath(gitPath);
     if (!directoryAllowed(relativePath, policy)) return null;
+    if (policy.sourcesOnly && !extensionAllowed(relativePath, policy)) return null;
     const absolutePath = resolve(root, gitPath);
     if (absolutePath !== root && !absolutePath.startsWith(rootPrefix)) return null;
     try {
@@ -89,7 +101,7 @@ async function collectGitCandidates(
 async function collectCandidates(
   root: string,
   directory: string,
-  policy: SourcePolicy,
+  policy: ScanPolicy,
   candidates: Candidate[],
 ): Promise<void> {
   const entries = await opendir(directory);
@@ -98,13 +110,14 @@ async function collectCandidates(
     const absolutePath = join(directory, entry.name);
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) {
-      if (excludedDirectories(policy).has(entry.name.toLowerCase())) continue;
+      if (policy.excludedDirectories.has(entry.name.toLowerCase())) continue;
       await collectCandidates(root, absolutePath, policy, candidates);
       continue;
     }
     if (!entry.isFile()) continue;
     const relativePath = toPosixPath(relative(root, absolutePath));
     if (!directoryAllowed(relativePath, policy)) continue;
+    if (policy.sourcesOnly && !extensionAllowed(relativePath, policy)) continue;
 
     const fileStat = await stat(absolutePath);
     candidates.push({
@@ -174,7 +187,7 @@ function mustHash(path: string, option: RepositoryScanOptions["forceHash"]): boo
 
 async function discoverCandidates(
   root: string,
-  policy: SourcePolicy,
+  policy: ScanPolicy,
 ): Promise<{ discoveryMode: "git" | "filesystem"; candidates: Candidate[] }> {
   const absoluteRoot = resolve(root);
   const rootStat = await stat(absoluteRoot);
@@ -198,12 +211,13 @@ export async function scanRepositoryInventory(
   root: string,
   policy: SourcePolicy,
 ): Promise<RepositoryInventory> {
-  const discovered = await discoverCandidates(root, policy);
+  const prepared = scanPolicy(policy, false);
+  const discovered = await discoverCandidates(root, prepared);
   return {
     discoveryMode: discovered.discoveryMode,
     artifacts: discovered.candidates.map((candidate) => {
       const reasons: RepositoryInventoryArtifact["reasons"] = [];
-      if (!extensionAllowed(candidate.relativePath, policy)) reasons.push("unsupported-extension");
+      if (!extensionAllowed(candidate.relativePath, prepared)) reasons.push("unsupported-extension");
       if (candidate.size > policy.maxFileBytes) reasons.push("file-too-large");
       const extension = extname(candidate.relativePath).toLowerCase();
       return {
@@ -224,8 +238,11 @@ export async function scanRepositoryDetailed(
   options: RepositoryScanOptions = {},
 ): Promise<RepositoryScan> {
   const absoluteRoot = resolve(root);
-  const discovered = await discoverCandidates(absoluteRoot, policy);
-  const candidates = discovered.candidates.filter((candidate) => sourceAllowed(candidate, policy));
+  // Paths with another extension are dropped before their metadata is read.
+  const discovered = await discoverCandidates(absoluteRoot, scanPolicy(policy, true));
+  const candidates = discovered.candidates.filter(
+    (candidate) => candidate.size <= policy.maxFileBytes,
+  );
 
   const previousByPath = new Map(
     (options.previousFiles ?? []).map((file) => [file.path, file]),
