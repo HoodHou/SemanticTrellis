@@ -12,6 +12,12 @@ export interface StructuralIndexHeader {
   repositoryRevision: string | null;
   untrackedPaths: string[];
   extractorFingerprint: string;
+  /**
+   * The stamp of the source tree as the last scan without Git read it. Null
+   * when Git named the files, and for an index stored before the stamp
+   * existed.
+   */
+  sourceTreeStamp: string | null;
   /** False while a build has stored rows that it has not finished resolving. */
   complete: boolean;
 }
@@ -199,6 +205,8 @@ export interface StructuralIndexHeaderUpdate {
   repositoryRevision: string | null;
   untrackedPaths: string[];
   extractorFingerprint: string;
+  /** Left out or null when Git named the files. */
+  sourceTreeStamp?: string | null | undefined;
 }
 
 /**

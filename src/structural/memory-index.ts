@@ -109,6 +109,7 @@ class MemoryIndexReader implements StructuralIndexReader {
       repositoryRevision: this.index.repositoryRevision,
       untrackedPaths: this.index.untrackedPaths,
       extractorFingerprint: this.index.extractorFingerprint,
+      sourceTreeStamp: null,
       complete: true,
     };
   }

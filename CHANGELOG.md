@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.12.1 - 2026-12-01
+
+### Fixed
+
+- With Git, a long-running process now finds a source file created in a
+  directory that held no indexed file: a directory with only subdirectories,
+  with only files that cannot be indexed, or with nothing in it. Since 0.10.2
+  a server that had already seen a clean tree kept answering from the old
+  index until some other change made it ask Git. A new process was not
+  affected.
+- With Git, a `.gitignore` rewritten in place is noticed on the next read.
+- Without Git, a read now finds a new source file. Before, a file created
+  anywhere stayed out of the index until an indexed file changed, in a new
+  process as well, and a requested refresh skipped its scan. In a tree of at
+  most 768 directories the next read finds the file. In a larger tree it is
+  found about one walk of the tree later when it is created near indexed
+  files and at most ten walks later otherwise: 5.1 s and 28 s on a generated
+  tree of 41,802 directories, 1.1 s and 2.0 s at 3,302 directories.
+
+### Changed
+
+- The freshness stamp reads every directory a source scan would enter and
+  digests the names of its subdirectories and indexable files, instead of
+  comparing the modification times of the directories that hold indexed
+  files. With Git, a file that cannot be indexed no longer makes the next
+  read ask Git.
+- With Git, a tree of more than 768 directories is not stamped, because
+  reading it costs as much as Git status or more; every read of such a tree
+  asks Git. A warm read costs more: on generated repositories it went from 10
+  to 12 ms at 160 files in 57 directories, from 86 to 104 ms at 1,800 files
+  in 761 directories, and from 158 to 205 ms at 4,000 files in 3,302
+  directories.
+- Without Git, a scan stamps the tree it walks and the index header stores
+  the stamp. The header row is optional and the structural schema stays
+  version 11; an existing index is scanned once to record it.
+- Without Git, a read of an unchanged tree starts no Git process and opens
+  the index once instead of three times, and a refresh no longer asks Git for
+  a repository state. A warm read went from 39 to 11 ms at 57 directories,
+  from 96 to 93 ms at 761, from 171 to 133 ms at 3,302, and from 191 to
+  148 ms at 41,802.
+- Without Git, a tree of more than 768 directories is walked at most once in
+  ten times the duration of a walk, and the first read of a process walks it:
+  0.2 s at 3,302 directories and 2.4 s at 41,802. See ADR 0028.
+- Without Git, the read that builds the index reports the files it parsed,
+  as it already did with Git. Before, its build metrics said that nothing was
+  parsed, so the MCP read tools left out `refreshed` for that read.
 ## 0.12.0 - 2026-12-01
 
 ### Changed

@@ -103,7 +103,12 @@ describe("compact views for agents", () => {
     expect(text.length).toBeLessThan(characters(full) / 2);
 
     // A read that had to refresh the index says so; any other read does not.
-    expect(compact.refreshed).toBeUndefined();
+    // The first read built the index, with or without Git.
+    expect(compact.refreshed).toMatchObject({ parsedFiles: 5, removedFiles: 0 });
+    const unchanged = compactFileSymbols(
+      await getFileSymbols(root, "src/features/alpha.ts", false, { repairStale: true }),
+    );
+    expect(unchanged.refreshed).toBeUndefined();
     await writeFile(alpha, `${source}\nexport const added = 1;\n`, "utf8");
     const repaired = compactFileSymbols(
       await getFileSymbols(root, "src/features/alpha.ts", false, { repairStale: true }),

@@ -1,15 +1,14 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { lstat, readdir, readFile, stat } from "node:fs/promises";
-import { extname, join, resolve, sep } from "node:path";
+import { lstat, readFile, stat } from "node:fs/promises";
+import { extname, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { FileRecord, SourcePolicy } from "../domain/model.js";
+import { walkSourceTree, type SourceTreeStamp } from "./source-tree-stamp.js";
 import { decodeSourceText } from "./text-decoder.js";
 
 const execFileAsync = promisify(execFile);
 
-/** Directories listed at the same time when Git does not name the files. */
-const WALK_CONCURRENCY = 16;
 /** Files whose metadata is read at the same time. */
 const METADATA_CONCURRENCY = 32;
 
@@ -36,12 +35,15 @@ interface ScanPolicy {
   sourcesOnly: boolean;
   /** Narrows a source scan further, also before any metadata is read. */
   include: ((relativePath: string) => boolean) | null;
+  /** The file names that a walk without Git records in its tree stamp. */
+  stamped: (name: string) => boolean;
 }
 
 function scanPolicy(
   policy: SourcePolicy,
   sourcesOnly: boolean,
   include: ((relativePath: string) => boolean) | null = null,
+  stamped: (name: string) => boolean = () => false,
 ): ScanPolicy {
   return {
     excludedDirectories: new Set(policy.excludeDirectories.map((name) => name.toLowerCase())),
@@ -49,6 +51,7 @@ function scanPolicy(
     maxFileBytes: policy.maxFileBytes,
     sourcesOnly,
     include,
+    stamped,
   };
 }
 
@@ -122,69 +125,50 @@ async function collectGitCandidates(
   return candidates.filter((candidate): candidate is Candidate => candidate !== null);
 }
 
-/** A directory or file met by the walk. */
+/** A wanted file met by the walk. */
 interface WalkEntry {
   absolutePath: string;
-  /** Repository-relative with forward slashes; empty for the root. */
+  /** Repository-relative with forward slashes. */
   relativePath: string;
 }
 
+interface WalkedFiles {
+  found: WalkEntry[];
+  tree: SourceTreeStamp;
+}
+
 /**
- * Lists the wanted regular files below the root when Git does not name them.
+ * Lists the wanted regular files below the root when Git does not name them,
+ * and stamps the directories it reads on the way.
  *
  * Several directories are listed at once, so the result has no defined order.
  * Symbolic links are not followed and excluded directories are not entered.
+ * The stamp describes exactly the listings the files were taken from.
  */
-async function walkWantedFiles(root: string, policy: ScanPolicy): Promise<WalkEntry[]> {
+async function walkWantedFiles(root: string, policy: ScanPolicy): Promise<WalkedFiles> {
   const found: WalkEntry[] = [];
-  const pending: WalkEntry[] = [{ absolutePath: root, relativePath: "" }];
-
-  const list = async (directory: WalkEntry): Promise<void> => {
-    const entries = await readdir(directory.absolutePath, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
+  const tree = await walkSourceTree(root, {
+    excludeDirectories: policy.excludedDirectories,
+    indexable: policy.stamped,
+    onFile: ({ absolutePath, relativePath, entry }) => {
+      if (entry.isSymbolicLink()) return;
       // An excluded name is skipped as a directory and as a file, as Git paths are.
-      if (policy.excludedDirectories.has(entry.name.toLowerCase())) continue;
-      const absolutePath = join(directory.absolutePath, entry.name);
-      const relativePath = toPosixPath(
-        directory.relativePath === "" ? entry.name : `${directory.relativePath}/${entry.name}`,
-      );
-      if (entry.isDirectory()) {
-        pending.push({ absolutePath, relativePath });
-      } else if (entry.isFile() && wanted(relativePath, policy)) {
-        found.push({ absolutePath, relativePath });
-      }
-    }
-  };
-
-  await new Promise<void>((finish, fail) => {
-    let listing = 0;
-    let failed = false;
-    const listMore = (): void => {
-      while (!failed && listing < WALK_CONCURRENCY) {
-        const directory = pending.pop();
-        if (directory === undefined) break;
-        listing += 1;
-        list(directory).then(
-          () => {
-            listing -= 1;
-            if (pending.length === 0 && listing === 0) finish();
-            else listMore();
-          },
-          (error: unknown) => {
-            failed = true;
-            fail(error);
-          },
-        );
-      }
-    };
-    listMore();
+      if (policy.excludedDirectories.has(entry.name.toLowerCase())) return;
+      if (entry.isFile() && wanted(relativePath, policy)) found.push({ absolutePath, relativePath });
+    },
   });
-  return found;
+  // Only a walk with a directory limit returns null.
+  if (tree === null) throw new Error("The source tree could not be walked: " + root);
+  return { found, tree };
 }
 
-async function collectCandidates(root: string, policy: ScanPolicy): Promise<Candidate[]> {
-  const found = await walkWantedFiles(root, policy);
+interface WalkedCandidates {
+  candidates: Candidate[];
+  tree: SourceTreeStamp;
+}
+
+async function collectCandidates(root: string, policy: ScanPolicy): Promise<WalkedCandidates> {
+  const { found, tree } = await walkWantedFiles(root, policy);
   const candidates = await mapWithConcurrency(
     found,
     METADATA_CONCURRENCY,
@@ -204,7 +188,10 @@ async function collectCandidates(root: string, policy: ScanPolicy): Promise<Cand
       }
     },
   );
-  return candidates.filter((candidate): candidate is Candidate => candidate !== null);
+  return {
+    candidates: candidates.filter((candidate): candidate is Candidate => candidate !== null),
+    tree,
+  };
 }
 
 async function mapWithConcurrency<T, R>(
@@ -233,6 +220,11 @@ export interface RepositoryScan {
   discoveryMode: "git" | "filesystem";
   files: FileRecord[];
   sources: Record<string, string>;
+  /**
+   * The stamp of the directories the scan read to find the files. Absent
+   * when Git named the files, because no directory was read.
+   */
+  tree?: SourceTreeStamp | undefined;
 }
 
 export interface RepositoryInventoryArtifact {
@@ -261,6 +253,12 @@ export interface RepositoryScanOptions {
    * policy does not pay for the rest.
    */
   include?: ((path: string) => boolean) | undefined;
+  /**
+   * The file names a scan without Git records in its tree stamp, as
+   * `stampSourceTree` takes them. A probe that passes the same predicate
+   * gets the same digest while the tree keeps its shape.
+   */
+  stampIndexable?: ((name: string) => boolean) | undefined;
 }
 
 function mustHash(path: string, option: RepositoryScanOptions["forceHash"]): boolean {
@@ -272,19 +270,24 @@ function mustHash(path: string, option: RepositoryScanOptions["forceHash"]): boo
 async function discoverCandidates(
   root: string,
   policy: ScanPolicy,
-): Promise<{ discoveryMode: "git" | "filesystem"; candidates: Candidate[] }> {
+): Promise<{
+  discoveryMode: "git" | "filesystem";
+  candidates: Candidate[];
+  tree?: SourceTreeStamp | undefined;
+}> {
   const absoluteRoot = resolve(root);
   const rootStat = await stat(absoluteRoot);
   if (!rootStat.isDirectory()) throw new Error(`Repository root is not a directory: ${absoluteRoot}`);
 
   const gitPaths = await gitVisiblePaths(absoluteRoot);
-  const candidates = gitPaths === null
-    ? await collectCandidates(absoluteRoot, policy)
-    : await collectGitCandidates(absoluteRoot, gitPaths, policy);
+  const walked = gitPaths === null ? await collectCandidates(absoluteRoot, policy) : null;
+  const candidates = walked?.candidates ??
+    await collectGitCandidates(absoluteRoot, gitPaths ?? [], policy);
   candidates.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
   return {
     discoveryMode: gitPaths === null ? "filesystem" : "git",
     candidates,
+    tree: walked?.tree,
   };
 }
 
@@ -322,7 +325,7 @@ export async function scanRepositoryDetailed(
   // Paths the scan does not want are dropped before their metadata is read.
   const discovered = await discoverCandidates(
     absoluteRoot,
-    scanPolicy(policy, true, options.include ?? null),
+    scanPolicy(policy, true, options.include ?? null, options.stampIndexable),
   );
   const candidates = discovered.candidates.filter(
     (candidate) => candidate.size <= policy.maxFileBytes,
@@ -364,6 +367,7 @@ export async function scanRepositoryDetailed(
     discoveryMode: discovered.discoveryMode,
     files,
     sources,
+    tree: discovered.tree,
   };
 }
 

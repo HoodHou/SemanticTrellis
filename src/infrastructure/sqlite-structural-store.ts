@@ -478,11 +478,14 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       values.set(row.key as string, JSON.parse(row.value as string) as unknown);
     }
     const untracked = values.get("untracked_paths");
+    const treeStamp = values.get("source_tree_stamp");
     return {
       discoveryMode: values.get("discovery_mode") === "git" ? "git" : "filesystem",
       repositoryRevision: (values.get("repository_revision") ?? null) as string | null,
       untrackedPaths: Array.isArray(untracked) ? untracked as string[] : [],
       extractorFingerprint: (values.get("extractor_fingerprint") ?? "") as string,
+      // An index stored before the stamp existed has no such row.
+      sourceTreeStamp: typeof treeStamp === "string" ? treeStamp : null,
       complete: values.get("build_state") === "complete",
     };
   }
@@ -1361,6 +1364,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       this.setMeta("repository_revision", header.repositoryRevision);
       this.setMeta("untracked_paths", header.untrackedPaths);
       this.setMeta("extractor_fingerprint", header.extractorFingerprint);
+      this.setMeta("source_tree_stamp", header.sourceTreeStamp ?? null);
       this.setMeta("totals", this.computeTotals());
       this.setMeta("build_state", "complete");
       return true;
