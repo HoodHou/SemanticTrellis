@@ -33,6 +33,13 @@ import { STRUCTURAL_SYMBOL_KINDS } from "../domain/structural.js";
 import { loadGraph, loadReviewQueue } from "../infrastructure/project-store.js";
 import { VERSION } from "../version.js";
 import {
+  compactAsk,
+  compactFileSymbols,
+  compactGrep,
+  compactSymbolSearch,
+  compactTrace,
+} from "./compact.js";
+import {
   applyOutputSchema,
   agentBootstrapStartOutputSchema,
   agentBootstrapPreviewOutputSchema,
@@ -69,7 +76,7 @@ const INSTRUCTIONS = [
 
 function success<T extends Record<string, unknown>>(value: T) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
+    content: [{ type: "text" as const, text: JSON.stringify(value) }],
     structuredContent: { ...value },
   };
 }
@@ -99,7 +106,7 @@ async function safe<T extends Record<string, unknown>>(
 async function safeText(action: () => Promise<unknown>) {
   try {
     return {
-      content: [{ type: "text" as const, text: JSON.stringify(await action(), null, 2) }],
+      content: [{ type: "text" as const, text: JSON.stringify(await action()) }],
     };
   } catch (error) {
     return failure(error);
@@ -632,8 +639,8 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       includeBody,
       maxSourceCharacters,
     }) =>
-      safe(async () => ({
-        ...(await grepStructure(root, pattern, {
+      safe(async () => compactGrep(
+        await grepStructure(root, pattern, {
           fixed,
           ignoreCase,
           ...(pathPrefix === undefined ? {} : { pathPrefix }),
@@ -645,8 +652,8 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
           maxSourceCharacters,
           refresh: false,
           repairStale: true,
-        })),
-      })),
+        }),
+      )),
   );
 
   server.registerTool(
@@ -654,7 +661,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
     {
       title: "Read File Symbols",
       description:
-        "List symbols for one file.",
+        "List symbols for one file. A symbol id is `<path>#<kind>:<name>`.",
       inputSchema: z.object({
         file: z.string().min(1),
         includeBody: z.boolean().default(false),
@@ -668,13 +675,13 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       },
     },
     async ({ file, includeBody, maxSourceCharacters }) =>
-      safe(async () => ({
-        ...(await getFileSymbols(root, file, false, {
+      safe(async () => compactFileSymbols(
+        await getFileSymbols(root, file, false, {
           includeBody,
           maxSourceCharacters,
           repairStale: true,
-        })),
-      })),
+        }),
+      )),
   );
 
   server.registerTool(
@@ -682,7 +689,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
     {
       title: "Trace Structural References",
       description:
-        "Trace callers or callees of one symbol.",
+        "Trace callers or callees of one symbol. Each edge lists the `from` symbols that reference `to`.",
       inputSchema: z.object({
         query: z.string().min(1),
         direction: z.enum(["incoming", "outgoing", "both"]).default("incoming"),
@@ -698,13 +705,13 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       },
     },
     async ({ query, direction, depth, includeBody, maxSourceCharacters }) =>
-      safe(async () => ({
-        ...(await traceProjectStructure(root, query, direction, depth, false, {
+      safe(async () => compactTrace(
+        await traceProjectStructure(root, query, direction, depth, false, {
           includeBody,
           maxSourceCharacters,
           repairStale: true,
-        })),
-      })),
+        }),
+      )),
   );
 
   server.registerTool(
@@ -726,16 +733,16 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       },
     },
     async ({ query, limit, pathPrefix }) =>
-      safe(async () => ({
-        ...(await searchProjectSymbols(
+      safe(async () => compactSymbolSearch(
+        await searchProjectSymbols(
           root,
           query,
           limit,
           false,
           true,
           pathPrefix ?? null,
-        )),
-      })),
+        ),
+      )),
   );
 
   server.registerTool(
@@ -760,8 +767,8 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       },
     },
     async ({ query, limit, pathPrefix, includeBody, fullBody, maxSourceCharacters }) =>
-      safe(async () => ({
-        ...(await askProject(root, query, {
+      safe(async () => compactAsk(
+        await askProject(root, query, {
           limit,
           ...(pathPrefix === undefined ? {} : { pathPrefix }),
           includeBody,
@@ -769,8 +776,8 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
           ...(maxSourceCharacters === undefined ? {} : { maxSourceCharacters }),
           refresh: false,
           repairStale: true,
-        })),
-      })),
+        }),
+      )),
   );
 
   server.registerTool(

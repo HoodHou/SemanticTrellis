@@ -64,6 +64,15 @@ of its target symbol; there is no separate edge table. Indexes on symbol name,
 qualified name, reference owner, reference target, and reference target name
 replace the lookup maps that earlier versions kept in memory.
 
+Two full-text tables answer searches without reading every row. One holds a
+trigram index over each symbol's search text and path, so a search text of
+three characters or more finds its symbols directly. The other holds, per file,
+the two-character Chinese, Japanese, and Korean terms of the source text, so a
+question in such a script reads only the files that contain one of its terms.
+Neither table stores text. A SQLite build without the full-text module creates
+neither; search then reads every symbol row and every file, with the same
+results.
+
 The header stores repository revision and untracked state, the extractor
 fingerprint, metric totals, and whether the last build completed. Each file
 row stores its resolution metrics. An unchanged file reuses its rows without
@@ -74,9 +83,10 @@ revision matches the index skips the repository scan. Repeated reads compare
 indexed file and directory timestamps and skip Git status when that stamp is
 unchanged. A missing or different extractor fingerprint forces one rebuild.
 
-The current structural cache schema is version 10, stored in the database's
+The current structural cache schema is version 11, stored in the database's
 `user_version`. A database of another version is emptied and rebuilt, and a
-file that is not a database is replaced. Version 8 adds heading, table, and
+file that is not a database is replaced. Version 11 adds the two full-text
+tables; version 10 moved the index into SQLite. Version 8 adds heading, table, and
 sheet symbols plus `references` edges for Markdown links and code-to-document
 or code-to-projection mentions. Version 9 stored newline-delimited records in
 `structural-index.jsonl`, and earlier versions one JSON document in

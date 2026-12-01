@@ -73,6 +73,17 @@ export interface StructuralIndexReader {
   filesByBasename(name: string): IndexedFile[];
   /** Files in ascending path order, starting after `afterPath`. */
   filePage(afterPath: string | null, limit: number, pathPrefix?: string | null): IndexedFile[];
+  /**
+   * Like `filePage`, without the files whose text is known to contain none of
+   * the two-character terms. A file whose terms are unknown is returned, so
+   * the page never leaves out a file that could match.
+   */
+  sourceTermFilePage(
+    terms: readonly string[],
+    afterPath: string | null,
+    limit: number,
+    pathPrefix?: string | null,
+  ): IndexedFile[];
   fileCount(pathPrefix?: string | null): number;
   /** Distinct repository-relative directories of indexed files, in order. */
   directoryPage(afterDirectory: string | null, limit: number): string[];
@@ -153,6 +164,12 @@ export interface PrimableSymbolLookup extends SymbolLookup {
 export interface FileWriteOptions {
   /** Whether the contribution describes a document instead of code. */
   document: boolean;
+  /**
+   * Every two-character CJK term of the source text, from `sourceTermsOf`.
+   * Left out when the text is not at hand; the file then counts as one that
+   * may contain any term.
+   */
+  sourceTerms?: readonly string[] | undefined;
   /** The cross-layer catalog generation its literal references were built from. */
   catalogEpoch: number;
   /**

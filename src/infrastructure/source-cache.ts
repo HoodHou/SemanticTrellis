@@ -38,9 +38,11 @@ function evictToLimit(): void {
   }
 }
 
-function remember(absolutePath: string, entry: CachedSource): void {
+function remember(absolutePath: string, entry: CachedSource, evict = true): void {
   forget(absolutePath);
   if (entry.source.length > maxCachedCharacters) return;
+  // A sweep takes free room only; it leaves what the cache already holds.
+  if (!evict && cachedCharacters + entry.source.length > maxCachedCharacters) return;
   sourceCache.set(absolutePath, entry);
   cachedCharacters += entry.source.length;
   evictToLimit();
@@ -79,10 +81,22 @@ export class SourceHashMismatchError extends Error {
   }
 }
 
+export interface VerifiedReadOptions {
+  /**
+   * The read is one of a pass over many files, such as a grep of the whole
+   * repository. A sweep uses what the cache holds and fills free room, but it
+   * neither evicts an entry nor counts as a recent use. Without this a pass
+   * larger than the budget pushes out every entry, its own included, so the
+   * next pass finds nothing cached.
+   */
+  sweep?: boolean | undefined;
+}
+
 export async function readVerifiedSource(
   root: string,
   path: string,
   expectedHash: string,
+  options: VerifiedReadOptions = {},
 ): Promise<string> {
   const absolutePath = resolve(root, path);
   let fileStat;
@@ -98,8 +112,10 @@ export async function readVerifiedSource(
     cached.size === fileStat.size &&
     cached.mtimeMs === fileStat.mtimeMs
   ) {
-    sourceCache.delete(absolutePath);
-    sourceCache.set(absolutePath, cached);
+    if (options.sweep !== true) {
+      sourceCache.delete(absolutePath);
+      sourceCache.set(absolutePath, cached);
+    }
     return cached.source;
   }
 
@@ -115,7 +131,7 @@ export async function readVerifiedSource(
     size: fileStat.size,
     mtimeMs: fileStat.mtimeMs,
     source,
-  });
+  }, options.sweep !== true);
   return source;
 }
 

@@ -6,6 +6,7 @@ import {
   createSourceTermMatcher,
   MAX_SOURCE_TERMS,
   scoreTermEvidence,
+  sourceTermsOf,
   type SymbolTermEvidence,
 } from "../src/structural/source-evidence.js";
 
@@ -78,6 +79,36 @@ describe("CJK query terms", () => {
   it("caps the number of terms", () => {
     const long = Array.from({ length: 80 }, (_, index) => String.fromCodePoint(0x4e00 + index)).join("");
     expect(cjkBigrams(long)).toHaveLength(MAX_SOURCE_TERMS);
+  });
+
+  it("lists every term a text can match, without a cap", () => {
+    const text = [
+      "// 缓存配置信息请求",
+      "local value = 1 -- カタカナ と ひらがな、한국어 中A文",
+      "return value",
+    ].join("\n");
+    const terms = sourceTermsOf(text);
+
+    expect(terms).toEqual(expect.arrayContaining(["缓存", "配置", "信息", "请求", "カタ", "らが", "한국"]));
+    // A pair never spans a character of another script, a space, or a line break.
+    expect(terms).not.toContain("中文");
+    expect(terms.every((term) => [...term].length === 2)).toBe(true);
+    expect(new Set(terms).size).toBe(terms.length);
+
+    // A question's term occurs in the text exactly when it is listed, so an
+    // index of this list never hides a file the question matches.
+    for (const question of ["缓存配置信息请求逻辑", "请求信息", "不存在的词", "カタカナ", "国語", "ひらがな한국어"]) {
+      for (const term of cjkBigrams(question)) {
+        expect(terms.includes(term), `${question}: ${term}`).toBe(text.includes(term));
+      }
+    }
+
+    const long = Array.from({ length: 80 }, (_, index) => String.fromCodePoint(0x4e00 + index)).join("");
+    expect(sourceTermsOf(long)).toHaveLength(79);
+    // Characters outside the Basic Multilingual Plane pair like any other.
+    const rare = `${String.fromCodePoint(0x20000)}${String.fromCodePoint(0x20001)}`;
+    expect(sourceTermsOf(`-- ${rare}`)).toEqual([rare]);
+    expect(sourceTermsOf("plain ascii only")).toEqual([]);
   });
 });
 
