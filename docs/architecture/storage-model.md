@@ -65,23 +65,31 @@ qualified name, reference owner, reference target, and reference target name
 replace the lookup maps that earlier versions kept in memory.
 
 The header stores repository revision and untracked state, the extractor
-fingerprint, metric totals, and whether the last build completed. Each file
+fingerprint, metric totals, whether the last build completed, and, for an
+index built without Git, a stamp of the source tree as the last scan read it.
+Each file
 row stores its resolution metrics. An unchanged file reuses its rows without
 parsing, and a changed file replaces only its own rows. A build commits the
 rows of up to 64 parsed files in one transaction, and likewise the resolved
 targets of up to 64 files. A clean Git tree whose
-revision matches the index skips the repository scan. Repeated reads in one
-process compare the size and modification time of every indexed file and a
-stamp of the source tree, and skip Git status when both are unchanged. The
-stamp is kept in memory only. It digests, for every directory a source scan
-would enter, the names of its subdirectories and indexable files and the size
-and modification time of its `.gitignore`. A tree of more than 768 directories
-is not stamped, and every read of it asks Git. A missing or different
-extractor fingerprint forces one rebuild.
+revision matches the index skips the repository scan. A read compares the
+size and modification time of every indexed file and a stamp of the source
+tree. The stamp digests, for every directory a source scan would enter, the
+names of its subdirectories and indexable files and the size and modification
+time of its `.gitignore`. With Git the stamp is kept in memory: repeated reads
+in one process skip Git status while it is unchanged, and a tree of more than
+768 directories is not stamped, so every read of it asks Git. Without Git the
+scan stores the stamp in the header and a read walks the tree to compare,
+without starting Git; a process reuses the walk of a tree of more than 768
+directories for ten times as long as that walk took, and repeats it sooner
+when a directory that holds source changed. A missing or different extractor
+fingerprint forces one rebuild.
 
 The current structural cache schema is version 10, stored in the database's
 `user_version`. A database of another version is emptied and rebuilt, and a
-file that is not a database is replaced. Version 8 adds heading, table, and
+file that is not a database is replaced. The tree stamp is an optional header
+row within version 10: an index stored without it is scanned once to record
+it. Version 8 adds heading, table, and
 sheet symbols plus `references` edges for Markdown links and code-to-document
 or code-to-projection mentions. Version 9 stored newline-delimited records in
 `structural-index.jsonl`, and earlier versions one JSON document in

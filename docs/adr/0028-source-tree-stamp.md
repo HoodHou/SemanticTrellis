@@ -1,10 +1,15 @@
-# ADR 0028: Stamp the whole source tree, or ask Git
+# ADR 0028: Find new files with a stamp of the source tree
 
 - Status: Accepted
 - Date: 2026-12-01
 - Amends: ADR 0021
 
 ## Context
+
+A read that repairs staleness has to learn whether the set of indexed files
+is still the right one. Two gaps let a new source file go unnoticed.
+
+### With Git
 
 ADR 0021 lets a process skip Git status while every indexed file keeps its
 size and modification time and a stamp of directory modification times is
@@ -25,13 +30,25 @@ the CLI was not affected. The gap exists since 0.10.2.
 A `.gitignore` rewritten in place escaped the same stamp: it changes which
 files Git reports and changes no directory.
 
-Closing the gap means that the stamp must cover every directory a source scan
-would enter, not only the indexed ones. `benchmarks/freshness-probe.mjs`
-measures what that costs on generated repositories where a third to four
+### Without Git
+
+Without Git the probe compared only the size and modification time of the
+indexed files. A new source file was never found until an indexed file
+changed, in a long-running process and in a new one alike, and an explicit
+refresh skipped its scan for the same reason. ADR 0027 listed this as not
+addressed. The read itself did work that could not help: it started a Git
+status that fails, and it opened the index three times.
+
+### What a stamp costs
+
+Closing either gap means reading something for every directory a source scan
+would enter, not only for the indexed ones. `benchmarks/freshness-probe.mjs`
+measures that on generated repositories where between one fortieth and four
 fifths of the directories hold C# files and every ten directories share a
 parent that holds only subdirectories. Times are in milliseconds: the median
-of 15 runs, then the median of four rounds, on Windows with Node.js 24.13.0
-and Git 2.53.0 while other processes loaded the CPU.
+of 15 runs, then the median of two to four rounds, on Windows with Node.js
+24.13.0 and Git 2.53.0 while other processes loaded the CPU. The tree of
+41,802 directories has no Git and was measured in one round.
 
 | Indexed files | Directories | Git status | Stat indexed files | Stat indexed directories (0.11.2) | Plus their ancestors | Stat every directory | Read every directory |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -39,6 +56,7 @@ and Git 2.53.0 while other processes loaded the CPU.
 | 1,800 | 761 | 40 | 58 | 19 | 23 | 31 | 35 |
 | 2,000 | 827 | 40 | 64 | 22 | 26 | 33 | 38 |
 | 4,000 | 3,302 | 63 | 125 | 30 | 47 | 134 | 151 |
+| 4,000 | 41,802 | no Git | 130 | not measured | not measured | 2,029 | 1,904 |
 
 - Statting one directory costs about 40 microseconds and reading one 46 to
   56. Neither is reliably the cheaper one: in other runs on the same machine
@@ -46,18 +64,28 @@ and Git 2.53.0 while other processes loaded the CPU.
 - Git status costs 31 to 63 ms, about 30 of it fixed. By interpolation, from
   roughly 850 directories up it answers for the whole tree in less time than
   reading every directory takes.
+- Without Git nothing answers for the whole tree. A Git status that fails
+  still costs 24 ms.
 - Statting the ancestors of indexed directories is cheap, but it closes only
   the first of the three cases.
 
 ## Decision
 
-- Replace the stamp of directory modification times with a stamp of the
-  source tree. The probe reads every directory a source scan would enter: the
-  root and every directory below it whose name is not excluded by the source
-  policy. Symbolic links are not followed and `.git` is never entered. For
-  each directory it digests the names of its subdirectories, the names of the
+### The stamp
+
+- A stamp of the source tree replaces the stamp of directory modification
+  times. A walk reads every directory a source scan would enter: the root and
+  every directory below it whose name is not excluded by the source policy.
+  Symbolic links are not followed and `.git` is never entered. For each
+  directory it digests the names of its subdirectories, the names of the
   files that could be indexed, and the size and modification time of its
   `.gitignore`.
+- Names are compared instead of modification times. A digest needs no list
+  of directories from an earlier walk, so one string describes a tree of any
+  size, and a file that cannot be indexed does not change it.
+
+### With Git
+
 - The stamp is still taken before Git is asked and still kept in memory per
   process. A read skips Git when the indexed files are unchanged and the
   stamp equals the one recorded when Git last reported the tree as clean at
@@ -67,12 +95,42 @@ and Git 2.53.0 while other processes loaded the CPU.
   walk stops after 768 directories, the process remembers that, and every
   read asks Git. The tree is counted again after the index next goes stale. A
   tree with a directory that cannot be read is treated the same way.
-- Compare names instead of modification times. A name digest needs no list of
-  directories from an earlier walk, so the process keeps one digest however
-  large the tree is, and a file that cannot be indexed no longer makes the
-  next read ask Git.
+
+### Without Git
+
+- A scan without Git already reads every directory. It now stamps them with
+  the same listings it takes its files from, and the build stores the digest
+  in the index header. The index is fresh while its files are unchanged and a
+  walk of the tree gives the stored digest. Nothing else is asked: the probe
+  starts no Git process, and a read of an unchanged tree opens the index
+  once. A refresh no longer asks Git for a repository state either; its scan
+  still asks whether Git names the files, which is how an index learns that
+  Git has arrived.
+- A tree of at most 768 directories is walked for every read, so the next
+  read finds a new file wherever it was created.
+- A larger tree is looked at only as often as the look is cheap. A walk is
+  reused for ten times its own duration, so walking takes at most one part in
+  eleven of the time. Between walks a read compares the modification times of
+  the directories that hold indexed files and of the directories above them,
+  which is where most new source files appear, and it does that at most once
+  in ten times what the comparison took. When one of them changed and the
+  last walk is older than its own duration, the read walks at once. A
+  requested refresh and the first read of a process always walk. Reads that
+  overlap share one walk.
+- That gives the bound. In a larger tree a file created in a directory that
+  holds an indexed file, in a directory above one, or in a new directory
+  below either is found by a read that starts later than one walk duration
+  after the last walk and later than ten comparison durations after the last
+  comparison. A file created anywhere else is found by any read that starts
+  later than ten walk durations after the last walk.
+- When a directory cannot be read, the probe cannot tell whether a file was
+  added. The read answers from the index and the next read walks again.
+- The header row is optional and the stored schema stays version 10. An
+  index stored without the row is scanned once to record it.
 
 ## Alternatives considered
+
+With Git:
 
 - Stamp the ancestors of indexed directories as well. It adds 0.3 to 17 ms
   and keeps the index-driven design, but a source file created in a directory
@@ -85,59 +143,106 @@ and Git 2.53.0 while other processes loaded the CPU.
   costs 151 ms on every read, against 63 ms for Git status.
 - Drop the stamp and always ask Git. This is what a large tree now does. A
   small repository would pay for it on every read: about 42 ms instead of
-  12 ms at 160 files.
+  11 ms at 160 files.
 - Watch the tree for changes. A watcher holds directory handles for the life
   of the process, which ADR 0024 avoids, and can drop events under load.
+
+Without Git:
+
+- Walk a tree of any size for every read. It is exact, and at 41,802
+  directories it adds 1.9 s to every read.
+- Scan for every read. A scan reads the same directories and also the
+  metadata of every candidate file, and runs through the build.
+- Keep the stamp in memory only, as with Git. A new process would have
+  nothing to compare with and would have to scan on its first read, which
+  also loads the language adapters, about 200 ms. With the stored stamp a new
+  process needs one walk.
+- Walk in the background and answer from the index meanwhile. The read that
+  comes first after a pause would then answer from the old index, and that is
+  the read that follows the creation of a file.
+- A fixed interval between walks. Any one value is either long for a tree
+  that is cheap to walk or expensive for a large one.
+- Raise the schema version for the header row. Every local index would be
+  rebuilt for a row that an older release can simply ignore.
 
 ## Consequences
 
 Measured with the same benchmark through `ensureStructuralIndex`, which opens
-the index, probes, and closes it. The first probe of a process always asks
-Git. A warm probe is a later probe of an unchanged tree.
+the index, probes, and closes it. A warm probe is a later probe of an
+unchanged tree. The first probe of a process asks Git, or without Git walks
+the tree; that column is one sample per round.
+
+With Git:
 
 | Indexed files | Directories | Warm probe, 0.11.2 | Warm probe, this change | First probe, 0.11.2 | First probe, this change | New file found, 0.11.2 | New file found, this change |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 160 | 57 | 9.9 | 12 | 42 | 44 | no | yes |
-| 1,800 | 761 | 85 | 102 | 120 | 140 | no | yes |
-| 2,000 | 827 | 94 | 117 | 130 | 143 | no | yes |
-| 4,000 | 3,302 | 170 | 203 | 227 | 220 | no | yes |
+| 160 | 57 | 9.9 | 11 | 42 | 43 | no | yes |
+| 1,800 | 761 | 85 | 100 | 120 | 138 | no | yes |
+| 2,000 | 827 | 94 | 115 | 130 | 142 | no | yes |
+| 4,000 | 3,302 | 170 | 200 | 227 | 209 | no | yes |
 
-- A long-running process finds a source file wherever it is created, on the
-  next read. So does a file that a rewritten `.gitignore` stops hiding.
-- Up to 768 directories a warm read reads every directory instead of statting
-  the indexed ones. That costs 2 ms more at 57 directories and 17 ms more at
-  761.
-- Above 768 directories a warm read asks Git again, as it did before ADR
-  0021. That costs 23 ms more at 827 directories and 33 ms more at 3,302. A
-  tree whose working copy has many changed files also hashes each of them on
-  every read, because the probe verifies the paths Git reports as changed.
-- A new process walks the tree before its only probe. Its first probe changes
-  by between 7 ms less and 20 ms more; that column is one sample per round.
+Without Git. The last two columns give the time from creating a file until
+the index holds it, with one read following the other and the refresh
+included. 0.11.2 does not find the file until an indexed file changes.
+
+| Indexed files | Directories | Warm probe, 0.11.2 | Warm probe, this change | Probe that walks, this change | New file found, 0.11.2 | Found near indexed files | Found elsewhere |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 160 | 57 | 36 | 11 | 12 | never | 59 | 57 |
+| 1,800 | 761 | 96 | 94 | 98 | never | 258 | 259 |
+| 4,000 | 3,302 | 172 | 131 | 325 | never | 821 | 1,865 |
+| 4,000 | 41,802 | 179 | 143 | 2,066 | never | 4,375 | 23,889 |
+
+- With Git, a long-running process finds a source file wherever it is
+  created, on the next read. So does a file that a rewritten `.gitignore`
+  stops hiding.
+- With Git, up to 768 directories a warm read reads every directory instead
+  of statting the indexed ones. That costs 1 ms more at 57 directories and
+  15 ms more at 761.
+- With Git, above 768 directories a warm read asks Git again, as it did
+  before ADR 0021. That costs 21 ms more at 827 directories and 30 ms more at
+  3,302. A tree whose working copy has many changed files also hashes each of
+  them on every read, because the probe verifies the paths Git reports as
+  changed.
+- Without Git, up to 768 directories the next read finds a new file. A warm
+  read costs 11 ms instead of 36 at 57 directories and 94 instead of 96 at
+  761: the walk costs about what the failing Git status did.
+- Without Git, above 768 directories a new file is found within the bound
+  above, not at once. A file created near indexed files was in the index
+  0.8 s later at 3,302 directories and 4.4 s later at 41,802; a file created
+  elsewhere after 1.9 s and 24 s. A warm read costs 131 ms instead of 172 and
+  143 instead of 179, and about one read in ten walk durations pays for a
+  walk on top: 0.2 s and 1.9 s. The first read after a pause is such a read.
+- Without Git, a new process walks the tree on its first read. For the CLI
+  that is every read.
 - A directory that Git ignores but the source policy does not exclude, a
-  nested repository, and a submodule are read like any other directory and
-  count toward the limit.
-- The reader method `directoryPage` and the `files(directory)` index are no
-  longer used by the probe. They stay: the stored schema remains version 10
-  and the public reader interface is unchanged.
+  nested repository, and a submodule are read like any other directory. With
+  Git they count toward the limit; without Git they lengthen the walk.
+  Excluding a directory that holds no source shortens it.
+- The header gains one optional row. An older release that refreshes the
+  index leaves the row as it was; this release then compares against a stamp
+  that may be older than the index and scans when it differs.
+- A refresh that finds only the shape of the tree changed, such as a new
+  empty directory, now writes the header, where ADR 0024 wrote nothing.
 
 Still not covered:
 
+- Without Git, in a tree of more than 768 directories, a new file is unseen
+  for up to ten walk durations when it is created away from the indexed
+  files, and for about one walk duration otherwise.
+- Without Git, the check between walks relies on the file system updating a
+  directory's modification time when an entry is added.
 - Changes that only Git can see and that touch no stamped entry: an edit of
   `.git/info/exclude` or of the user's global ignore file, and an ignored
   file added to the Git index.
 - A `.gitignore` rewritten with the same size and modification time.
-- A committed file larger than the size limit of the source policy that
-  shrinks below it in place. It was not indexed, so its size is not compared.
-- A change to the source policy in `.semantic-trellis/config.json` that
-  affects committed files.
+- A file larger than the size limit of the source policy that shrinks below
+  it in place. It was not indexed, so its size is not compared; it is found
+  only by a read that asks Git and hears that the file changed.
+- A change to the list of extensions in `.semantic-trellis/config.json`, and
+  with Git a change to the excluded directories that affects committed files.
 
-None of these is new. The `.git/info/exclude`, Git index, size limit, and
-source policy cases were reproduced before and after this change; the global
-ignore file and the unchanged `.gitignore` stat follow from what the stamp
-contains.
-
-A repository without Git is not changed by this decision. As ADR 0027 notes,
-a read there compares only the indexed files, so it finds a new file only
-after an indexed file changes, in a new process as well. The stamp is not
-used in that mode; without Git there is nothing cheaper than a scan to fall
-back on when a tree is too large to stamp.
+Except for the first two, none of these is new. The `.git/info/exclude`, Git
+index, size limit, and source policy cases were reproduced before and after
+this change with Git, and the size limit and extension cases after it without
+Git; the global ignore file and the unchanged `.gitignore` stat follow from
+what the stamp contains.

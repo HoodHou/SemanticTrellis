@@ -2,8 +2,10 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { scanRepositoryDetailed } from "../src/infrastructure/repository-scanner.js";
 import {
   stampSourceTree,
+  walkSourceTree,
   type SourceTreeStampOptions,
 } from "../src/infrastructure/source-tree-stamp.js";
 
@@ -28,8 +30,12 @@ async function tree(files: readonly string[]): Promise<string> {
   return root;
 }
 
-const stamp = (root: string, options: Partial<SourceTreeStampOptions> = {}): Promise<string | null> =>
-  stampSourceTree(root, { ...OPTIONS, ...options });
+async function stamp(
+  root: string,
+  options: Partial<SourceTreeStampOptions> = {},
+): Promise<string | null> {
+  return (await stampSourceTree(root, { ...OPTIONS, ...options }))?.digest ?? null;
+}
 
 afterEach(async () => {
   await Promise.all(temporaryRoots.splice(0).map((root) => rm(root, {
@@ -125,5 +131,42 @@ describe("source tree stamp", () => {
     const root = await tree([]);
 
     expect(await stamp(join(root, "missing"))).toBeNull();
+  });
+
+  it("counts the directories it read and hands every file to the caller", async () => {
+    const root = await tree(["src/a.ts", "src/core/b.ts", "assets/logo.png", "node_modules/pkg/index.ts"]);
+    const files: string[] = [];
+
+    const walked = await walkSourceTree(root, {
+      ...OPTIONS,
+      maxDirectories: undefined,
+      onFile: (file) => files.push(file.relativePath),
+    });
+
+    // The root, src, src/core, and assets; node_modules is not entered.
+    expect(walked?.directories).toBe(4);
+    expect(files.sort()).toEqual(["assets/logo.png", "src/a.ts", "src/core/b.ts"]);
+    expect(walked?.durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("rejects when a directory cannot be read, where a probe gets null", async () => {
+    const root = await tree([]);
+
+    await expect(walkSourceTree(join(root, "missing"), OPTIONS)).rejects.toThrow();
+  });
+
+  it("is the stamp a scan without Git takes of the same tree", async () => {
+    const root = await tree(["src/a.ts", "src/core/b.ts", "assets/logo.png", "node_modules/pkg/index.ts"]);
+    const policy = { extensions: [".ts"], excludeDirectories: ["node_modules", "Dist"], maxFileBytes: 1_000 };
+
+    const scan = await scanRepositoryDetailed(root, policy, { stampIndexable: OPTIONS.indexable });
+
+    // The temporary directory must not lie inside a Git work tree.
+    expect(scan.discoveryMode).toBe("filesystem");
+    expect(scan.files.map((file) => file.path)).toEqual(["src/a.ts", "src/core/b.ts"]);
+    expect(scan.tree?.digest).toBe(await stamp(root, { maxDirectories: undefined }));
+
+    await write(root, "assets/tool.ts");
+    expect(await stamp(root, { maxDirectories: undefined })).not.toBe(scan.tree?.digest);
   });
 });

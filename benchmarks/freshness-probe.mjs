@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Measures what the structural freshness probe costs on generated
-// repositories, and whether a long-running process notices a source file
+// repositories, and how soon a long-running process finds a source file
 // created in a directory that holds no indexed file.
 //
 // Usage:
 //   npm run build
 //   node benchmarks/freshness-probe.mjs --shapes 40+10,450+240,1000+2000
+//   node benchmarks/freshness-probe.mjs --no-git --shapes 40+10,1000+37000
 //
 // Options:
 //   --shapes <list>  Repositories to generate, as <source>+<other> directory
@@ -13,18 +14,23 @@
 //                    directory holds three files that cannot be indexed.
 //                    Every ten directories share a parent that holds only
 //                    subdirectories.
+//   --no-git         Generate the repositories without Git, so the index is
+//                    built and probed in file-system discovery mode.
 //   --dist <path>    Build output to measure (default: ./dist).
 //   --rounds <n>     Samples per timing; the median is reported (default: 15).
+//   --detect-timeout <ms>
+//                    How long to keep reading after a file was created before
+//                    it counts as not found (default: 3000).
 //   --json           Print one JSON object per shape instead of tables.
 //
-// Each shape runs in its own process, because the probe remembers a clean
-// tree per process. The first table times the file-system primitives a stamp
-// can be built from, next to the Git status call it replaces. The second
-// table times the product probe through `ensureStructuralIndex`.
+// Each shape runs in its own process, because the probe remembers what it
+// learned about a tree per process. The first table times the file-system
+// primitives a stamp can be built from, next to the Git status call. The
+// second table times the product probe through `ensureStructuralIndex`.
 import { execFile, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -87,12 +93,17 @@ async function readTree(root) {
   return directories;
 }
 
-function gitStatus(root) {
-  return execFileAsync(
-    "git",
-    ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "-uall"],
-    { cwd: root, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
-  );
+/** Git status as the probe runs it; without Git the call fails, and that is timed. */
+async function gitStatus(root) {
+  try {
+    await execFileAsync(
+      "git",
+      ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "-uall"],
+      { cwd: root, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
+    );
+  } catch {
+    // Not a Git repository.
+  }
 }
 
 async function generate(root, sourceDirectories, otherDirectories) {
@@ -128,7 +139,7 @@ async function generate(root, sourceDirectories, otherDirectories) {
   return layout;
 }
 
-async function measure(shape, distDirectory, rounds) {
+async function measure(shape, distDirectory, rounds, withGit, detectTimeout) {
   const [sourceDirectories, otherDirectories] = shape.split("+").map(Number);
   const application = await import(
     pathToFileURL(join(distDirectory, "application", "index.js")).href
@@ -141,26 +152,30 @@ async function measure(shape, distDirectory, rounds) {
       maxBuffer: 64 * 1024 * 1024,
       windowsHide: true,
     });
-    await git("init", "--quiet");
-    // Line-ending conversion would print one warning per generated file.
-    await git("config", "core.autocrlf", "false");
+    if (withGit) {
+      await git("init", "--quiet");
+      // Line-ending conversion would print one warning per generated file.
+      await git("config", "core.autocrlf", "false");
+    }
     await application.initializeProject(root);
-    await git("add", "-A");
-    await git(
-      "-c",
-      "user.name=bench",
-      "-c",
-      "user.email=bench@example.invalid",
-      "commit",
-      "--quiet",
-      "-m",
-      "bench",
-    );
-    // Files written in the same second as the Git index look possibly
-    // modified, and Git would hash them again on every status. Refresh the
-    // index a second later, as in a repository that was not just committed.
-    await sleep(1100);
-    await git("status", "--porcelain");
+    if (withGit) {
+      await git("add", "-A");
+      await git(
+        "-c",
+        "user.name=bench",
+        "-c",
+        "user.email=bench@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "bench",
+      );
+      // Files written in the same second as the Git index look possibly
+      // modified, and Git would hash them again on every status. Refresh the
+      // index a second later, as in a repository that was not just committed.
+      await sleep(1100);
+      await git("status", "--porcelain");
+    }
     const built = await application.buildStructuralIndex(root);
     const indexed = [root, ...layout.sources];
     const everything = [root, ...layout.parents, ...layout.sources, ...layout.others];
@@ -175,45 +190,70 @@ async function measure(shape, distDirectory, rounds) {
     };
 
     const probe = () => application.ensureStructuralIndex(root, false, true);
-    // The first probe of a process always asks Git.
     let started = performance.now();
     await probe();
     const firstProbeMs = round(performance.now() - started);
     const warmProbeMs = await timed(rounds, probe);
+    // The same read without the freshness probe, for comparison.
+    const unprobedReadMs = await timed(
+      rounds,
+      () => application.ensureStructuralIndex(root, false, false),
+    );
 
-    // A source file in a directory that holds only subdirectories, then one
-    // in a directory that holds only files that cannot be indexed.
-    const detected = [];
-    for (const directory of [layout.parents[1], layout.others[0]]) {
+    // A source file in a directory that holds only subdirectories, one of
+    // them with indexed files, then one in a directory that holds only files
+    // that cannot be indexed. Each is read until the index holds it; the
+    // time includes the refresh.
+    const found = [];
+    for (const directory of [dirname(layout.sources[0]), layout.others[0]]) {
       await writeFile(join(directory, "Added.cs"), "public class Added { }\n", "utf8");
-      const result = await probe();
-      detected.push(result.metrics.parsedFiles > 0);
-      // The next probe confirms the rebuilt index with Git.
+      const created = performance.now();
+      let foundAfter = null;
+      while (foundAfter === null && performance.now() - created <= detectTimeout) {
+        const result = await probe();
+        if (result.metrics.parsedFiles > 0) foundAfter = round(performance.now() - created);
+        else await sleep(100);
+      }
+      found.push(foundAfter);
+      // The next probe confirms the refreshed index.
       await probe();
     }
     const warmAfterChangeMs = await timed(rounds, probe);
 
     return {
       shape,
+      discoveryMode: built.metrics.discoveryMode,
       files: built.metrics.filesSupported,
       directories: await readTree(root),
       ...primitives,
       firstProbeMs,
       warmProbeMs,
+      unprobedReadMs,
       warmAfterChangeMs,
-      detectsBesideSubdirectories: detected[0],
-      detectsBesideOtherFiles: detected[1],
+      foundBesideSubdirectoriesMs: found[0],
+      foundBesideOtherFilesMs: found[1],
     };
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
-function runChild(shape, distDirectory, rounds) {
+function runChild(shape, distDirectory, rounds, withGit, detectTimeout) {
   return new Promise((resolveResult, reject) => {
     const child = spawn(
       process.execPath,
-      [fileURLToPath(import.meta.url), "--child", shape, "--dist", distDirectory, "--rounds", String(rounds)],
+      [
+        fileURLToPath(import.meta.url),
+        "--child",
+        shape,
+        "--dist",
+        distDirectory,
+        "--rounds",
+        String(rounds),
+        "--detect-timeout",
+        String(detectTimeout),
+        ...(withGit ? [] : ["--no-git"]),
+      ],
       { stdio: ["ignore", "pipe", "inherit"], windowsHide: true },
     );
     let output = "";
@@ -233,20 +273,26 @@ function runChild(shape, distDirectory, rounds) {
 
 const distDirectory = resolve(option("--dist", "dist"));
 const rounds = Number(option("--rounds", "15"));
+const detectTimeout = Number(option("--detect-timeout", "3000"));
+const withGit = !process.argv.includes("--no-git");
 const childShape = option("--child", null);
 
 if (childShape !== null) {
-  const result = await measure(childShape, distDirectory, rounds);
+  const result = await measure(childShape, distDirectory, rounds, withGit, detectTimeout);
   process.stdout.write(`${JSON.stringify(result)}\n`);
 } else {
   const shapes = option("--shapes", "40+10,450+240,1000+2000").split(",").map((value) => value.trim());
   const results = [];
-  for (const shape of shapes) results.push(await runChild(shape, distDirectory, rounds));
+  for (const shape of shapes) {
+    results.push(await runChild(shape, distDirectory, rounds, withGit, detectTimeout));
+  }
   if (process.argv.includes("--json")) {
     for (const result of results) process.stdout.write(`${JSON.stringify(result)}\n`);
   } else {
+    const foundAfter = (value) => (value === null ? "not found" : value);
     console.table(results.map((result) => ({
       shape: result.shape,
+      mode: result.discoveryMode,
       files: result.files,
       directories: result.directories,
       "git status ms": result.gitStatusMs,
@@ -260,9 +306,10 @@ if (childShape !== null) {
       shape: result.shape,
       "first probe ms": result.firstProbeMs,
       "warm probe ms": result.warmProbeMs,
+      "read without probe ms": result.unprobedReadMs,
       "warm after change ms": result.warmAfterChangeMs,
-      "found beside subdirectories": result.detectsBesideSubdirectories,
-      "found beside other files": result.detectsBesideOtherFiles,
+      "found beside subdirectories ms": foundAfter(result.foundBesideSubdirectoriesMs),
+      "found beside other files ms": foundAfter(result.foundBesideOtherFilesMs),
     })));
   }
 }

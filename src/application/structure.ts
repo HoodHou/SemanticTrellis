@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { readFile, stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { posix, resolve } from "node:path";
 import type { FileRecord, SourcePolicy } from "../domain/model.js";
 import {
   isStructuralDocumentLanguage,
@@ -10,7 +10,7 @@ import {
   type StructuralIndex,
   type StructuralResolutionMetrics,
 } from "../domain/structural.js";
-import { digestBytes } from "../infrastructure/digest.js";
+import { digestBytes, incrementalDigest } from "../infrastructure/digest.js";
 import {
   createYieldPacer,
   yieldBetweenBatches,
@@ -28,7 +28,7 @@ import {
   readVerifiedSource,
   rememberVerifiedSource,
 } from "../infrastructure/source-cache.js";
-import { stampSourceTree } from "../infrastructure/source-tree-stamp.js";
+import { stampSourceTree, type SourceTreeStamp } from "../infrastructure/source-tree-stamp.js";
 import {
   createStructuralStore,
   discardStructuralStore,
@@ -61,6 +61,19 @@ const FILE_PAGE = 512;
  * (ADR 0028).
  */
 const STAMPED_DIRECTORIES = 768;
+/**
+ * How rarely a larger tree without Git is looked at, as a multiple of what
+ * the look costs. A walk is reused for this many times its own duration, and
+ * so is a check of the directories that hold source. Each therefore takes at
+ * most one part in eleven of the time (ADR 0028).
+ */
+const TREE_REST_FACTOR = 10;
+/**
+ * The age, in walk durations, a walk must have before a changed source
+ * directory repeats it early. It keeps a directory that changes all the time
+ * from making every read walk.
+ */
+const WALK_EARLY_FACTOR = 1;
 const RESOLUTION_PAGE = 128;
 const YIELD_INTERVAL_MS = 25;
 const FINISH_ATTEMPTS = 5;
@@ -139,15 +152,170 @@ interface FreshTree {
 const freshTrees = new Map<string, FreshTree>();
 
 /**
- * Stamps every directory a scan would enter, so a file that appears in a
- * directory without any indexed file still changes the stamp.
+ * The last walk this process made of a tree without Git, for a probe or as
+ * part of a scan.
  */
-function sourceTreeStamp(root: string, policy: SourcePolicy): Promise<string | null> {
-  return stampSourceTree(root, {
+interface WalkedTree extends SourceTreeStamp {
+  /**
+   * `sourceDirectoryTimes` around the time of the walk, for a tree too large
+   * to walk on every read; null when it was not taken.
+   */
+  times: string | null;
+  /** `performance.now()` when the source directories were last compared. */
+  checkedAt: number;
+  /** How long that comparison took. */
+  checkMs: number;
+}
+
+const walkedTrees = new Map<string, WalkedTree>();
+
+/** Probe walks that are running, so overlapping reads of a large tree share one. */
+const runningWalks = new Map<string, Promise<WalkedTree | null>>();
+
+async function directoryTime(root: string, directory: string): Promise<string> {
+  try {
+    return `${directory}:${(await stat(resolve(root, directory))).mtimeMs}\n`;
+  } catch {
+    return `${directory}:missing\n`;
+  }
+}
+
+/**
+ * A digest of the modification times of the directories that hold indexed
+ * files and of every directory above them. It changes when a file or a
+ * directory is created, removed, or renamed in one of them, which is where
+ * most new source files appear. It costs one stat per such directory, far
+ * less than reading a large tree.
+ */
+async function sourceDirectoryTimes(root: string, reader: StructuralIndexReader): Promise<string> {
+  const digest = incrementalDigest();
+  const seen = new Set<string>();
+  let after: string | null = null;
+  for (;;) {
+    const page = reader.directoryPage(after, FILE_PAGE);
+    if (page.length === 0) break;
+    const directories: string[] = [];
+    for (const indexed of page) {
+      // "a/b" also stands for "a" and for the root, which `dirname` calls ".".
+      for (let current = indexed; !seen.has(current); current = posix.dirname(current)) {
+        seen.add(current);
+        directories.push(current);
+      }
+    }
+    const parts = await Promise.all(directories.map((directory) => directoryTime(root, directory)));
+    for (const part of parts) digest.update(part);
+    after = page[page.length - 1] ?? null;
+  }
+  return digest.digest();
+}
+
+/**
+ * Stamps every directory a scan would enter, so a file that appears in a
+ * directory without any indexed file still changes the stamp. Null when the
+ * tree is larger than a probe reads on every call.
+ */
+async function sourceTreeStamp(root: string, policy: SourcePolicy): Promise<string | null> {
+  const stamp = await stampSourceTree(root, {
     excludeDirectories: policy.excludeDirectories,
     indexable: pathMayHaveStructure,
     maxDirectories: STAMPED_DIRECTORIES,
   });
+  return stamp?.digest ?? null;
+}
+
+interface SourceDirectoryCheck {
+  times: string;
+  checkedAt: number;
+  checkMs: number;
+}
+
+async function checkSourceDirectories(
+  root: string,
+  reader: StructuralIndexReader,
+): Promise<SourceDirectoryCheck> {
+  const started = performance.now();
+  const times = await sourceDirectoryTimes(root, reader);
+  const checkedAt = performance.now();
+  return { times, checkedAt, checkMs: checkedAt - started };
+}
+
+/**
+ * Whether the last walk of a large tree still stands for the tree.
+ *
+ * It does for `TREE_REST_FACTOR` times its own duration. In that time the
+ * directories that hold source are compared, no more often than their own
+ * cost allows, and a change repeats the walk once it is older than
+ * `WALK_EARLY_FACTOR` times its duration.
+ */
+async function walkStillStands(
+  root: string,
+  reader: StructuralIndexReader,
+  last: WalkedTree,
+): Promise<boolean> {
+  const now = performance.now();
+  if (now - last.endedAt >= TREE_REST_FACTOR * last.durationMs) return false;
+  if (last.times === null) return false;
+  if (now - last.checkedAt < TREE_REST_FACTOR * last.checkMs) return true;
+  const check = await checkSourceDirectories(root, reader);
+  last.checkedAt = check.checkedAt;
+  last.checkMs = check.checkMs;
+  if (check.times === last.times) return true;
+  return now - last.endedAt < WALK_EARLY_FACTOR * last.durationMs;
+}
+
+/**
+ * The shape of a tree without Git, as a walk finds it now or found it a
+ * moment ago.
+ *
+ * Nothing but a walk can tell that such a tree gained a file, and reading
+ * every directory of a large tree takes too long for every probe. A walk of
+ * more than `STAMPED_DIRECTORIES` directories is therefore reused while
+ * `walkStillStands`; a file created in that time is not seen yet. `exact`
+ * always walks. Null when a directory cannot be read; nothing is remembered
+ * then, so the next probe walks again.
+ */
+async function walkedTree(
+  root: string,
+  reader: StructuralIndexReader,
+  exact: boolean,
+): Promise<WalkedTree | null> {
+  const last = walkedTrees.get(root);
+  const small = last !== undefined && last.directories <= STAMPED_DIRECTORIES;
+  if (!exact && last !== undefined && !small && await walkStillStands(root, reader, last)) {
+    return last;
+  }
+  // A small tree is walked for each read, so each sees what exists when it
+  // starts. Reads of a large tree that overlap share one walk.
+  const running = exact || small ? undefined : runningWalks.get(root);
+  if (running !== undefined) return running;
+  const walk = (async (): Promise<WalkedTree | null> => {
+    const policy = (await loadConfig(root)).source;
+    // Taken first, so a change during the walk still differs afterwards.
+    const check = small ? null : await checkSourceDirectories(root, reader);
+    const stamp = await stampSourceTree(root, {
+      excludeDirectories: policy.excludeDirectories,
+      indexable: pathMayHaveStructure,
+    });
+    if (stamp === null) {
+      walkedTrees.delete(root);
+      return null;
+    }
+    const walked: WalkedTree = {
+      ...stamp,
+      times: check?.times ?? null,
+      checkedAt: stamp.endedAt,
+      checkMs: check?.checkMs ?? 0,
+    };
+    walkedTrees.set(root, walked);
+    return walked;
+  })();
+  if (exact || small) return walk;
+  runningWalks.set(root, walk);
+  try {
+    return await walk;
+  } finally {
+    if (runningWalks.get(root) === walk) runningWalks.delete(root);
+  }
 }
 
 async function indexedFilesDiffer(root: string, reader: StructuralIndexReader): Promise<boolean> {
@@ -180,15 +348,59 @@ async function indexedFilesDiffer(root: string, reader: StructuralIndexReader): 
 interface StalenessProbe {
   stale: boolean;
   /**
-   * The Git state the probe read, or null when Git is unavailable. Undefined
-   * when the probe decided without asking Git.
+   * The Git state the probe read, or null when Git is unavailable or the
+   * index was built without it. Undefined when the probe decided without
+   * asking Git.
    */
   gitState?: GitRepositoryState | null;
 }
 
-async function probeStaleness(root: string, reader: StructuralIndexReader): Promise<StalenessProbe> {
+/**
+ * Without Git the index is fresh while its files are unchanged and the tree
+ * still has the shape the last scan stored. Only a scan finds a new file
+ * there, so the probe asks nothing else.
+ */
+async function staleWithoutGit(
+  root: string,
+  reader: StructuralIndexReader,
+  storedStamp: string | null,
+  exact: boolean,
+): Promise<boolean> {
+  if (await indexedFilesDiffer(root, reader)) return true;
+  // An index stored before the stamp existed is scanned once to record it.
+  if (storedStamp === null) return true;
+  const tree = await walkedTree(root, reader, exact);
+  // A tree that cannot be walked cannot be scanned either: the index answers
+  // and the next probe walks again.
+  return tree !== null && tree.digest !== storedStamp;
+}
+
+/**
+ * Decides whether the index still describes the repository.
+ *
+ * `exact` is for a caller that asked for a refresh: it does not settle for
+ * what an earlier walk of a large tree without Git found.
+ */
+async function probeStaleness(
+  root: string,
+  reader: StructuralIndexReader,
+  exact = false,
+): Promise<StalenessProbe> {
   const header = reader.header();
   if (!header.complete || header.extractorFingerprint !== EXTRACTOR_FINGERPRINT) {
+    freshTrees.delete(root);
+    return { stale: true };
+  }
+  if (header.discoveryMode === "filesystem") {
+    // The index says there is no Git, so Git is not started to say so again,
+    // here or by the refresh that follows. A scan still notices when Git
+    // names the files, and the next probe then asks it.
+    return {
+      stale: await staleWithoutGit(root, reader, header.sourceTreeStamp, exact),
+      gitState: null,
+    };
+  }
+  if (await indexedFilesDiffer(root, reader)) {
     freshTrees.delete(root);
     return { stale: true };
   }
@@ -196,29 +408,23 @@ async function probeStaleness(root: string, reader: StructuralIndexReader): Prom
   // next stamp and is not mistaken for part of the clean state.
   let stamp: string | null = null;
   let policy: SourcePolicy | undefined;
-  if (header.discoveryMode === "git") {
-    if (await indexedFilesDiffer(root, reader)) {
-      freshTrees.delete(root);
-      return { stale: true };
-    }
-    const fresh = freshTrees.get(root);
-    // A tree that could not be stamped is not walked again until the index
-    // goes stale; until then Git answers every probe.
-    if (fresh === undefined || fresh.stamp !== null) {
-      policy = (await loadConfig(root)).source;
-      stamp = await sourceTreeStamp(root, policy);
-      if (
-        fresh !== undefined &&
-        stamp !== null &&
-        fresh.revision === header.repositoryRevision &&
-        fresh.stamp === stamp
-      ) {
-        return { stale: false };
-      }
+  const fresh = freshTrees.get(root);
+  // A tree that could not be stamped is not walked again until the index
+  // goes stale; until then Git answers every probe.
+  if (fresh === undefined || fresh.stamp !== null) {
+    policy = (await loadConfig(root)).source;
+    stamp = await sourceTreeStamp(root, policy);
+    if (
+      fresh !== undefined &&
+      stamp !== null &&
+      fresh.revision === header.repositoryRevision &&
+      fresh.stamp === stamp
+    ) {
+      return { stale: false };
     }
   }
   const gitState = await readGitRepositoryState(root);
-  if (header.discoveryMode === "git" && gitState !== null) {
+  if (gitState !== null) {
     if (gitState.revision !== header.repositoryRevision) {
       return { stale: true, gitState };
     }
@@ -281,7 +487,9 @@ async function probeStaleness(root: string, reader: StructuralIndexReader): Prom
     freshTrees.set(root, { revision: header.repositoryRevision ?? "", stamp });
     return { stale: false, gitState };
   }
-  return { stale: await indexedFilesDiffer(root, reader), gitState };
+  // Git named the files of this index and no longer answers. The indexed
+  // files were compared above; nothing here can tell whether one was added.
+  return { stale: false, gitState };
 }
 
 const buildQueues = new Map<string, Promise<void>>();
@@ -615,6 +823,7 @@ function sameHeader(
     current.discoveryMode === next.discoveryMode &&
     current.repositoryRevision === next.repositoryRevision &&
     current.extractorFingerprint === next.extractorFingerprint &&
+    current.sourceTreeStamp === (next.sourceTreeStamp ?? null) &&
     JSON.stringify(current.untrackedPaths) === JSON.stringify(next.untrackedPaths);
 }
 
@@ -628,7 +837,8 @@ async function refreshStructuralIndex(
     const existing = openStructuralStore(absoluteRoot);
     if (existing !== null) {
       try {
-        const probe = await probeStaleness(absoluteRoot, existing);
+        // A requested refresh does not reuse an earlier walk of the tree.
+        const probe = await probeStaleness(absoluteRoot, existing, true);
         if (!probe.stale) {
           return buildResult(absoluteRoot, indexedMetrics(existing, elapsed(started)));
         }
@@ -663,6 +873,8 @@ async function refreshStructuralIndex(
       // every other eligible file is read and hashed again by each refresh,
       // because no index row remembers it.
       include: (path) => registry.adapterFor(path) !== null,
+      // Without Git the scan stamps the tree it walks, as a probe will.
+      stampIndexable: pathMayHaveStructure,
       previousFile: (path) => {
         const indexed = store.file(path);
         return indexed === null
@@ -797,6 +1009,7 @@ async function refreshStructuralIndex(
       untrackedPaths: (repositoryState?.untrackedPaths ?? [])
         .filter((path) => store.file(path) !== null),
       extractorFingerprint: EXTRACTOR_FINGERPRINT,
+      sourceTreeStamp: scan.tree?.digest ?? null,
     };
     if (!sameHeader(store.header(), header)) {
       let finished = store.finish(header);
@@ -808,6 +1021,23 @@ async function refreshStructuralIndex(
       if (!finished) {
         throw new Error("The structural index is being rewritten by another process.");
       }
+    }
+    // The index now matches the tree as the scan walked it.
+    if (scan.tree === undefined) {
+      walkedTrees.delete(absoluteRoot);
+    } else {
+      // Taken from the finished index, whose directories the build may have
+      // changed. A file created since the scan is found when the walk is
+      // next repeated.
+      const check = scan.tree.directories > STAMPED_DIRECTORIES
+        ? await checkSourceDirectories(absoluteRoot, store)
+        : null;
+      walkedTrees.set(absoluteRoot, {
+        ...scan.tree,
+        times: check?.times ?? null,
+        checkedAt: check?.checkedAt ?? scan.tree.endedAt,
+        checkMs: check?.checkMs ?? 0,
+      });
     }
 
     const totals = store.totals();
@@ -874,14 +1104,11 @@ async function openEnsuredIndex(
   if (!refresh && !repairStale) await buildQueues.get(absoluteRoot);
   const opened = await openOrBuildIndex(absoluteRoot, refresh);
   if (refresh || !repairStale) return opened;
-  let known: KnownStale | undefined;
+  let known: KnownStale;
   try {
-    // Without Git, new files are found only by a scan, so the build decides.
-    if (opened.store.header().discoveryMode !== "filesystem") {
-      const probe = await probeStaleness(absoluteRoot, opened.store);
-      if (!probe.stale) return opened;
-      known = { gitState: probe.gitState };
-    }
+    const probe = await probeStaleness(absoluteRoot, opened.store);
+    if (!probe.stale) return opened;
+    known = { gitState: probe.gitState };
   } catch (error) {
     opened.store.close();
     throw error;
