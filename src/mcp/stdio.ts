@@ -3,6 +3,7 @@
 import { serveStdio, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { watchStructuralChanges } from "../application/index.js";
 import {
   createSemanticTrellisMcpServer,
   type McpServerMode,
@@ -57,6 +58,10 @@ export function serveSemanticTrellisStdio(
   options: McpServerOptions = {},
 ): StdioServerHandle {
   const root = resolve(repositoryRoot);
+  // The server lives long and reads often: without Git it lets a watch of the
+  // tree say that nothing changed instead of checking every indexed file for
+  // each read (ADR 0033). SEMANTIC_TRELLIS_WATCH=0 turns that off.
+  if (process.env.SEMANTIC_TRELLIS_WATCH !== "0") watchStructuralChanges(root);
   const handle = serveStdio(() => createSemanticTrellisMcpServer(root, options));
   const suffix = options.mode === "query" ? " in query mode" : "";
   console.error(`[semantic-trellis] MCP server ready for ${root}${suffix}`);

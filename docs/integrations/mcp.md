@@ -155,6 +155,21 @@ before 0.11.0 held the index in the heap and needed
 Native parser memory is released during a build and is not governed by the
 heap limit; see [ADR 0023](../adr/0023-bounded-structural-build-memory.md).
 
+## Watching a repository without Git
+
+On Windows, for a repository without Git, the server watches the directories
+of the repository that a scan enters. While nothing is reported as changed, a
+read is answered without checking the indexed files; a change is seen by the
+next read. The server holds one directory handle for the repository root and
+one for each directory in it that is not excluded, for as long as it runs;
+while it runs the repository root cannot be renamed. It still checks the tree
+itself every thirty seconds, and stops relying on the watch if such a check
+finds a change the watch did not report.
+
+Set `SEMANTIC_TRELLIS_WATCH=0` to turn the watch off; every read then checks
+the indexed files, as on other platforms and with Git. See
+[ADR 0033](../adr/0033-watch-as-a-witness-without-git.md).
+
 ## Codex project configuration
 
 Codex supports project-scoped MCP servers through `.codex/config.toml` in a
