@@ -48,7 +48,8 @@ fifths of the directories hold C# files and every ten directories share a
 parent that holds only subdirectories. Times are in milliseconds: the median
 of 15 runs, then the median of two to four rounds, on Windows with Node.js
 24.13.0 and Git 2.53.0 while other processes loaded the CPU. The tree of
-41,802 directories has no Git and was measured in one round.
+41,802 directories has no Git and was measured in one round. The comparison
+is with 0.11.2; 0.12.0 did not change the probe.
 
 | Indexed files | Directories | Git status | Stat indexed files | Stat indexed directories (0.11.2) | Plus their ancestors | Stat every directory | Read every directory |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -125,8 +126,8 @@ of 15 runs, then the median of two to four rounds, on Windows with Node.js
   later than ten walk durations after the last walk.
 - When a directory cannot be read, the probe cannot tell whether a file was
   added. The read answers from the index and the next read walks again.
-- The header row is optional and the stored schema stays version 10. An
-  index stored without the row is scanned once to record it.
+- The header row is optional and gets no schema version of its own. An index
+  stored without the row is scanned once to record it.
 
 ## Alternatives considered
 

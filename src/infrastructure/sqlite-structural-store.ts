@@ -79,7 +79,8 @@ CREATE TABLE files (
   unresolved_references INTEGER NOT NULL DEFAULT 0,
   ambiguous_references INTEGER NOT NULL DEFAULT 0,
   unknown_receiver_references INTEGER NOT NULL DEFAULT 0,
-  needs_resolution INTEGER NOT NULL
+  needs_resolution INTEGER NOT NULL,
+  terms_indexed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX files_basename ON files(basename);
 CREATE INDEX files_directory ON files(directory);
@@ -154,6 +155,69 @@ CREATE TABLE pending_names (
 ) WITHOUT ROWID;
 `;
 
+/**
+ * A trigram index over the search text and the lower-case path of every
+ * symbol, keyed by the symbol row. It finds the symbols that contain a text of
+ * three characters or more without reading every symbol row. It stores no
+ * text of its own, and it compares exactly: both sides are already lower-case.
+ */
+const SYMBOL_TEXT_SCHEMA = `
+CREATE VIRTUAL TABLE symbol_text USING fts5(
+  body,
+  content='',
+  contentless_delete=1,
+  tokenize='trigram case_sensitive 1'
+);
+`;
+
+/**
+ * The two-character CJK terms of each file's source text, one row per file
+ * keyed by the file row. A question in such a script reads only the files that
+ * hold one of its terms. Terms are stored as hexadecimal code points, so the
+ * tokenizer never decides what a term is.
+ */
+const SOURCE_TERMS_SCHEMA = `
+CREATE VIRTUAL TABLE source_terms USING fts5(
+  terms,
+  content='',
+  contentless_delete=1,
+  detail=none,
+  tokenize='ascii'
+);
+`;
+
+function sourceTermToken(term: string): string {
+  const points: string[] = [];
+  for (const character of term) points.push((character.codePointAt(0) ?? 0).toString(16));
+  return `t${points.join("x")}`;
+}
+
+/** A trigram index cannot answer for a shorter text; those are scanned. */
+const SYMBOL_TEXT_MIN_CHARACTERS = 3;
+
+/**
+ * Under a path prefix with fewer symbols than this, reading the rows of that
+ * subtree is cheaper than matching the whole index and discarding the rest.
+ */
+const SYMBOL_TEXT_MIN_SCOPE = 8_192;
+
+/** Keeps a text from matching across the search text and the path. */
+const SYMBOL_TEXT_SEPARATOR = String.fromCharCode(31);
+
+function hasIndexableLength(needle: string): boolean {
+  let characters = 0;
+  for (const _ of needle) {
+    characters += 1;
+    if (characters >= SYMBOL_TEXT_MIN_CHARACTERS) return true;
+  }
+  return false;
+}
+
+/** The index query that is true when the body contains any of the needles. */
+function symbolTextQuery(needles: readonly string[]): string {
+  return needles.map((needle) => `"${needle.replaceAll('"', '""')}"`).join(" OR ");
+}
+
 const SYMBOL_COLUMNS = `
   i.value AS symbol_id, f.path AS path, s.ordinal AS ordinal, s.name AS name,
   s.qualified_name AS qualified_name, s.kind AS kind,
@@ -219,6 +283,10 @@ function reversed(value: string): string {
 
 function searchText(symbol: StructuralSymbol): string {
   return `${symbol.name.toLowerCase()}\n${symbol.qualifiedName.toLowerCase()}\n${symbol.signature.toLowerCase()}`;
+}
+
+function symbolTextBody(symbol: StructuralSymbol, pathLower: string): string {
+  return `${searchText(symbol)}${SYMBOL_TEXT_SEPARATOR}${pathLower}`;
 }
 
 function* batches<T>(values: readonly T[], size: number): Generator<T[]> {
@@ -287,8 +355,41 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
   private readonly statements = new Map<string, SqliteStatement>();
   private transactionDepth = 0;
   private closed = false;
+  private textIndexed: boolean | undefined;
 
   constructor(private readonly database: SqliteDatabase) {}
+
+  private termsIndexed: boolean | undefined;
+
+  /** False when this SQLite build cannot hold the source term index. */
+  private hasSourceTerms(): boolean {
+    this.termsIndexed ??= this.get(
+      "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'source_terms'",
+    ) !== undefined;
+    return this.termsIndexed;
+  }
+
+  /** False when this SQLite build has no trigram index; search then scans. */
+  private hasSymbolText(): boolean {
+    this.textIndexed ??= this.get(
+      "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'symbol_text'",
+    ) !== undefined;
+    return this.textIndexed;
+  }
+
+  private symbolsUnder(pathPrefix: string | null): number {
+    const prefix = prefixClause(pathPrefix, "path");
+    return (this.get(
+      `SELECT coalesce(sum(symbol_count), 0) AS total FROM files WHERE 1 = 1${prefix.sql}`,
+      ...prefix.parameters,
+    ) as Row).total as number;
+  }
+
+  /** Whether the text index, rather than a pass over the rows, serves this scope. */
+  private symbolTextServes(pathPrefix: string | null): boolean {
+    if (!this.hasSymbolText()) return false;
+    return pathPrefix === null || this.symbolsUnder(pathPrefix) >= SYMBOL_TEXT_MIN_SCOPE;
+  }
 
   close(): void {
     if (this.closed) return;
@@ -446,6 +547,29 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       `SELECT ${FILE_COLUMNS} FROM files WHERE path > ?${prefix.sql} ORDER BY path LIMIT ?`,
       afterPath ?? "",
       ...prefix.parameters,
+      limit,
+    ).map(fileFromRow);
+  }
+
+  sourceTermFilePage(
+    terms: readonly string[],
+    afterPath: string | null,
+    limit: number,
+    pathPrefix?: string | null,
+  ): IndexedFile[] {
+    if (terms.length === 0 || !this.hasSourceTerms()) {
+      return this.filePage(afterPath, limit, pathPrefix);
+    }
+    const prefix = prefixClause(pathPrefix, "path");
+    return this.all(
+      `SELECT ${FILE_COLUMNS} FROM files
+        WHERE path > ?${prefix.sql}
+          AND (terms_indexed = 0
+               OR id IN (SELECT rowid FROM source_terms WHERE source_terms MATCH ?))
+        ORDER BY path LIMIT ?`,
+      afterPath ?? "",
+      ...prefix.parameters,
+      terms.map((term) => `"${sourceTermToken(term)}"`).join(" OR "),
       limit,
     ).map(fileFromRow);
   }
@@ -671,14 +795,35 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
   // ------------------------------------------------------------------ search
 
   termFrequencies(terms: readonly string[], pathPrefix: string | null): TermFrequencies {
-    const filePrefix = prefixClause(pathPrefix, "path");
-    const documents = (this.get(
-      `SELECT coalesce(sum(symbol_count), 0) AS total FROM files WHERE 1 = 1${filePrefix.sql}`,
-      ...filePrefix.parameters,
-    ) as Row).total as number;
+    const documents = this.symbolsUnder(pathPrefix);
     const prefix = prefixClause(pathPrefix);
-    const frequencies: number[] = [];
-    for (const batch of batches([...terms], TERM_BATCH)) {
+    const frequencies = new Array<number>(terms.length).fill(0);
+    // A term the text index can answer is counted there; the rest share one
+    // pass over the symbol rows.
+    const scanned: number[] = [];
+    const indexed = this.symbolTextServes(pathPrefix);
+    terms.forEach((term, position) => {
+      if (!indexed || !hasIndexableLength(term)) {
+        scanned.push(position);
+        return;
+      }
+      const row = pathPrefix === null
+        ? this.get(
+          "SELECT count(*) AS total FROM symbol_text WHERE symbol_text MATCH ?",
+          symbolTextQuery([term]),
+        )
+        : this.get(
+          `SELECT count(*) AS total
+             FROM symbol_text
+             JOIN symbols s ON s.id = symbol_text.rowid
+             JOIN files f ON f.id = s.file_id
+            WHERE symbol_text MATCH ?${prefix.sql}`,
+          symbolTextQuery([term]),
+          ...prefix.parameters,
+        );
+      frequencies[position] = (row as Row).total as number;
+    });
+    for (const batch of batches(scanned, TERM_BATCH)) {
       const columns = batch
         .map((_, index) =>
           `coalesce(sum(instr(s.search_text, ?) > 0 OR instr(f.path_lower, ?) > 0), 0) AS t${index}`,
@@ -687,8 +832,13 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       const row = this.database.prepare(
         `SELECT ${columns} FROM symbols s JOIN files f ON f.id = s.file_id
           WHERE 1 = 1${prefix.sql}`,
-      ).get(...batch.flatMap((term) => [term, term]), ...prefix.parameters) as Row;
-      batch.forEach((_, index) => frequencies.push(row[`t${index}`] as number));
+      ).get(
+        ...batch.flatMap((position) => [terms[position] as string, terms[position] as string]),
+        ...prefix.parameters,
+      ) as Row;
+      batch.forEach((position, index) => {
+        frequencies[position] = row[`t${index}`] as number;
+      });
     }
     return { documents, frequencies };
   }
@@ -698,9 +848,19 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
    * text or path. Above the inline limit it matches every row, which keeps the
    * candidate and unmatched streams complementary.
    */
-  private needleClause(needles: readonly string[]): { sql: string; parameters: string[] } {
+  private needleClause(
+    needles: readonly string[],
+    pathPrefix: string | null,
+  ): { sql: string; parameters: string[] } {
     if (needles.length === 0) return { sql: "0", parameters: [] };
     if (needles.length > MAX_INLINE_NEEDLES) return { sql: "1", parameters: [] };
+    if (needles.every(hasIndexableLength) && this.symbolTextServes(pathPrefix)) {
+      // The same predicate, answered by the text index instead of every row.
+      return {
+        sql: "s.id IN (SELECT rowid FROM symbol_text WHERE symbol_text MATCH ?)",
+        parameters: [symbolTextQuery(needles)],
+      };
+    }
     return {
       sql: needles
         .map(() => "instr(s.search_text, ?) > 0 OR instr(f.path_lower, ?) > 0")
@@ -714,7 +874,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     pathPrefix: string | null,
     withInDegree: boolean,
   ): IterableIterator<SymbolSearchCandidate> {
-    const matched = this.needleClause(needles);
+    const matched = this.needleClause(needles, pathPrefix);
     const prefix = prefixClause(pathPrefix);
     const degree = withInDegree
       ? "(SELECT count(*) FROM refs r WHERE r.target_key = s.key)"
@@ -736,7 +896,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     pathPrefix: string | null,
   ): IterableIterator<string> {
     if (kinds.length === 0) return;
-    const matched = this.needleClause(needles);
+    const matched = this.needleClause(needles, pathPrefix);
     const prefix = prefixClause(pathPrefix);
     const test = testPath === null ? "" : " AND f.is_test_path = ?";
     const rows = this.database.prepare(
@@ -822,6 +982,19 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     return this.transaction(write);
   }
 
+  private deleteSourceTerms(fileId: number): void {
+    if (this.hasSourceTerms()) this.run("DELETE FROM source_terms WHERE rowid = ?", fileId);
+  }
+
+  /** Removes the text index rows of a file's symbols, before the symbols go. */
+  private deleteSymbolText(fileId: number): void {
+    if (!this.hasSymbolText()) return;
+    this.run(
+      "DELETE FROM symbol_text WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?)",
+      fileId,
+    );
+  }
+
   touchFile(path: string, sourceSize: number, sourceMtimeMs: number): void {
     this.transaction(() => {
       this.run(
@@ -840,14 +1013,17 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       const before = options.trackDefinitions && prior !== null
         ? this.storedDefinitions(prior)
         : new Map<string, string[]>();
+      // Without the term index, or without the terms, the file may hold any.
+      const termsIndexed = options.sourceTerms !== undefined && this.hasSourceTerms() ? 1 : 0;
       let fileId: number;
       if (prior === null) {
         fileId = this.run(
           `INSERT INTO files(
              path, path_lower, basename, directory, hash, source_size, source_mtime_ms,
              language, extractor_version, is_test_path, is_document, catalog_epoch,
-             symbol_count, reference_count, diagnostic_count, needs_resolution
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+             symbol_count, reference_count, diagnostic_count, needs_resolution,
+             terms_indexed
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
           path,
           path.toLowerCase(),
           basename(path),
@@ -863,9 +1039,12 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
           contribution.symbols.length,
           contribution.references.length,
           contribution.diagnostics.length,
+          termsIndexed,
         );
       } else {
         fileId = prior;
+        this.deleteSourceTerms(fileId);
+        this.deleteSymbolText(fileId);
         this.run("DELETE FROM symbols WHERE file_id = ?", fileId);
         this.run("DELETE FROM refs WHERE file_id = ?", fileId);
         this.run("DELETE FROM diagnostics WHERE file_id = ?", fileId);
@@ -875,7 +1054,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
                   symbol_count = ?, reference_count = ?, diagnostic_count = ?,
                   resolved_references = 0, unresolved_references = 0,
                   ambiguous_references = 0, unknown_receiver_references = 0,
-                  needs_resolution = 1
+                  needs_resolution = 1, terms_indexed = ?
             WHERE id = ?`,
           contribution.hash,
           contribution.sourceSize,
@@ -887,16 +1066,26 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
           contribution.symbols.length,
           contribution.references.length,
           contribution.diagnostics.length,
+          termsIndexed,
           fileId,
+        );
+      }
+      if (termsIndexed === 1 && (options.sourceTerms?.length ?? 0) > 0) {
+        this.run(
+          "INSERT INTO source_terms(rowid, terms) VALUES (?, ?)",
+          fileId,
+          (options.sourceTerms ?? []).map(sourceTermToken).join(" "),
         );
       }
 
       const keys = new Map<string, number>();
+      const indexText = this.hasSymbolText();
+      const pathLower = path.toLowerCase();
       contribution.symbols.forEach((symbol, ordinal) => {
         if (symbol.path !== path) {
           throw new Error(`Symbol ${symbol.id} does not belong to ${path}.`);
         }
-        this.run(
+        const symbolRow = this.run(
           `INSERT INTO symbols(
              file_id, ordinal, key, name, qualified_name, qualified_reversed, kind,
              start_line, start_column, end_line, end_column, signature, search_text,
@@ -922,6 +1111,13 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
           symbol.callArity === null ? null : symbol.callArity.max,
           symbol.partial ? 1 : 0,
         );
+        if (indexText) {
+          this.run(
+            "INSERT INTO symbol_text(rowid, body) VALUES (?, ?)",
+            symbolRow,
+            symbolTextBody(symbol, pathLower),
+          );
+        }
       });
       this.insertReferences(fileId, path, contribution.references, keys);
       contribution.diagnostics.forEach((diagnostic, ordinal) => {
@@ -955,6 +1151,8 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
         this.recordPendingNames(this.storedDefinitions(fileId).keys());
         this.setMeta("imports_pending", true);
       }
+      this.deleteSourceTerms(fileId);
+      this.deleteSymbolText(fileId);
       this.run("DELETE FROM symbols WHERE file_id = ?", fileId);
       this.run("DELETE FROM refs WHERE file_id = ?", fileId);
       this.run("DELETE FROM diagnostics WHERE file_id = ?", fileId);
@@ -1375,17 +1573,32 @@ function initialize(database: SqliteDatabase): void {
   try {
     if (!isCurrentSchema(database)) {
       const objects = database.prepare(
-        "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+        "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
       ).all() as Row[];
+      const drop = (kind: string, name: string): void => {
+        database.exec(`DROP ${kind.toUpperCase()} IF EXISTS "${name.replace(/"/g, '""')}"`);
+      };
+      // A virtual table owns the tables that hold its data; dropping it first
+      // removes them with it.
+      for (const object of objects) {
+        if (/^\s*CREATE\s+VIRTUAL\s+TABLE/i.test(String(object.sql ?? ""))) {
+          drop("table", object.name as string);
+        }
+      }
       for (const kind of ["trigger", "view", "table"]) {
         for (const object of objects) {
-          if (object.type !== kind) continue;
-          database.exec(
-            `DROP ${kind.toUpperCase()} IF EXISTS "${(object.name as string).replace(/"/g, '""')}"`,
-          );
+          if (object.type === kind) drop(kind, object.name as string);
         }
       }
       database.exec(SCHEMA);
+      for (const optional of [SYMBOL_TEXT_SCHEMA, SOURCE_TERMS_SCHEMA]) {
+        try {
+          database.exec(optional);
+        } catch {
+          // This SQLite build has no full-text module. Search then reads
+          // every symbol row and every file, as it did before these indexes.
+        }
+      }
       database.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
       database.exec(`PRAGMA user_version = ${STRUCTURAL_SCHEMA_VERSION}`);
     }

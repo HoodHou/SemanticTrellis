@@ -13,6 +13,8 @@ import {
 } from "../structural/source-evidence.js";
 
 const READ_CONCURRENCY = 16;
+// File rows fetched at once; their sources are still read a few at a time.
+const FILE_PAGE = 512;
 
 function normalizedPrefix(value: string | null | undefined): string | null {
   return value?.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "") || null;
@@ -25,7 +27,7 @@ function unreadable(error: unknown): boolean {
 
 async function readSourceOrNull(root: string, file: IndexedFile): Promise<string | null> {
   try {
-    return await readVerifiedSource(root, file.path, file.hash);
+    return await readVerifiedSource(root, file.path, file.hash, { sweep: true });
   } catch (error) {
     if (unreadable(error)) return null;
     throw error;
@@ -59,22 +61,26 @@ export async function collectSourceEvidence(
   const symbolCount = index.termFrequencies([], prefix).documents;
   let after: string | null = null;
   for (;;) {
-    const page = index.filePage(after, READ_CONCURRENCY, prefix);
+    // Only the files whose text holds one of the terms, where that is known.
+    const page = index.sourceTermFilePage(terms, after, FILE_PAGE, prefix);
     if (page.length === 0) break;
-    const sources = await Promise.all(page.map((file) => readSourceOrNull(root, file)));
-    page.forEach((file, position) => {
-      const text = sources[position];
-      if (text === null || text === undefined) return;
-      collectTermEvidence(
-        // The outlines belong to the hash the text was verified against.
-        () => index.snapshot(() =>
-          index.file(file.path)?.hash === file.hash ? index.symbolOutlines(file.path) : [],
-        ),
-        text,
-        matcher,
-        evidence,
-      );
-    });
+    for (let start = 0; start < page.length; start += READ_CONCURRENCY) {
+      const files = page.slice(start, start + READ_CONCURRENCY);
+      const sources = await Promise.all(files.map((file) => readSourceOrNull(root, file)));
+      files.forEach((file, position) => {
+        const text = sources[position];
+        if (text === null || text === undefined) return;
+        collectTermEvidence(
+          // The outlines belong to the hash the text was verified against.
+          () => index.snapshot(() =>
+            index.file(file.path)?.hash === file.hash ? index.symbolOutlines(file.path) : [],
+          ),
+          text,
+          matcher,
+          evidence,
+        );
+      });
+    }
     after = page[page.length - 1]?.path ?? null;
   }
   return scoreTermEvidence(evidence, terms, symbolCount);

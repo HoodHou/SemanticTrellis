@@ -89,6 +89,52 @@ describe("verified source cache", () => {
     expect(sourceCacheUsage()).toMatchObject({ entries: 0, characters: 0 });
   });
 
+  it("keeps the cache through a sweep that is larger than the budget", async () => {
+    const root = await fixture();
+    setSourceCacheLimit(12);
+    const sweep = async (): Promise<void> => {
+      for (const [name, text] of [["a.txt", "aaaaaa"], ["b.txt", "bbbbbb"], ["c.txt", "cccccc"]]) {
+        await readVerifiedSource(root, name as string, hashOf(text as string), { sweep: true });
+      }
+    };
+
+    // Three files of six characters against a budget of twelve: the sweep
+    // fills the free room with the first two and leaves them there.
+    await sweep();
+    await sweep();
+    expect(sourceCacheUsage()).toMatchObject({ entries: 2, characters: 12 });
+
+    // Replacing content without changing the stat signature shows which reads
+    // come from the cache: a and b still answer, c is read from disk again.
+    await writeSource(root, "a.txt", "AAAAAA");
+    await writeSource(root, "b.txt", "BBBBBB");
+    await writeSource(root, "c.txt", "CCCCCC");
+    expect(await readVerifiedSource(root, "a.txt", hashOf("aaaaaa"), { sweep: true })).toBe("aaaaaa");
+    expect(await readVerifiedSource(root, "b.txt", hashOf("bbbbbb"), { sweep: true })).toBe("bbbbbb");
+    await expect(readVerifiedSource(root, "c.txt", hashOf("cccccc"), { sweep: true }))
+      .rejects.toBeInstanceOf(SourceHashMismatchError);
+  });
+
+  it("does not let a sweep count as a recent use", async () => {
+    const root = await fixture();
+    setSourceCacheLimit(12);
+    await readVerifiedSource(root, "a.txt", hashOf("aaaaaa"));
+    await readVerifiedSource(root, "b.txt", hashOf("bbbbbb"));
+
+    // The sweep reads a, the least recently used entry, and c, which has no room.
+    await readVerifiedSource(root, "a.txt", hashOf("aaaaaa"), { sweep: true });
+    await readVerifiedSource(root, "c.txt", hashOf("cccccc"), { sweep: true });
+    expect(sourceCacheUsage()).toMatchObject({ entries: 2, characters: 12 });
+
+    // An ordinary read of c still evicts a, not b.
+    await readVerifiedSource(root, "c.txt", hashOf("cccccc"));
+    await writeSource(root, "a.txt", "AAAAAA");
+    await writeSource(root, "b.txt", "BBBBBB");
+    await expect(readVerifiedSource(root, "a.txt", hashOf("aaaaaa")))
+      .rejects.toBeInstanceOf(SourceHashMismatchError);
+    expect(await readVerifiedSource(root, "b.txt", hashOf("bbbbbb"))).toBe("bbbbbb");
+  });
+
   it("forgets a cached source when its file disappears", async () => {
     const root = await fixture();
     await readVerifiedSource(root, "a.txt", hashOf("aaaaaa"));

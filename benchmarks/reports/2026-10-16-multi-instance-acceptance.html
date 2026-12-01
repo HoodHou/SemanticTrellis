@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SemanticTrellis 多实例验收</title>
+  <title>SemanticTrellis multi-instance acceptance</title>
   <style>
     :root {
       color-scheme: light;
@@ -18,7 +18,7 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-family: "Segoe UI", sans-serif;
       color: var(--ink);
       background: var(--paper);
       line-height: 1.5;
@@ -96,116 +96,116 @@
   <main>
     <header>
       <div>
-        <h1>多实例隔离验收</h1>
+        <h1>Multi-instance isolation acceptance</h1>
         <p class="meta">SemanticTrellis 0.10.4 · 2026-10-16 16:07 · Windows · Vitest 4.1.10</p>
       </div>
-      <div class="verdict">通过 · 2 / 2</div>
+      <div class="verdict">Passed · 2 / 2</div>
     </header>
 
     <section class="stats">
-      <div class="stat"><b>2</b><span>测试用例</span></div>
-      <div class="stat"><b>6</b><span>同时存在的仓库实例</span></div>
-      <div class="stat"><b>1.18 s</b><span>用例耗时</span></div>
-      <div class="stat"><b>0</b><span>跨实例泄漏</span></div>
+      <div class="stat"><b>2</b><span>Test cases</span></div>
+      <div class="stat"><b>6</b><span>Repository instances alive at once</span></div>
+      <div class="stat"><b>1.18 s</b><span>Test case time</span></div>
+      <div class="stat"><b>0</b><span>Leaks across instances</span></div>
     </section>
 
-    <h2>结论</h2>
-    <p>同一进程里并发运行多个仓库和多个 MCP 服务时，索引、检索、同步和审核队列都留在各自的仓库根目录内。改一个实例不会让另一个实例读到新内容。</p>
+    <h2>Conclusion</h2>
+    <p>When several repositories and several MCP servers run concurrently in one process, indexing, retrieval, sync, and the review queue each stay inside their own repository root. Changing one instance does not make another instance read the new content.</p>
 
-    <h2>用例 1 · 三种仓库同时工作</h2>
+    <h2>Case 1 · Three kinds of repository working at once</h2>
     <p class="meta">keeps concurrent TypeScript, Python, and projection repositories isolated · 835 ms</p>
     <table>
       <thead>
-        <tr><th>实例</th><th>检查</th><th>结果</th><th>状态</th></tr>
+        <tr><th>Instance</th><th>Check</th><th>Result</th><th>Status</th></tr>
       </thead>
       <tbody>
         <tr>
           <td>TypeScript</td>
-          <td>结构索引只包含 <code>src/alpha.ts</code></td>
+          <td>The structural index contains only <code>src/alpha.ts</code></td>
           <td><code>["src/alpha.ts"]</code></td>
-          <td class="pass">通过</td>
+          <td class="pass">Passed</td>
         </tr>
         <tr>
           <td>Python</td>
-          <td>结构索引只包含 <code>src/worker.py</code></td>
+          <td>The structural index contains only <code>src/worker.py</code></td>
           <td><code>["src/worker.py"]</code></td>
-          <td class="pass">通过</td>
+          <td class="pass">Passed</td>
         </tr>
         <tr>
-          <td>投影文档</td>
-          <td>索引包含 Markdown 和 <code>.strellis.json</code></td>
+          <td>Projection documents</td>
+          <td>The index contains Markdown and <code>.strellis.json</code></td>
           <td><code>design/items.xlsx.strellis.json</code><br><code>docs/guide.md</code></td>
-          <td class="pass">通过</td>
+          <td class="pass">Passed</td>
         </tr>
         <tr>
           <td>TypeScript ask</td>
-          <td>查询 <code>alpha-only</code> 不混入 Python 文件</td>
-          <td>命中 <code>src/alpha.ts</code>，没有 <code>.py</code></td>
-          <td class="pass">通过</td>
+          <td>A query for <code>alpha-only</code> returns no Python file</td>
+          <td>Hits <code>src/alpha.ts</code>, no <code>.py</code></td>
+          <td class="pass">Passed</td>
         </tr>
         <tr>
           <td>Python grep</td>
-          <td>查询 <code>python-only</code></td>
-          <td>唯一分组 <code>src/worker.py</code></td>
-          <td class="pass">通过</td>
+          <td>A query for <code>python-only</code></td>
+          <td>The only group is <code>src/worker.py</code></td>
+          <td class="pass">Passed</td>
         </tr>
         <tr>
-          <td>投影 ask</td>
-          <td>查询 <code>InstanceTable</code></td>
-          <td>命中表符号，没有 <code>alpha</code></td>
-          <td class="pass">通过</td>
+          <td>Projection ask</td>
+          <td>A query for <code>InstanceTable</code></td>
+          <td>Hits the table symbol, no <code>alpha</code></td>
+          <td class="pass">Passed</td>
         </tr>
         <tr>
-          <td>改动隔离</td>
-          <td>只改 TypeScript 和 Python 后，投影仓库搜索 <code>alpha-edited</code></td>
-          <td>TypeScript 1 条命中，投影仓库 0 条</td>
-          <td class="pass">通过</td>
+          <td>Change isolation</td>
+          <td>After editing only TypeScript and Python, the projection repository searches for <code>alpha-edited</code></td>
+          <td>1 hit in TypeScript, 0 in the projection repository</td>
+          <td class="pass">Passed</td>
         </tr>
         <tr>
-          <td>同步与审核</td>
-          <td>两个仓库同时 sync，再读 review context</td>
-          <td>队列分别是 <code>src/alpha.ts</code> 和 <code>src/worker.py</code></td>
-          <td class="pass">通过</td>
+          <td>Sync and review</td>
+          <td>Two repositories sync at the same time, then read review context</td>
+          <td>The queues are <code>src/alpha.ts</code> and <code>src/worker.py</code> respectively</td>
+          <td class="pass">Passed</td>
         </tr>
       </tbody>
     </table>
 
-    <h2>用例 2 · 三个 MCP 服务同时在线</h2>
+    <h2>Case 2 · Three MCP servers online at once</h2>
     <p class="meta">binds three MCP servers to three roots at the same time · 347 ms</p>
     <table>
       <thead>
-        <tr><th>服务</th><th>绑定内容</th><th>ask 结果</th><th>状态</th></tr>
+        <tr><th>Server</th><th>Bound content</th><th>ask result</th><th>Status</th></tr>
       </thead>
       <tbody>
         <tr>
           <td>instance-0</td>
           <td><code>export const marker = "instance-a"</code></td>
-          <td>只包含 <code>instance-a</code></td>
-          <td class="pass">通过</td>
+          <td>Contains only <code>instance-a</code></td>
+          <td class="pass">Passed</td>
         </tr>
         <tr>
           <td>instance-1</td>
           <td><code>export const marker = "instance-b"</code></td>
-          <td>只包含 <code>instance-b</code></td>
-          <td class="pass">通过</td>
+          <td>Contains only <code>instance-b</code></td>
+          <td class="pass">Passed</td>
         </tr>
         <tr>
           <td>instance-2</td>
           <td><code>export const marker = "instance-c"</code></td>
-          <td>只包含 <code>instance-c</code></td>
-          <td class="pass">通过</td>
+          <td>Contains only <code>instance-c</code></td>
+          <td class="pass">Passed</td>
         </tr>
       </tbody>
     </table>
-    <p class="note">三个 <code>semantic_trellis_status</code> 都没有报错。三个 <code>semantic_trellis_ask</code> 同时发出，响应里没有出现其他实例的标记。</p>
+    <p class="note">None of the three <code>semantic_trellis_status</code> calls reported an error. The three <code>semantic_trellis_ask</code> calls were sent at the same time, and no response contained another instance's marker.</p>
 
-    <h2>运行记录</h2>
+    <h2>Run record</h2>
     <table>
       <tbody>
-        <tr><th>命令</th><td><code>npx vitest run test/multi-instance.test.ts --reporter=verbose</code></td></tr>
-        <tr><th>文件</th><td><code>test/multi-instance.test.ts</code></td></tr>
-        <tr><th>结果</th><td>Test Files 1 passed · Tests 2 passed · Duration 1.72 s</td></tr>
-        <tr><th>退出码</th><td>0</td></tr>
+        <tr><th>Command</th><td><code>npx vitest run test/multi-instance.test.ts --reporter=verbose</code></td></tr>
+        <tr><th>File</th><td><code>test/multi-instance.test.ts</code></td></tr>
+        <tr><th>Result</th><td>Test Files 1 passed · Tests 2 passed · Duration 1.72 s</td></tr>
+        <tr><th>Exit code</th><td>0</td></tr>
       </tbody>
     </table>
   </main>

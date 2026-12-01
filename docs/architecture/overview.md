@@ -101,15 +101,27 @@ is found within that time. Each query
 reads the rows it needs through indexes, so its memory follows the size of its
 result instead of the size of the repository. Source reads are verified and
 cached by content hash within a bounded least-recently-used budget, with
-byte-order-mark-aware decoding. Natural-language
+byte-order-mark-aware decoding. A pass over many files, such as a grep of the
+whole repository, uses that cache and fills its free room but evicts nothing,
+so a repository larger than the budget keeps a stable part of it cached.
+Natural-language
 `ask` retrieval combines ranked symbols, bounded verified source bodies, up to
 two direct callee cruxes, and the best matching curated-node summaries in one
 call. Symbol search and curated-graph search both weight split terms by inverse
-document frequency. A question written in Chinese, Japanese, or Korean is also
+document frequency. A search text of three characters or more finds its
+symbols through a trigram index; shorter texts read every symbol row. A
+question written in Chinese, Japanese, or Korean is also
 matched against source text at query time: two-character terms found in a
 symbol's body or in the comment directly above its declaration add to its
-score. This keeps MCP and CLI behavior consistent while preserving
-exact stale-source detection.
+score. An index of the two-character terms of each file limits that reading to
+the files that contain one of the question's terms. This keeps MCP and CLI
+behavior consistent while preserving exact stale-source detection.
+
+The MCP server sends agents a compact view of every read result: a symbol is
+its id, its lines, and its signature, a trace lists the callers of each target
+once, and the text of a result is one line of JSON. A symbol id already holds
+the path, the kind, and the qualified name. The CLI and the library return the
+complete results.
 
 ### Curator proposals
 

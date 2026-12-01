@@ -52,6 +52,7 @@ import {
 } from "../structural/cross-layer.js";
 import { EXTRACTOR_FINGERPRINT, pathMayHaveStructure } from "../structural/freshness.js";
 import { resolutionLookupKeys, resolveFileReferences } from "../structural/resolver.js";
+import { sourceTermsOf } from "../structural/source-evidence.js";
 
 const FILE_PAGE = 512;
 /**
@@ -678,8 +679,9 @@ async function refreshFile(
   // Captured before the first document change of this build is committed.
   if (document) beforeDocumentChange?.();
   const stored = contribution;
+  const sourceTerms = sourceTermsOf(parsed.source);
   pending.add(
-    () => store.replaceFile(stored, { document, catalogEpoch, trackDefinitions }),
+    () => store.replaceFile(stored, { document, catalogEpoch, trackDefinitions, sourceTerms }),
     parsed.source.length,
   );
   // The cache is keyed by content hash, so it may run ahead of the rows.
@@ -720,7 +722,7 @@ async function refreshLiteralReferences(
         if (indexed === null) continue;
         let text: string;
         try {
-          text = await readVerifiedSource(root, path, indexed.hash);
+          text = await readVerifiedSource(root, path, indexed.hash, { sweep: true });
         } catch {
           // The file changed or disappeared; the next build parses it again.
           continue;
@@ -742,7 +744,7 @@ async function refreshLiteralReferences(
       let source = "";
       if (catalog.size > 0) {
         try {
-          source = await readVerifiedSource(root, path, contribution.hash);
+          source = await readVerifiedSource(root, path, contribution.hash, { sweep: true });
         } catch {
           // The file changed or disappeared; the next build parses it again.
           continue;

@@ -330,8 +330,13 @@ describe("MCP server", () => {
       });
       expect(fileSymbols.isError).not.toBe(true);
       expect(fileSymbols.structuredContent).toMatchObject({
+        path: "src/index.ts",
         symbols: expect.arrayContaining([expect.objectContaining({ name: "value" })]),
       });
+      // The text block is the same result on one line, without indentation.
+      const fileSymbolsText = fileSymbols.content[0]?.type === "text" ? fileSymbols.content[0].text : "";
+      expect(fileSymbolsText.split(/\r?\n/)).toHaveLength(1);
+      expect(JSON.parse(fileSymbolsText)).toEqual(fileSymbols.structuredContent);
 
       const symbolSearch = await client.callTool({
         name: "semantic_trellis_symbol_search",
@@ -340,7 +345,7 @@ describe("MCP server", () => {
       expect(symbolSearch.isError).not.toBe(true);
       expect(symbolSearch.structuredContent).toMatchObject({
         hits: expect.arrayContaining([
-          expect.objectContaining({ symbol: expect.objectContaining({ name: "value" }) }),
+          expect.objectContaining({ id: expect.stringMatching(/^src\/index\.ts#\w+:value$/) }),
         ]),
       });
 
@@ -357,17 +362,15 @@ describe("MCP server", () => {
       expect(ask.isError).not.toBe(true);
       expect(ask.structuredContent).toMatchObject({
         hits: expect.arrayContaining([
-          expect.objectContaining({ symbol: expect.objectContaining({ name: "value" }) }),
+          expect.objectContaining({ id: expect.stringMatching(/^src\/index\.ts#\w+:value$/) }),
         ]),
         sourceContexts: expect.arrayContaining([
-          expect.objectContaining({
-            context: expect.objectContaining({ text: expect.stringContaining("export const value") }),
-          }),
+          expect.objectContaining({ text: expect.stringContaining("export const value") }),
         ]),
       });
       expect(
-        (ask.structuredContent?.hits as Array<{ symbol: { kind: string } }>).every(
-          (hit) => hit.symbol.kind !== "file",
+        (ask.structuredContent?.hits as Array<{ id: string }>).every(
+          (hit) => !hit.id.endsWith("#file"),
         ),
       ).toBe(true);
 

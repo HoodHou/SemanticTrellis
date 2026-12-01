@@ -292,6 +292,157 @@ describe("structural index store", () => {
     }
   });
 
+  it("finds the same symbols through the text index as by reading every row", async () => {
+    const indexedRoot = await temporaryRoot();
+    const scannedRoot = await temporaryRoot();
+    const options = { document: false, catalogEpoch: 0, trackDefinitions: false };
+    // A subtree large enough for the text index to serve a path prefix as well.
+    const generatedFile = symbol("big/generated.ts", "file", "");
+    const generated = contribution(
+      "big/generated.ts",
+      [
+        generatedFile,
+        ...Array.from({ length: 9_000 }, (_, index) =>
+          symbol("big/generated.ts", "function", `Generated.entry${index}`, {
+            signature: `function entry${index}(value: number)`,
+          })),
+      ],
+      [],
+    );
+    const contributions = { ...sampleContributions(), "big/generated.ts": generated };
+    for (const root of [indexedRoot, scannedRoot]) {
+      const store = createStructuralStore(root);
+      storeContributions(store, contributions);
+      store.close();
+    }
+    // A SQLite build without the trigram module has no such table.
+    const database = openSqliteDatabase(projectLayout(scannedRoot).structuralIndexFile);
+    database.exec("DROP TABLE symbol_text");
+    database.close();
+
+    const needleLists = [
+      ["helper"], ["hel"], ["he"], ["join", "tools.join"], ["src/main"], ['"quoted"'],
+      ['line "quoted" 注'], ["注释"], ["zzz"], ["main", "x"], ["copy", "helper", "src"],
+      ["entry42"], ["entry9", "generated"], ["big/generated"], [],
+    ];
+    const compare = (): void => {
+      const indexed = openStructuralStore(indexedRoot)!;
+      const scanned = openStructuralStore(scannedRoot)!;
+      try {
+        for (const needles of needleLists) {
+          for (const prefix of [null, "src", "big"]) {
+            const candidates = (store: SqliteStructuralStore): string[] =>
+              [...store.searchCandidates(needles, prefix, true)]
+                .map((candidate) => `${candidate.symbol.id} ${candidate.inDegree}`)
+                .sort();
+            // Variables are few, so the answer stays small on the large subtree.
+            const unmatched = (store: SqliteStructuralStore): string[] =>
+              [...store.unmatchedSymbolIds(needles, ["variable"], null, prefix)].sort();
+            const label = `${JSON.stringify(needles)} under ${prefix}`;
+            expect(candidates(indexed), label).toEqual(candidates(scanned));
+            expect(unmatched(indexed), label).toEqual(unmatched(scanned));
+            expect(indexed.termFrequencies(needles, prefix), label)
+              .toEqual(scanned.termFrequencies(needles, prefix));
+          }
+        }
+      } finally {
+        indexed.close();
+        scanned.close();
+      }
+    };
+    compare();
+    // The index does find something: these were not pairs of empty answers.
+    const first = openStructuralStore(indexedRoot)!;
+    try {
+      // entry42, entry420 to entry429, and entry4200 to entry4299.
+      expect([...first.searchCandidates(["entry42"], "big", false)]).toHaveLength(111);
+      expect([...first.searchCandidates(['"quoted"'], null, false)].map(
+        (candidate) => candidate.symbol.id,
+      )).toEqual(["src/helper.ts#function:helper"]);
+    } finally {
+      first.close();
+    }
+
+    // The index follows a replaced and a removed file; a store without it still writes.
+    const helperFile = symbol("src/helper.ts", "file", "");
+    const renamed = contribution(
+      "src/helper.ts",
+      [helperFile, symbol("src/helper.ts", "function", "helperRenamed")],
+      [],
+    );
+    for (const root of [indexedRoot, scannedRoot]) {
+      const store = createStructuralStore(root);
+      store.replaceFile(renamed, options);
+      expect(store.removeFile("src/main.ts", false)).toBe(true);
+      store.close();
+    }
+    needleLists.push(["helperrenamed"], ["renamed"]);
+    compare();
+    const indexed = openStructuralStore(indexedRoot)!;
+    try {
+      expect([...indexed.searchCandidates(["tools.join"], null, false)]).toEqual([]);
+      expect([...indexed.searchCandidates(["helperrenamed"], null, false)]).toHaveLength(1);
+    } finally {
+      indexed.close();
+    }
+    // Two stores of nine thousand symbols each; the default limit is tight under load.
+  }, 30_000);
+
+  it("pages the files that hold a source term, and every file whose terms are unknown", async () => {
+    const root = await temporaryRoot();
+    const options = { document: false, catalogEpoch: 0, trackDefinitions: false };
+    const file = (path: string): FileContribution =>
+      contribution(path, [symbol(path, "file", "")], []);
+    const store = createStructuralStore(root);
+    const paths = (terms: string[], after: string | null = null, limit = 10, prefix?: string): string[] =>
+      store.sourceTermFilePage(terms, after, limit, prefix).map((indexed) => indexed.path);
+    try {
+      store.replaceFile(file("lib/a.lua"), { ...options, sourceTerms: ["缓存", "配置"] });
+      store.replaceFile(file("lib/b.lua"), { ...options, sourceTerms: ["信息"] });
+      // Known to hold no term at all.
+      store.replaceFile(file("lib/c.lua"), { ...options, sourceTerms: [] });
+      // Stored without its text: it may hold any term.
+      store.replaceFile(file("other/d.lua"), options);
+
+      expect(paths(["配置"])).toEqual(["lib/a.lua", "other/d.lua"]);
+      expect(paths(["信息", "缓存"])).toEqual(["lib/a.lua", "lib/b.lua", "other/d.lua"]);
+      expect(paths(["没有"])).toEqual(["other/d.lua"]);
+      expect(paths(["信息", "缓存"], null, 10, "lib")).toEqual(["lib/a.lua", "lib/b.lua"]);
+      expect(paths(["信息", "缓存"], "lib/a.lua", 1)).toEqual(["lib/b.lua"]);
+      // No term to look for: every file, as an ordinary page.
+      expect(paths([])).toEqual(["lib/a.lua", "lib/b.lua", "lib/c.lua", "other/d.lua"]);
+
+      // The index follows a file that is replaced or removed.
+      store.replaceFile(file("lib/a.lua"), { ...options, sourceTerms: ["信息"] });
+      expect(paths(["配置"])).toEqual(["other/d.lua"]);
+      expect(paths(["信息"])).toEqual(["lib/a.lua", "lib/b.lua", "other/d.lua"]);
+      expect(store.removeFile("lib/b.lua", false)).toBe(true);
+      expect(paths(["信息"])).toEqual(["lib/a.lua", "other/d.lua"]);
+      // A file that loses its terms no longer counts as unknown either.
+      store.replaceFile(file("other/d.lua"), { ...options, sourceTerms: ["配置"] });
+      expect(paths(["信息"])).toEqual(["lib/a.lua"]);
+    } finally {
+      store.close();
+    }
+
+    // A SQLite build without the full-text module has no term index: every file may match.
+    const database = openSqliteDatabase(projectLayout(root).structuralIndexFile);
+    database.exec("DROP TABLE source_terms");
+    database.close();
+    const plain = createStructuralStore(root);
+    try {
+      plain.replaceFile(file("lib/e.lua"), { ...options, sourceTerms: ["别的"] });
+      expect(plain.sourceTermFilePage(["信息"], null, 10).map((indexed) => indexed.path)).toEqual([
+        "lib/a.lua",
+        "lib/c.lua",
+        "lib/e.lua",
+        "other/d.lua",
+      ]);
+    } finally {
+      plain.close();
+    }
+  });
+
   it("leaves one database file and no connection behind", async () => {
     const root = await temporaryRoot();
     const store = createStructuralStore(root);
