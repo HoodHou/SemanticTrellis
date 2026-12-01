@@ -329,6 +329,8 @@ export const structuralTraceOutputSchema = z.object({
     ambiguous: z.boolean(),
     focus: z.array(z.string()),
     symbols: z.array(compactSymbolSchema),
+    // Given only when the trace reached more symbols than `limit` lists.
+    omittedSymbols: z.number().int().positive().optional(),
     edges: z.array(compactEdgesSchema),
     suggestions: z.array(compactSymbolSchema.extend({ score: z.number() })),
   }),

@@ -45,15 +45,6 @@ const SOURCE_EVIDENCE_WEIGHT = 400;
 const EVIDENCE_ONLY_BONUS = 12 + 6 + CALLABLE_BONUS;
 const EVIDENCE_BATCH = 200;
 
-function adjacent(edge: StructuralEdge, frontier: Set<string>, direction: TraceDirection): string[] {
-  if (direction === "incoming") return frontier.has(edge.to) ? [edge.from] : [];
-  if (direction === "outgoing") return frontier.has(edge.from) ? [edge.to] : [];
-  const values: string[] = [];
-  if (frontier.has(edge.from)) values.push(edge.to);
-  if (frontier.has(edge.to)) values.push(edge.from);
-  return values;
-}
-
 export function resolveSymbolQuery(source: StructuralIndexSource, query: string): StructuralSymbol[] {
   const reader = structuralReader(source);
   const byId = reader.symbolsWithId(query);
@@ -430,26 +421,40 @@ export function traceStructuralGraph(
     }
     const selected = new Set(focus.map((symbol) => symbol.id));
     const traversed = new Map<string, StructuralEdge>();
-    let frontier = new Set(selected);
+    // Callers are followed upward and callees downward. A symbol reached
+    // downward is not asked for its other callers, and one reached upward is
+    // not asked for what else it references: either would leave the chain
+    // through the focus, and one shared helper would pull in every symbol
+    // that uses it.
+    let upward = direction === "outgoing" ? new Set<string>() : new Set(selected);
+    let downward = direction === "incoming" ? new Set<string>() : new Set(selected);
+    const seenUpward = new Set(upward);
+    const seenDownward = new Set(downward);
 
     for (let level = 0; level < safeDepth; level += 1) {
-      const next = new Set<string>();
-      const ids = [...frontier];
-      const edges = [
-        ...(direction === "outgoing" ? [] : reader.edgesTo(ids)),
-        ...(direction === "incoming" ? [] : reader.edgesFrom(ids)),
-      ];
-      for (const edge of edges) {
-        traversed.set(edge.id, edge);
-        for (const symbolId of adjacent(edge, frontier, direction)) {
-          if (!selected.has(symbolId)) {
-            selected.add(symbolId);
-            next.add(symbolId);
-          }
+      const nextUpward = new Set<string>();
+      const nextDownward = new Set<string>();
+      if (upward.size > 0) {
+        for (const edge of reader.edgesTo([...upward])) {
+          traversed.set(edge.id, edge);
+          if (seenUpward.has(edge.from)) continue;
+          seenUpward.add(edge.from);
+          nextUpward.add(edge.from);
+          selected.add(edge.from);
         }
       }
-      if (next.size === 0) break;
-      frontier = next;
+      if (downward.size > 0) {
+        for (const edge of reader.edgesFrom([...downward])) {
+          traversed.set(edge.id, edge);
+          if (seenDownward.has(edge.to)) continue;
+          seenDownward.add(edge.to);
+          nextDownward.add(edge.to);
+          selected.add(edge.to);
+        }
+      }
+      if (nextUpward.size === 0 && nextDownward.size === 0) break;
+      upward = nextUpward;
+      downward = nextDownward;
     }
 
     const byId = reader.symbolsById([...selected]);
@@ -468,6 +473,128 @@ export function traceStructuralGraph(
       suggestions: [],
     };
   });
+}
+
+/** One symbol of a trace, placed where its source reads best. */
+export interface TraceReadingStep {
+  symbol: StructuralSymbol;
+  /** Edges between the symbol and the focus; 0 for a focus symbol. */
+  level: number;
+  /**
+   * For a symbol reached upward, the line in its own file where it first
+   * references the symbol it reaches on the way to the focus. Its source is
+   * best shown around that line. Null for a focus symbol and for a symbol
+   * reached downward.
+   */
+  line: number | null;
+  /**
+   * True when only imports connect the symbol toward the focus. It names its
+   * neighbor without using it there, so its source adds nothing to the edge.
+   */
+  importOnly: boolean;
+}
+
+/**
+ * The order in which the source of a trace reads best: the focus first, then
+ * one level at a time. Within a level callers and callees take turns, so that
+ * neither side uses up a budget alone. On each side symbols that use their
+ * neighbor come before those that only import it, and production paths before
+ * test paths. Every symbol of the trace appears once.
+ */
+export function traceReadingOrder(trace: StructuralTrace): TraceReadingStep[] {
+  const byId = new Map(trace.symbols.map((symbol) => [symbol.id, symbol]));
+  const steps: TraceReadingStep[] = trace.focus.map((symbol) => ({
+    symbol,
+    level: 0,
+    line: null,
+    importOnly: false,
+  }));
+  const placed = new Set(trace.focus.map((symbol) => symbol.id));
+  type Link = { line: number | null; importOnly: boolean };
+  const ordered = (links: Map<string, Link>): string[] =>
+    [...links.keys()].sort((left, right) => {
+      const importOnly = Number(links.get(left)?.importOnly) - Number(links.get(right)?.importOnly);
+      if (importOnly !== 0) return importOnly;
+      const leftTest = isLowerCaseTestPath((byId.get(left)?.path ?? "").toLowerCase());
+      const rightTest = isLowerCaseTestPath((byId.get(right)?.path ?? "").toLowerCase());
+      return Number(leftTest) - Number(rightTest) || left.localeCompare(right);
+    });
+
+  let upward = trace.direction === "outgoing" ? new Set<string>() : new Set(placed);
+  let downward = trace.direction === "incoming" ? new Set<string>() : new Set(placed);
+  const seenUpward = new Set(upward);
+  const seenDownward = new Set(downward);
+  for (let level = 1; level <= trace.depth && (upward.size > 0 || downward.size > 0); level += 1) {
+    const callers = new Map<string, Link>();
+    const callees = new Map<string, Link>();
+    for (const edge of trace.edges) {
+      const imports = edge.kind === "import";
+      if (upward.has(edge.to) && !seenUpward.has(edge.from)) {
+        // A use of the neighbor says where to look, the first one first; an
+        // import only names it.
+        const known = callers.get(edge.from);
+        if (
+          known === undefined ||
+          (known.importOnly && !imports) ||
+          (known.importOnly === imports && edge.line < (known.line ?? Infinity))
+        ) {
+          callers.set(edge.from, { line: edge.line, importOnly: imports });
+        }
+      }
+      if (downward.has(edge.from) && !seenDownward.has(edge.to)) {
+        const known = callees.get(edge.to);
+        callees.set(edge.to, { line: null, importOnly: (known?.importOnly ?? true) && imports });
+      }
+    }
+    const up = ordered(callers);
+    const down = ordered(callees);
+    const place = (id: string | undefined, link: Link | undefined): void => {
+      const symbol = id === undefined ? undefined : byId.get(id);
+      if (symbol === undefined || link === undefined || placed.has(symbol.id)) return;
+      placed.add(symbol.id);
+      steps.push({ symbol, level, ...link });
+    };
+    for (let index = 0; index < Math.max(up.length, down.length); index += 1) {
+      place(up[index], callers.get(up[index] ?? ""));
+      place(down[index], callees.get(down[index] ?? ""));
+    }
+    for (const id of up) seenUpward.add(id);
+    for (const id of down) seenDownward.add(id);
+    upward = new Set(up);
+    downward = new Set(down);
+  }
+  // Nothing is left when the trace came from `traceStructuralGraph`; a trace
+  // built another way still gets every symbol once.
+  for (const symbol of trace.symbols) {
+    if (placed.has(symbol.id)) continue;
+    steps.push({ symbol, level: trace.depth, line: null, importOnly: false });
+  }
+  return steps;
+}
+
+/**
+ * The part of a trace nearest to its focus: the first `maxSymbols` symbols in
+ * reading order and the edges between them. Focus symbols are always kept. A
+ * symbol is kept only after everything nearer on its side, so every kept
+ * symbol is still connected to the focus.
+ */
+export function nearestOfTrace(
+  trace: StructuralTrace,
+  maxSymbols: number,
+): { trace: StructuralTrace; omittedSymbols: number } {
+  const room = Math.max(trace.focus.length, Math.floor(maxSymbols));
+  if (trace.symbols.length <= room) return { trace, omittedSymbols: 0 };
+  const kept = new Set(
+    traceReadingOrder(trace).slice(0, room).map((step) => step.symbol.id),
+  );
+  return {
+    trace: {
+      ...trace,
+      symbols: trace.symbols.filter((symbol) => kept.has(symbol.id)),
+      edges: trace.edges.filter((edge) => kept.has(edge.from) && kept.has(edge.to)),
+    },
+    omittedSymbols: trace.symbols.length - kept.size,
+  };
 }
 
 export function symbolsForFile(source: StructuralIndexSource, fileQuery: string): StructuralSymbol[] {

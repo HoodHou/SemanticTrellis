@@ -117,6 +117,8 @@ export interface StructuralEdge {
   to: string;
   kind: StructuralReferenceKind;
   referenceId: string;
+  /** The line of the reference, in the file that declares `from`. */
+  line: number;
 }
 
 /**

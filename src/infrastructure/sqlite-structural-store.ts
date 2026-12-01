@@ -744,7 +744,8 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     const found = new Map<string, StructuralEdge>();
     for (const batch of batches([...new Set(symbolIds)], ID_BATCH)) {
       const rows = this.all(
-        `SELECT r.ref_id, r.owner_prefixed, r.kind, o.value AS from_id, t.value AS to_id
+        `SELECT r.ref_id, r.owner_prefixed, r.kind, r.line_number,
+                o.value AS from_id, t.value AS to_id
            FROM json_each(?) AS wanted
           CROSS JOIN symbol_ids w ON w.value = wanted.value
           CROSS JOIN refs r ON r.${column} = w.id
@@ -761,7 +762,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
           ? `${from}${row.ref_id as string}`
           : row.ref_id as string;
         const id = `${from}|${kind}|${to}|${referenceId}`;
-        found.set(id, { id, from, to, kind, referenceId });
+        found.set(id, { id, from, to, kind, referenceId, line: row.line_number as number });
       }
     }
     return [...found.values()];

@@ -53,7 +53,7 @@ exposed as conservative `invoke` edges.
 | `semantic_trellis_structure` | Incrementally refresh symbols, references, and edges |
 | `semantic_trellis_grep` | Search source with stale repair, columns, fair grouping, and optional bounded context/body |
 | `semantic_trellis_file_symbols` | Read every extracted symbol and optionally bounded bodies in one file |
-| `semantic_trellis_trace` | Trace structural edges, return miss suggestions, and optionally bounded bodies |
+| `semantic_trellis_trace` | Follow callers upward and callees downward from one symbol, with bounded source and miss suggestions |
 | `semantic_trellis_symbol_search` | Rank symbols by natural-language terms, signatures, graph importance, and curated provenance |
 | `semantic_trellis_ask` | Return a ranked top-4 with query-aware eight-line cruxes; full bodies are opt-in |
 | `semantic_trellis_validate_patch` | Validate a patch without writing |
@@ -83,9 +83,41 @@ curation need full mode. See
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
 | Tools | 28 | 6 |
-| Tool list, characters | 69,997 | 4,161 |
-| Of which names, descriptions, and input schemas | 16,001 | 3,234 |
+| Tool list, characters | 70,265 | 4,345 |
+| Of which names, descriptions, and input schemas | 16,185 | 3,418 |
 | A result | text and structured content | text |
+
+## Tracing a call chain
+
+`semantic_trellis_trace` takes a symbol name or id and answers how that
+symbol is reached and what it calls. One call returns the edges, the symbols
+on them, and their source, so an agent does not have to search for the name
+and then read each file.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `direction` | `both` | `incoming` for callers, `outgoing` for callees |
+| `depth` | 1 | Edges to follow from the focus on each side |
+| `limit` | 30 | Symbols to list, nearest to the focus first |
+| `includeBody` | true | Return source |
+| `maxSourceCharacters` | 8,000 | Budget for all returned source |
+
+- Callers are followed upward and callees downward. A trace does not turn
+  around at a symbol it reached, so a helper that the focus calls does not
+  bring in the helper's other callers. Ask for the helper to see those.
+- Source comes in reading order: the focus, then its callers and callees in
+  turn, one level at a time. A focus symbol is given up to 120 lines and any
+  other symbol up to 30. A caller that is longer is shown around the line of
+  its reference.
+- When the trace reached more symbols than `limit`, `omittedSymbols` says how
+  many are not listed.
+- A name that several symbols carry traces all of them and sets `ambiguous`.
+  Where two languages use the same name on both sides of a bridge, that one
+  trace shows both sides.
+
+An edge exists where a reference was resolved. A call through a protocol
+number or a command value has none; search for the value with grep. See
+[ADR 0034](../adr/0034-trace-answers-a-call-chain-in-one-call.md).
 
 ## Resources
 
@@ -131,8 +163,9 @@ Never call `semantic_trellis_apply_patch` without that validation. The server
 rejects the write if the graph, patch, or a review entry selected by
 `mark-reviewed` changed. Unrelated review items do not invalidate the token.
 
-Use `semantic_trellis_ask` when the task needs source. Use grep or trace when
-the identifier is already known. Ask and symbol search rank by identifiers; a
+Use `semantic_trellis_trace` to see how a named function, method, or class is
+reached and what it calls. Use `semantic_trellis_ask` to discover by meaning
+and grep to find text. Ask and symbol search rank by identifiers; a
 question written in Chinese, Japanese, or Korean is also matched against
 comments and bodies in source text.
 

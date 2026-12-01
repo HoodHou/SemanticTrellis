@@ -423,6 +423,7 @@ function structuralEdge(
     to: target.id,
     kind: reference.kind,
     referenceId: reference.id,
+    line: reference.line,
   };
 }
 

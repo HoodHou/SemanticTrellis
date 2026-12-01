@@ -68,14 +68,31 @@ import {
   validationOutputSchema,
 } from "./schemas.js";
 
+// The same for both modes: which read tool answers which question. An agent
+// that has an ordinary search next to these tools otherwise uses them as one
+// more search and reads every file itself.
+const READING =
+  "To see how a named function, method, or class is reached and what it calls, use trace: it returns the chain with its source. Use ask to discover by meaning and grep to find text.";
+
 const INSTRUCTIONS = [
-  "One fixed repository. Use ask to discover, grep or trace for an exact lookup, and review_context after sync.",
+  `One fixed repository. ${READING} Use review_context after sync.`,
   "Never apply a patch without validation and user approval.",
   "Unsupported artifact projection rule: Never ignore a relevant unsupported artifact or decode it as text. After approval, bind a .strellis.json or .strellis.md sidecar, call projection_validate, then projection_register. Never write a projection directly.",
 ].join(" ");
 
-const QUERY_INSTRUCTIONS =
-  "One fixed repository, read-only. Use ask to discover, and grep or trace for an exact lookup.";
+const QUERY_INSTRUCTIONS = `One fixed repository, read-only. ${READING}`;
+
+// What a trace returns of the source unless the caller says otherwise: the
+// focus and its nearest callers and callees, in about the room of three
+// ordinary file reads. A longer symbol is cut to its share; a caller is shown
+// around its reference to the symbol it reaches.
+const TRACE_SOURCE_CHARACTERS = 8_000;
+const TRACE_FOCUS_LINES = 120;
+const TRACE_NEIGHBOR_LINES = 30;
+// The most symbols a trace lists unless the caller says otherwise, nearest to
+// the focus first. A helper that half a repository calls otherwise answers
+// with every caller; the result says how many were left out.
+const TRACE_SYMBOLS = 30;
 
 /** The tools an agent needs to read a repository; none of them writes. */
 export const QUERY_TOOLS: readonly string[] = [
@@ -747,13 +764,14 @@ export function createSemanticTrellisMcpServer(
     {
       title: "Trace Structural References",
       description:
-        "Trace callers or callees of one symbol. Each edge lists the `from` symbols that reference `to`.",
+        "Follow a call chain from one symbol name or id: its callers upward, what it calls downward, and their source. One call instead of a search and the reads after it. Each edge lists the `from` symbols that reference `to`.",
       inputSchema: z.object({
         query: z.string().min(1),
-        direction: z.enum(["incoming", "outgoing", "both"]).default("incoming"),
+        direction: z.enum(["incoming", "outgoing", "both"]).default("both"),
         depth: z.number().int().min(0).max(8).default(1),
-        includeBody: z.boolean().default(false),
-        maxSourceCharacters: z.number().int().min(0).max(200_000).default(20_000),
+        limit: z.number().int().min(1).max(5_000).default(TRACE_SYMBOLS),
+        includeBody: z.boolean().default(true),
+        maxSourceCharacters: z.number().int().min(0).max(200_000).default(TRACE_SOURCE_CHARACTERS),
       }),
       outputSchema: structuralTraceOutputSchema,
       annotations: {
@@ -762,11 +780,14 @@ export function createSemanticTrellisMcpServer(
         openWorldHint: false,
       },
     },
-    async ({ query, direction, depth, includeBody, maxSourceCharacters }) =>
+    async ({ query, direction, depth, limit, includeBody, maxSourceCharacters }) =>
       safe(async () => compactTrace(
         await traceProjectStructure(root, query, direction, depth, false, {
           includeBody,
           maxSourceCharacters,
+          focusLines: TRACE_FOCUS_LINES,
+          neighborLines: TRACE_NEIGHBOR_LINES,
+          maxSymbols: limit,
           repairStale: true,
         }),
       )),
