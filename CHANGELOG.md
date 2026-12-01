@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.3 - 2026-12-01
+
+### Changed
+
+- On Windows, for a repository without Git, the MCP server watches the
+  directories a scan enters. While the operating system reports no change
+  since a check found the index fresh, a read is answered without checking the
+  indexed files; a change is seen by the next read. A read with stale repair
+  on 16,145 indexed files went from about 200 ms to between 1.3 and 11.6 ms.
+- The watch is a witness: a read still checks the tree itself every thirty
+  seconds, and a check that finds a change the watch did not report retires
+  the watch for the life of the process.
+- `SEMANTIC_TRELLIS_WATCH=0` turns the watch off. With Git, on other
+  platforms, in the CLI, and in the library nothing changes unless a caller
+  asks with `watchStructuralChanges`.
+
 ## 0.12.2 - 2026-12-01
 
 ### Added

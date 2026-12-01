@@ -97,7 +97,12 @@ no source is found by the next read. Without Git a read compares the tree
 with the stamp the last scan stored and starts no Git process; in a tree of
 more than 768 directories it walks at most once in ten times the duration of
 a walk, and sooner when a directory that holds source changed, so a new file
-is found within that time. Each query
+is found within that time. On Windows the MCP server also watches such a tree:
+while the operating system reports no change since a check found the index
+fresh, a read is answered without checking any file, and a change is seen by
+the next read. The watch is a witness only. A read still checks the tree
+itself every thirty seconds, and a check that finds a change the watch did not
+report retires the watch for the life of the process. Each query
 reads the rows it needs through indexes, so its memory follows the size of its
 result instead of the size of the repository. Source reads are verified and
 cached by content hash within a bounded least-recently-used budget, with

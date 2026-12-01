@@ -10,6 +10,11 @@ import {
   type StructuralIndex,
   type StructuralResolutionMetrics,
 } from "../domain/structural.js";
+import {
+  watchChanges,
+  type ChangeWatch,
+  type ChangeWatchFactory,
+} from "../infrastructure/change-watch.js";
 import { digestBytes, incrementalDigest } from "../infrastructure/digest.js";
 import {
   createYieldPacer,
@@ -75,6 +80,12 @@ const TREE_REST_FACTOR = 10;
  * from making every read walk.
  */
 const WALK_EARLY_FACTOR = 1;
+/**
+ * How long a watch of the tree answers for it before a read checks the tree
+ * itself again. The check is what finds a watch that misses changes
+ * (ADR 0033).
+ */
+const WATCH_TRUST_MS = 30_000;
 const RESOLUTION_PAGE = 128;
 const YIELD_INTERVAL_MS = 25;
 const FINISH_ATTEMPTS = 5;
@@ -376,6 +387,174 @@ async function staleWithoutGit(
   return tree !== null && tree.digest !== storedStamp;
 }
 
+export interface StructuralWatchOptions {
+  /** Replaces the watch of the operating system. */
+  watch?: ChangeWatchFactory | undefined;
+  /** How long the watch answers before a read checks the tree itself again. */
+  trustMs?: number | undefined;
+}
+
+export interface StructuralWatchState {
+  /**
+   * `off`: not asked for, or not supported here. `watching`: reads may be
+   * answered by the watch. `retired`: a check of the tree found a change the
+   * watch had not reported, so it is not used again in this process.
+   */
+  state: "off" | "watching" | "retired";
+  /** Reads that the watch answered, without a check of the tree. */
+  answered: number;
+}
+
+interface WatchedTree {
+  factory: ChangeWatchFactory;
+  trustMs: number;
+  /** Null until the first probe starts it and whenever it failed. */
+  watch: ChangeWatch | null;
+  /** False once the factory said that no watch is possible here. */
+  possible: boolean;
+  /**
+   * `performance.now()` when the check began that last found every indexed
+   * file unchanged; null before one did.
+   */
+  filesCheckedAt: number | null;
+  retired: boolean;
+  answered: number;
+}
+
+const watchedTrees = new Map<string, WatchedTree>();
+
+/**
+ * Lets this process answer reads of a tree without Git from a watch of the
+ * tree instead of checking every indexed file each time.
+ *
+ * It is for a process that lives long and reads often, such as the MCP
+ * server. The watch is a witness only: a read still checks the tree itself
+ * once the last check is older than `trustMs`, and a check that finds a change
+ * the watch did not report retires the watch for the life of the process
+ * (ADR 0033). Where no recursive watch is supported nothing changes.
+ */
+export function watchStructuralChanges(root: string, options: StructuralWatchOptions = {}): void {
+  const absoluteRoot = resolve(root);
+  if (watchedTrees.has(absoluteRoot)) return;
+  watchedTrees.set(absoluteRoot, {
+    factory: options.watch ?? watchChanges,
+    trustMs: options.trustMs ?? WATCH_TRUST_MS,
+    watch: null,
+    possible: true,
+    filesCheckedAt: null,
+    retired: false,
+    answered: 0,
+  });
+}
+
+/** Closes the watch of one tree, or of every tree, and forgets it. */
+export function stopWatchingStructuralChanges(root?: string): void {
+  const roots = root === undefined ? [...watchedTrees.keys()] : [resolve(root)];
+  for (const absoluteRoot of roots) {
+    watchedTrees.get(absoluteRoot)?.watch?.close();
+    watchedTrees.delete(absoluteRoot);
+  }
+}
+
+export function structuralWatchState(root: string): StructuralWatchState {
+  const tree = watchedTrees.get(resolve(root));
+  if (tree === undefined) return { state: "off", answered: 0 };
+  if (tree.retired) return { state: "retired", answered: tree.answered };
+  return { state: tree.watch?.alive() === true ? "watching" : "off", answered: tree.answered };
+}
+
+/** The watch of a tree this process was asked to watch, started on first use. */
+async function changeWitness(root: string): Promise<WatchedTree | null> {
+  const tree = watchedTrees.get(root);
+  if (tree === undefined || tree.retired || !tree.possible) return null;
+  if (tree.watch !== null && !tree.watch.alive()) {
+    // A failed watch says nothing about what happened since; start again.
+    tree.watch = null;
+    tree.filesCheckedAt = null;
+  }
+  if (tree.watch === null) {
+    const policy = (await loadConfig(root)).source;
+    // Another read may have started the watch while the policy was loading.
+    if (tree.watch === null) {
+      tree.watch = tree.factory(root, {
+        excludeDirectories: policy.excludeDirectories,
+        indexable: pathMayHaveStructure,
+      });
+      tree.filesCheckedAt = null;
+      if (tree.watch === null) tree.possible = false;
+    }
+  }
+  return tree.watch === null ? null : tree;
+}
+
+/**
+ * Whether the watch can say that the index still describes the tree.
+ *
+ * The files: a check made while the watch ran found every indexed file
+ * unchanged, and no change that matters was reported since that check began.
+ * The set of files: a walk made while the watch ran gave the stamp the index
+ * stores, and nothing was created, removed, or renamed since that walk began.
+ * The walk may be older than the check; a walk of a large tree is reused, and
+ * the walk of the last scan counts.
+ */
+function watchVouches(tree: WatchedTree, root: string, storedStamp: string | null): boolean {
+  const watch = tree.watch;
+  if (watch === null || !watch.alive() || tree.filesCheckedAt === null) return false;
+  if (tree.filesCheckedAt < watch.startedAt || watch.lastChangeAt() >= tree.filesCheckedAt) {
+    return false;
+  }
+  const walk = walkedTrees.get(root);
+  if (walk === undefined || storedStamp === null || walk.digest !== storedStamp) return false;
+  const walkStartedAt = walk.endedAt - walk.durationMs;
+  return walkStartedAt >= watch.startedAt && watch.lastShapeChangeAt() < walkStartedAt;
+}
+
+/**
+ * Without Git: whether the index is stale, asking the watch of the tree first
+ * when this process keeps one.
+ */
+async function staleWithoutGitWatched(
+  root: string,
+  reader: StructuralIndexReader,
+  storedStamp: string | null,
+  exact: boolean,
+): Promise<boolean> {
+  const witness = await changeWitness(root);
+  if (witness === null) return staleWithoutGit(root, reader, storedStamp, exact);
+
+  const checkedAt = witness.filesCheckedAt;
+  // A requested refresh checks the tree itself, whatever the watch saw.
+  if (!exact && checkedAt !== null && performance.now() - checkedAt < witness.trustMs) {
+    // The operating system reports a change before the write that made it
+    // returns; one turn of the event loop delivers it here.
+    await yieldToEventLoop();
+    if (watchVouches(witness, root, storedStamp)) {
+      witness.answered += 1;
+      return false;
+    }
+  }
+
+  // When the watch vouches and the tree is checked all the same, because the
+  // last check is old or a refresh was asked for, the check tests the watch.
+  const vouched = watchVouches(witness, root, storedStamp);
+  const startedAt = performance.now();
+  const stale = await staleWithoutGit(root, reader, storedStamp, exact);
+  if (!stale) {
+    witness.filesCheckedAt = startedAt;
+    return false;
+  }
+  // A change made during the check is reported by now, or within this turn.
+  await yieldToEventLoop();
+  if (vouched && watchVouches(witness, root, storedStamp)) {
+    // The tree changed and the watch still says that nothing did. It cannot
+    // answer for this tree.
+    witness.retired = true;
+    witness.watch?.close();
+    witness.watch = null;
+  }
+  return true;
+}
+
 /**
  * Decides whether the index still describes the repository.
  *
@@ -397,9 +576,16 @@ async function probeStaleness(
     // here or by the refresh that follows. A scan still notices when Git
     // names the files, and the next probe then asks it.
     return {
-      stale: await staleWithoutGit(root, reader, header.sourceTreeStamp, exact),
+      stale: await staleWithoutGitWatched(root, reader, header.sourceTreeStamp, exact),
       gitState: null,
     };
+  }
+  // With Git the probe asks Git; a watch of the tree has no part in it.
+  const unused = watchedTrees.get(root);
+  if (unused !== undefined && unused.watch !== null) {
+    unused.watch.close();
+    unused.watch = null;
+    unused.possible = false;
   }
   if (await indexedFilesDiffer(root, reader)) {
     freshTrees.delete(root);
@@ -1104,6 +1290,10 @@ async function openEnsuredIndex(
   // A read that does not repair staleness still waits for a running build,
   // so it never observes rows that are only partly resolved.
   if (!refresh && !repairStale) await buildQueues.get(absoluteRoot);
+  // A watch that runs before the first scan can vouch for what that scan saw.
+  if (repairStale && watchedTrees.has(absoluteRoot)) {
+    await changeWitness(absoluteRoot).catch(() => null);
+  }
   const opened = await openOrBuildIndex(absoluteRoot, refresh);
   if (refresh || !repairStale) return opened;
   let known: KnownStale;
