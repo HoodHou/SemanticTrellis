@@ -10,9 +10,18 @@ import {
   type StructuralIndex,
 } from "../domain/structural.js";
 import { digestBytes, incrementalDigest } from "../infrastructure/digest.js";
-import { yieldBetweenBatches, yieldToEventLoop } from "../infrastructure/event-loop.js";
+import {
+  createYieldPacer,
+  yieldBetweenBatches,
+  yieldToEventLoop,
+  type YieldPacer,
+} from "../infrastructure/event-loop.js";
 import { loadConfig, loadSnapshot } from "../infrastructure/project-store.js";
-import { readGitRepositoryState } from "../infrastructure/repository-state.js";
+import {
+  readGitRepositoryState,
+  readGitRevisionChanges,
+  type GitRepositoryState,
+} from "../infrastructure/repository-state.js";
 import { scanRepositoryDetailed } from "../infrastructure/repository-scanner.js";
 import {
   readVerifiedSource,
@@ -34,7 +43,9 @@ import type {
 } from "../ports/structural-index.js";
 import {
   buildCrossLayerCatalog,
+  compareCatalogs,
   withCrossLayerReferences,
+  type CatalogChange,
   type CrossLayerCatalog,
 } from "../structural/cross-layer.js";
 import { EXTRACTOR_FINGERPRINT, pathMayHaveStructure } from "../structural/freshness.js";
@@ -162,11 +173,20 @@ async function indexedFilesDiffer(root: string, reader: StructuralIndexReader): 
   }
 }
 
-async function hasStaleContribution(root: string, reader: StructuralIndexReader): Promise<boolean> {
+interface StalenessProbe {
+  stale: boolean;
+  /**
+   * The Git state the probe read, or null when Git is unavailable. Undefined
+   * when the probe decided without asking Git.
+   */
+  gitState?: GitRepositoryState | null;
+}
+
+async function probeStaleness(root: string, reader: StructuralIndexReader): Promise<StalenessProbe> {
   const header = reader.header();
   if (!header.complete || header.extractorFingerprint !== EXTRACTOR_FINGERPRINT) {
     freshDirectoryStamps.delete(root);
-    return true;
+    return { stale: true };
   }
   // Taken before Git is asked, so a file created during the probe changes the
   // next stamp and is not mistaken for part of the clean state.
@@ -174,7 +194,7 @@ async function hasStaleContribution(root: string, reader: StructuralIndexReader)
   if (header.discoveryMode === "git") {
     if (await indexedFilesDiffer(root, reader)) {
       freshDirectoryStamps.delete(root);
-      return true;
+      return { stale: true };
     }
     directories = await directoryStamp(root, reader);
     const fresh = freshDirectoryStamps.get(root);
@@ -183,13 +203,13 @@ async function hasStaleContribution(root: string, reader: StructuralIndexReader)
       fresh.revision === header.repositoryRevision &&
       fresh.directories === directories
     ) {
-      return false;
+      return { stale: false };
     }
   }
   const gitState = await readGitRepositoryState(root);
   if (header.discoveryMode === "git" && gitState !== null) {
     if (gitState.revision !== header.repositoryRevision) {
-      return true;
+      return { stale: true, gitState };
     }
     const config = await loadConfig(root);
     const excluded = new Set(config.source.excludeDirectories.map((value) => value.toLowerCase()));
@@ -207,7 +227,7 @@ async function hasStaleContribution(root: string, reader: StructuralIndexReader)
         revision: header.repositoryRevision ?? "",
         directories: directories ?? await directoryStamp(root, reader),
       });
-      return false;
+      return { stale: false, gitState };
     }
     const { createDefaultLanguageRegistry } = await import("../structural/registry.js");
     const registry = createDefaultLanguageRegistry();
@@ -227,39 +247,47 @@ async function hasStaleContribution(root: string, reader: StructuralIndexReader)
     }
     untrackedPaths.sort();
     if (JSON.stringify(untrackedPaths) !== JSON.stringify(header.untrackedPaths)) {
-      return true;
+      return { stale: true, gitState };
     }
     for (const path of gitState.changedPaths) {
       const indexed = reader.file(path);
       const adapter = registry.adapterFor(path);
       if (!allowed(path)) {
         if (indexed !== null) {
-          return true;
+          return { stale: true, gitState };
         }
         continue;
       }
       if (indexed === null || adapter?.version !== indexed.extractorVersion) {
-        return true;
+        return { stale: true, gitState };
       }
       try {
         const bytes = await readFile(resolve(root, path));
         if (digestBytes(bytes) !== indexed.hash) {
-          return true;
+          return { stale: true, gitState };
         }
       } catch {
-        return true;
+        return { stale: true, gitState };
       }
     }
     freshDirectoryStamps.set(root, {
       revision: header.repositoryRevision ?? "",
       directories: directories ?? await directoryStamp(root, reader),
     });
-    return false;
+    return { stale: false, gitState };
   }
-  return indexedFilesDiffer(root, reader);
+  return { stale: await indexedFilesDiffer(root, reader), gitState };
 }
 
 const buildQueues = new Map<string, Promise<void>>();
+
+/**
+ * What a caller learned by probing a stale index, so the build it starts does
+ * not stat every file and ask Git a second time.
+ */
+interface KnownStale {
+  gitState: GitRepositoryState | null | undefined;
+}
 
 /**
  * Refreshes the structural index, one build at a time per repository root.
@@ -269,9 +297,20 @@ const buildQueues = new Map<string, Promise<void>>();
  * repository once instead of once per caller.
  */
 export function buildStructuralIndex(root: string): Promise<StructuralBuildResult> {
-  const absoluteRoot = resolve(root);
-  const queued = buildQueues.get(absoluteRoot) ?? Promise.resolve();
-  const result = queued.then(() => runStructuralBuild(absoluteRoot));
+  return queueStructuralBuild(resolve(root), undefined);
+}
+
+function queueStructuralBuild(
+  absoluteRoot: string,
+  known: KnownStale | undefined,
+): Promise<StructuralBuildResult> {
+  const running = buildQueues.get(absoluteRoot);
+  // A probe describes the index as it is now. After waiting for another build
+  // it may no longer hold, so a queued build probes for itself.
+  const usable = running === undefined ? known : undefined;
+  const result = (running ?? Promise.resolve()).then(
+    () => runStructuralBuild(absoluteRoot, usable),
+  );
   const settled = result.then(() => undefined, () => undefined);
   buildQueues.set(absoluteRoot, settled);
   void settled.then(() => {
@@ -280,15 +319,38 @@ export function buildStructuralIndex(root: string): Promise<StructuralBuildResul
   return result;
 }
 
-async function runStructuralBuild(absoluteRoot: string): Promise<StructuralBuildResult> {
+async function runStructuralBuild(
+  absoluteRoot: string,
+  known: KnownStale | undefined,
+): Promise<StructuralBuildResult> {
   try {
-    return await refreshStructuralIndex(absoluteRoot);
+    return await refreshStructuralIndex(absoluteRoot, known);
   } catch (error) {
     if (!isUnreadableStructuralStore(error)) throw error;
     // The index is disposable: an unreadable database is rebuilt from source.
     discardStructuralStore(absoluteRoot);
-    return refreshStructuralIndex(absoluteRoot);
+    return refreshStructuralIndex(absoluteRoot, undefined);
   }
+}
+
+/**
+ * The paths whose content must be hashed even when size and modification time
+ * are unchanged. Within one commit those are the paths Git reports as changed.
+ * After another commit is checked out they also include every path that
+ * differs between the two commits; all other files kept their content. When
+ * the two commits cannot be compared, every file is hashed.
+ */
+async function pathsToHash(
+  root: string,
+  indexedRevision: string | null,
+  state: GitRepositoryState | null,
+): Promise<boolean | ReadonlySet<string>> {
+  if (state === null) return false;
+  if (indexedRevision === state.revision) return new Set(state.changedPaths);
+  const between = indexedRevision === null
+    ? null
+    : await readGitRevisionChanges(root, indexedRevision, state.revision);
+  return between === null ? true : new Set([...between, ...state.changedPaths]);
 }
 
 interface ParsedSource {
@@ -328,6 +390,8 @@ async function refreshFile(
   catalogEpoch: number,
   trackDefinitions: boolean,
   counters: BuildCounters,
+  pacer: YieldPacer,
+  beforeDocumentChange: (() => void) | null,
 ): Promise<void> {
   counters.filesSupported += 1;
   const prior = store.file(file.path);
@@ -354,20 +418,28 @@ async function refreshFile(
   if (!document && catalog !== null) {
     contribution = withCrossLayerReferences(contribution, parsed.source, catalog());
   }
+  if (document) beforeDocumentChange?.();
   store.replaceFile(contribution, { document, catalogEpoch, trackDefinitions });
   rememberVerifiedSource(root, file.path, parsed.hash, parsed.size, parsed.mtimeMs, parsed.source);
   counters.parsedFiles += 1;
   if (document) counters.parsedDocuments += 1;
   // Parser trees are native memory released only between event-loop turns.
-  await yieldToEventLoop();
+  if (pacer.due(parsed.source.length)) await yieldToEventLoop();
 }
 
-/** Rescans the literal references of code files that predate the catalog. */
+/**
+ * Rescans the literal references of code files that predate the catalog.
+ *
+ * With `change`, the difference from the catalog those files were last
+ * matched against, a file is loaded from the index only when one of its
+ * literals resolves differently; every other file keeps its references.
+ */
 async function refreshLiteralReferences(
   root: string,
   store: StructuralIndexWriter,
   catalog: CrossLayerCatalog,
   catalogEpoch: number,
+  change: CatalogChange | null,
 ): Promise<void> {
   let after: string | null = null;
   for (;;) {
@@ -375,6 +447,32 @@ async function refreshLiteralReferences(
     if (page.length === 0) return;
     const unchanged: string[] = [];
     for (const path of page) {
+      if (change !== null && change.changedNames === 0) {
+        // No catalog name changed, so no literal resolves differently.
+        unchanged.push(path);
+        continue;
+      }
+      if (change !== null && catalog.size > 0) {
+        const indexed = store.file(path);
+        if (indexed === null) continue;
+        let text: string;
+        try {
+          text = await readVerifiedSource(root, path, indexed.hash);
+        } catch {
+          // The file changed or disappeared; the next build parses it again.
+          continue;
+        }
+        if (!change.mayAffect(text) || !change.affects(text, path)) {
+          unchanged.push(path);
+          continue;
+        }
+        const affected = store.contribution(path);
+        if (affected === null) continue;
+        const rewritten = withCrossLayerReferences(affected, text, catalog);
+        if (rewritten === affected) unchanged.push(path);
+        else store.replaceReferences(path, rewritten.references, catalogEpoch);
+        continue;
+      }
       const contribution = store.contribution(path);
       if (contribution === null) continue;
       // An empty catalog matches no literal, so the text is not needed.
@@ -444,16 +542,24 @@ function sameHeader(
     JSON.stringify(current.untrackedPaths) === JSON.stringify(next.untrackedPaths);
 }
 
-async function refreshStructuralIndex(absoluteRoot: string): Promise<StructuralBuildResult> {
+async function refreshStructuralIndex(
+  absoluteRoot: string,
+  known: KnownStale | undefined,
+): Promise<StructuralBuildResult> {
   const started = performance.now();
-  const existing = openStructuralStore(absoluteRoot);
-  if (existing !== null) {
-    try {
-      if (!await hasStaleContribution(absoluteRoot, existing)) {
-        return buildResult(absoluteRoot, indexedMetrics(existing, elapsed(started)));
+  let probedState = known?.gitState;
+  if (known === undefined) {
+    const existing = openStructuralStore(absoluteRoot);
+    if (existing !== null) {
+      try {
+        const probe = await probeStaleness(absoluteRoot, existing);
+        if (!probe.stale) {
+          return buildResult(absoluteRoot, indexedMetrics(existing, elapsed(started)));
+        }
+        probedState = probe.gitState;
+      } finally {
+        existing.close();
       }
-    } finally {
-      existing.close();
     }
   }
   const config = await loadConfig(absoluteRoot);
@@ -463,18 +569,18 @@ async function refreshStructuralIndex(absoluteRoot: string): Promise<StructuralB
   // API startup cost.
   const { createDefaultLanguageRegistry } = await import("../structural/registry.js");
   const registry = createDefaultLanguageRegistry();
-  const repositoryState = await readGitRepositoryState(absoluteRoot);
+  // Git is asked once per refresh: the probe's answer is reused when it has one.
+  const repositoryState = probedState === undefined
+    ? await readGitRepositoryState(absoluteRoot)
+    : probedState;
+  const pacer = createYieldPacer();
   const store = createStructuralStore(absoluteRoot);
   try {
     const previous = store.header();
     // An empty index resolves every file, so definition changes need no tracking.
     const trackDefinitions = store.fileCount() > 0;
     const snapshotFiles = new Map((snapshot?.files ?? []).map((file) => [file.path, file]));
-    const forceHash = repositoryState === null
-      ? false
-      : previous.repositoryRevision !== repositoryState.revision
-        ? true
-        : new Set(repositoryState.changedPaths);
+    const forceHash = await pathsToHash(absoluteRoot, previous.repositoryRevision, repositoryState);
     const scan = await scanRepositoryDetailed(absoluteRoot, config.source, {
       previousFile: (path) => {
         const indexed = store.file(path);
@@ -496,6 +602,18 @@ async function refreshStructuralIndex(absoluteRoot: string): Promise<StructuralB
       if (adapter !== null) supported.set(file.path, adapter);
     }
 
+    // The catalog as code files last matched it, captured just before the
+    // first document changes. It is comparable with the next catalog only when
+    // every code file is at that generation.
+    const catalogBefore = store.catalogState();
+    const comparable = previous.complete &&
+      catalogBefore.fingerprint !== null &&
+      store.staleCatalogPage(catalogBefore.epoch, null, 1).length === 0;
+    let before: CrossLayerCatalog | null = null;
+    const beforeDocumentChange = (): void => {
+      if (comparable) before ??= buildCrossLayerCatalog(store.documentSymbols());
+    };
+
     let removedFiles = 0;
     let after: string | null = null;
     for (;;) {
@@ -503,6 +621,7 @@ async function refreshStructuralIndex(absoluteRoot: string): Promise<StructuralB
       if (page.length === 0) break;
       for (const indexed of page) {
         if (supported.has(indexed.path)) continue;
+        if (isStructuralDocumentLanguage(indexed.language)) beforeDocumentChange();
         if (store.removeFile(indexed.path, trackDefinitions)) removedFiles += 1;
       }
       after = page[page.length - 1]?.path ?? null;
@@ -519,7 +638,18 @@ async function refreshStructuralIndex(absoluteRoot: string): Promise<StructuralB
     for (const file of scan.files) {
       const adapter = supported.get(file.path);
       if (adapter === undefined || !isStructuralDocumentLanguage(adapter.id)) continue;
-      await refreshFile(absoluteRoot, store, file, adapter, null, 0, trackDefinitions, counters);
+      await refreshFile(
+        absoluteRoot,
+        store,
+        file,
+        adapter,
+        null,
+        0,
+        trackDefinitions,
+        counters,
+        pacer,
+        beforeDocumentChange,
+      );
     }
 
     let catalogState = store.catalogState();
@@ -549,11 +679,22 @@ async function refreshStructuralIndex(absoluteRoot: string): Promise<StructuralB
         catalogState.epoch,
         trackDefinitions,
         counters,
+        pacer,
+        null,
       );
     }
 
     if (store.staleCatalogPage(catalogState.epoch, null, 1).length > 0) {
-      await refreshLiteralReferences(absoluteRoot, store, currentCatalog(), catalogState.epoch);
+      const change = before !== null && catalogState.epoch !== catalogBefore.epoch
+        ? compareCatalogs(before, currentCatalog())
+        : null;
+      await refreshLiteralReferences(
+        absoluteRoot,
+        store,
+        currentCatalog(),
+        catalogState.epoch,
+        change,
+      );
     }
     catalog = null;
 
@@ -604,8 +745,11 @@ interface OpenIndex {
   metrics: StructuralBuildMetrics;
 }
 
-async function openBuiltIndex(absoluteRoot: string): Promise<OpenIndex> {
-  const metrics = (await buildStructuralIndex(absoluteRoot)).metrics;
+async function openBuiltIndex(
+  absoluteRoot: string,
+  known?: KnownStale,
+): Promise<OpenIndex> {
+  const metrics = (await queueStructuralBuild(absoluteRoot, known)).metrics;
   const store = openStructuralStore(absoluteRoot);
   if (store === null) throw new Error("The structural index is unavailable after a build.");
   return { store, metrics };
@@ -635,17 +779,20 @@ async function openEnsuredIndex(
   if (!refresh && !repairStale) await buildQueues.get(absoluteRoot);
   const opened = await openOrBuildIndex(absoluteRoot, refresh);
   if (refresh || !repairStale) return opened;
-  let stale: boolean;
+  let known: KnownStale | undefined;
   try {
-    stale = opened.store.header().discoveryMode === "filesystem" ||
-      await hasStaleContribution(absoluteRoot, opened.store);
+    // Without Git, new files are found only by a scan, so the build decides.
+    if (opened.store.header().discoveryMode !== "filesystem") {
+      const probe = await probeStaleness(absoluteRoot, opened.store);
+      if (!probe.stale) return opened;
+      known = { gitState: probe.gitState };
+    }
   } catch (error) {
     opened.store.close();
     throw error;
   }
-  if (!stale) return opened;
   opened.store.close();
-  return openBuiltIndex(absoluteRoot);
+  return openBuiltIndex(absoluteRoot, known);
 }
 
 export interface StructuralReadOptions {

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.11.1 - 2026-11-30
+
+### Changed
+
+- A read that finds the index stale passes its probe, including the Git
+  state, to the refresh it starts. One new file used to cost three Git status
+  calls and now costs one.
+- After another commit is checked out, a refresh hashes the paths that differ
+  between the two commits and the paths Git reports as changed, instead of
+  every file.
+- A source scan filters by extension before reading file metadata. A
+  repository inventory still reads every artifact.
+- When a document changes, only code files whose literals resolve differently
+  are reloaded from the index. A document edit that changes no catalog name
+  reads no code file.
+- A build yields to the event loop once 256 KiB of source has been parsed or
+  25 ms have passed, instead of after every file.
+- Regular-expression grep tests the whole text of a file before splitting it
+  into lines, when the pattern cannot match or look across a line break.
+
 ## 0.11.0 - 2026-11-30
 
 ### Changed

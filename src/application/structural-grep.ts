@@ -85,18 +85,54 @@ function grepRank(group: StructuralGrepGroup): number {
   return score;
 }
 
+// Constructs that can match a line break or look beyond the line they are on:
+// lookarounds, negated classes, and escapes for whitespace, non-word,
+// non-digit, or an encoded character. A pattern with none of them matches a
+// line exactly when it matches inside that line of the whole text.
+const CROSSING_CONSTRUCT = /\(\?<?[=!]|\[\^|\\[sWDncxu]/;
+// Line feed, carriage return, line separator, and paragraph separator.
+const LINE_BREAKS = [0x0a, 0x0d, 0x2028, 0x2029].map((code) => String.fromCharCode(code));
+
+function mayCrossLines(pattern: string): boolean {
+  return CROSSING_CONSTRUCT.test(pattern) ||
+    LINE_BREAKS.some((character) => pattern.includes(character));
+}
+
+/**
+ * A test for the whole text of a file that is false only when no line can
+ * match, or null when the pattern has to be tried line by line.
+ */
+function wholeTextTest(pattern: string, fixed: boolean, ignoreCase: boolean): RegExp | null {
+  if (fixed) return new RegExp(escapeRegExp(pattern), ignoreCase ? "i" : "");
+  if (mayCrossLines(pattern)) return null;
+  // With the multiline flag, ^ and $ hold at the same places as on one line.
+  return new RegExp(pattern, ignoreCase ? "im" : "m");
+}
+
+/**
+ * The innermost symbol on a line: a declaration before the file symbol, then
+ * the shortest span, then the latest start, then the first one listed.
+ */
 function containingSymbol(symbols: SymbolOutline[], line: number): SymbolOutline {
-  const containing = symbols.filter(
-    (symbol) => symbol.startLine <= line && symbol.endLine >= line,
-  );
-  containing.sort((left, right) => {
-    if (left.kind === "file" && right.kind !== "file") return 1;
-    if (right.kind === "file" && left.kind !== "file") return -1;
-    const leftSize = left.endLine - left.startLine;
-    const rightSize = right.endLine - right.startLine;
-    return leftSize - rightSize || right.startLine - left.startLine;
-  });
-  const selected = containing[0] ?? symbols.find((symbol) => symbol.kind === "file");
+  let selected: SymbolOutline | undefined;
+  for (const symbol of symbols) {
+    if (symbol.startLine > line || symbol.endLine < line) continue;
+    if (selected === undefined) {
+      selected = symbol;
+      continue;
+    }
+    const selectedIsFile = selected.kind === "file";
+    if (selectedIsFile !== (symbol.kind === "file")) {
+      if (selectedIsFile) selected = symbol;
+      continue;
+    }
+    const size = symbol.endLine - symbol.startLine;
+    const selectedSize = selected.endLine - selected.startLine;
+    if (size < selectedSize || (size === selectedSize && symbol.startLine > selected.startLine)) {
+      selected = symbol;
+    }
+  }
+  selected ??= symbols.find((symbol) => symbol.kind === "file");
   if (selected === undefined) throw new Error("Structural contribution has no file symbol.");
   return selected;
 }
@@ -198,9 +234,11 @@ async function grepIndex(
   const maxHitsPerGroup = Math.max(1, Math.min(limit, Math.floor(options.maxHitsPerGroup ?? 50)));
   const contextLines = Math.max(0, Math.min(20, Math.floor(options.contextLines ?? 0)));
   let expression: RegExp;
+  let anywhere: RegExp | null;
   try {
     if (!fixed) assertSafeRegularExpression(pattern);
     expression = new RegExp(fixed ? escapeRegExp(pattern) : pattern, ignoreCase ? "gi" : "g");
+    anywhere = wholeTextTest(pattern, fixed, ignoreCase);
   } catch (error) {
     throw new Error(`Invalid or unsafe regular expression: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -224,13 +262,10 @@ async function grepIndex(
   let filesSearched = 0;
 
   const searchFile = (file: IndexedFile, source: string): void => {
-    // A literal that is absent from the whole text is absent from every line.
-    // A regular expression is not tested this way, because anchors and
-    // lookarounds behave differently on a line than on the whole text.
-    if (fixed) {
-      expression.lastIndex = 0;
-      if (!expression.test(source)) return;
-    }
+    // Most files hold no match. One test of the whole text skips them without
+    // splitting it into lines; a pattern that could match across a line break
+    // has no such test and is tried on every line.
+    if (anywhere !== null && !anywhere.test(source)) return;
     const lines = source.split(/\r?\n/);
     const curatedNodeIds = [...new Set(curatedByPath.get(file.path) ?? [])].sort();
     const groups = new Map<string, RankedGroup>();

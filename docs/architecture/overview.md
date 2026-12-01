@@ -72,8 +72,14 @@ affected files are re-resolved; an unchanged refresh skips edge resolution and
 writes nothing.
 
 A refresh holds one file's source and contribution at a time. It yields to the
-event loop after each parsed file so native parser memory is released during
-the build, and one refresh runs at a time per repository. Overlapping callers
+event loop as parsing proceeds, once a bounded amount of source has been parsed
+or a short time has passed, so native parser memory is released during the
+build. After another commit is checked out it hashes only the paths that differ
+between the two commits or that Git reports as changed. When documents change,
+it compares the catalog before and after and reloads only the code files whose
+literals resolve differently. One refresh runs at a time per repository, and a
+read that finds the index stale hands its probe to the refresh it starts
+instead of probing twice. Overlapping callers
 wait for the running refresh and then reuse its result instead of parsing the
 same files again. An interrupted refresh leaves the index marked incomplete;
 the next one reuses every stored file whose hash still matches and resolves
