@@ -221,35 +221,50 @@ export const applyOutputSchema = z.object({
   pendingReviews: z.number().int().nonnegative(),
 });
 
-export const sourceSpanSchema = z.object({
-  startLine: z.number().int().positive(),
-  startColumn: z.number().int().positive(),
-  endLine: z.number().int().positive(),
-  endColumn: z.number().int().positive(),
+// The read tools return the compact views of `compact.ts`: each fact once.
+
+/** First and last line. */
+const lineRangeSchema = z.array(z.number().int().positive()).length(2);
+
+/** A symbol id is `<path>#<kind>:<qualified name>`, so those are not repeated. */
+export const compactSymbolSchema = z.object({
+  id: z.string(),
+  lines: lineRangeSchema,
+  signature: z.string().optional(),
+  partial: z.literal(true).optional(),
 });
 
-export const structuralSymbolSchema = z.object({
-  id: z.string(),
-  path: z.string(),
-  name: z.string(),
-  qualifiedName: z.string(),
+export const compactFileSymbolSchema = z.object({
   kind: z.enum(STRUCTURAL_SYMBOL_KINDS),
-  span: sourceSpanSchema,
-  signature: z.string(),
-  parentId: z.string().nullable(),
-  callArity: z.object({
-    min: z.number().int().nonnegative(),
-    max: z.number().int().nonnegative().nullable(),
-  }).nullable(),
-  partial: z.boolean(),
+  name: z.string(),
+  lines: lineRangeSchema,
+  signature: z.string().optional(),
+  id: z.string().optional(),
+  partial: z.literal(true).optional(),
 });
 
-export const structuralEdgeSchema = z.object({
-  id: z.string(),
-  from: z.string(),
+/** Every symbol in `from` references `to`. */
+export const compactEdgesSchema = z.object({
   to: z.string(),
   kind: z.enum(STRUCTURAL_REFERENCE_KINDS),
-  referenceId: z.string(),
+  from: z.array(z.string()),
+});
+
+const sourceSnippetSchema = z.object({
+  lines: lineRangeSchema,
+  text: z.string(),
+  truncated: z.literal(true).optional(),
+});
+
+export const compactSourceSchema = sourceSnippetSchema.extend({
+  symbol: z.string(),
+});
+
+/** Present only when a read had to refresh the index before it answered. */
+export const compactRefreshSchema = z.object({
+  parsedFiles: z.number().int().nonnegative(),
+  removedFiles: z.number().int().nonnegative(),
+  durationMs: z.number().nonnegative(),
 });
 
 export const structuralBuildMetricsSchema = z.object({
@@ -272,56 +287,37 @@ export const structuralBuildMetricsSchema = z.object({
   durationMs: z.number().nonnegative(),
 });
 
-export const sourceContextSchema = z.object({
-  startLine: z.number().int().positive(),
-  endLine: z.number().int().positive(),
-  text: z.string(),
-  truncated: z.boolean(),
-});
-
-export const structuralSymbolSourceSchema = z.object({
-  symbolId: z.string(),
-  path: z.string(),
-  context: sourceContextSchema,
-});
-
-export const structuralGrepHitSchema = z.object({
-  line: z.number().int().positive(),
-  column: z.number().int().positive(),
-  matchLength: z.number().int().nonnegative(),
-  text: z.string(),
-  context: sourceContextSchema.optional(),
-});
-
 export const structuralGrepOutputSchema = z.object({
   pattern: z.string(),
   filesSearched: z.number().int().nonnegative(),
   totalHits: z.number().int().nonnegative(),
-  groups: z.array(
-    z.object({
-      path: z.string(),
-      symbolId: z.string(),
-      symbolName: z.string(),
-      symbolKind: structuralSymbolSchema.shape.kind,
-      inDegree: z.number().int().nonnegative(),
-      curatedNodeIds: z.array(z.string()),
-      totalHits: z.number().int().nonnegative(),
-      truncatedHits: z.number().int().nonnegative(),
-      sourceContext: sourceContextSchema.optional(),
-      hits: z.array(structuralGrepHitSchema),
-    }),
-  ),
   truncatedHits: z.number().int().nonnegative(),
   symbolAttributionRate: z.number().min(0).max(1),
   curatedAttributionRate: z.number().min(0).max(1),
   queryDurationMs: z.number().nonnegative(),
+  groups: z.array(
+    z.object({
+      symbol: z.string(),
+      inDegree: z.number().int().nonnegative(),
+      curatedNodeIds: z.array(z.string()).optional(),
+      // Given only when hits were cut; otherwise the group has `hits.length`.
+      totalHits: z.number().int().nonnegative().optional(),
+      truncatedHits: z.number().int().nonnegative().optional(),
+      source: sourceSnippetSchema.optional(),
+      hits: z.array(z.object({
+        line: z.number().int().positive(),
+        text: z.string(),
+        context: sourceSnippetSchema.optional(),
+      })),
+    }),
+  ),
 });
 
 export const fileSymbolsOutputSchema = z.object({
-  file: z.string(),
-  symbols: z.array(structuralSymbolSchema),
-  sourceContexts: z.array(structuralSymbolSourceSchema),
-  build: structuralBuildMetricsSchema,
+  path: z.string(),
+  symbols: z.array(compactFileSymbolSchema),
+  sourceContexts: z.array(compactSourceSchema),
+  refreshed: compactRefreshSchema.optional(),
 });
 
 export const structuralTraceOutputSchema = z.object({
@@ -330,34 +326,30 @@ export const structuralTraceOutputSchema = z.object({
     direction: z.enum(["incoming", "outgoing", "both"]),
     depth: z.number().int().nonnegative(),
     found: z.boolean(),
-    focus: z.array(structuralSymbolSchema),
-    symbols: z.array(structuralSymbolSchema),
-    edges: z.array(structuralEdgeSchema),
     ambiguous: z.boolean(),
-    suggestions: z.array(z.object({
-      symbol: structuralSymbolSchema,
-      score: z.number(),
-    })),
+    focus: z.array(z.string()),
+    symbols: z.array(compactSymbolSchema),
+    edges: z.array(compactEdgesSchema),
+    suggestions: z.array(compactSymbolSchema.extend({ score: z.number() })),
   }),
-  sourceContexts: z.array(structuralSymbolSourceSchema),
-  build: structuralBuildMetricsSchema,
+  sourceContexts: z.array(compactSourceSchema),
+  refreshed: compactRefreshSchema.optional(),
 });
 
 export const structuralSymbolSearchOutputSchema = z.object({
   query: z.string(),
-  hits: z.array(z.object({
-    symbol: structuralSymbolSchema,
+  hits: z.array(compactSymbolSchema.extend({
     score: z.number(),
     matchedFields: z.array(z.string()),
     inDegree: z.number().int().nonnegative(),
-    curatedNodeIds: z.array(z.string()),
+    curatedNodeIds: z.array(z.string()).optional(),
   })),
-  build: structuralBuildMetricsSchema,
+  refreshed: compactRefreshSchema.optional(),
 });
 
 export const structuralAskOutputSchema = structuralSymbolSearchOutputSchema.extend({
-  sourceContexts: z.array(structuralSymbolSourceSchema),
-  calleeCruxes: z.array(structuralSymbolSourceSchema),
+  sourceContexts: z.array(compactSourceSchema),
+  calleeCruxes: z.array(compactSourceSchema),
   curatedNodes: z.array(z.object({
     node: semanticNodeSchema,
     score: z.number(),
