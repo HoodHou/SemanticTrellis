@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.12.5 - 2026-12-01
+
+### Changed
+
+- A C# call on a local, a parameter, a field, or a property resolves through
+  the type that name is declared with in the same file. `session.Submit()`
+  with `Session session` declared nearby now has an edge to `Session.Submit`.
+  `var` takes its type from a construction or a cast. A value of a generic
+  parameter is called through the one type it is constrained to. On 700 C#
+  files of a private repository the resolved calls went from 22,120 to
+  31,055.
+- A C# call made with `?.` is recorded; it was dropped before.
+- A name reaches declarations of its own language only, except that Lua
+  reaches C#. Before, a C# call such as `Mathf.Lerp` could resolve to a Lua
+  module of the same name; 455 such edges are gone from the same repository.
+- The C# extractor version advances, so an existing index parses its C# files
+  again on the next refresh. See ADR 0035.
+
 ## 0.12.4 - 2026-12-01
 
 ### Changed

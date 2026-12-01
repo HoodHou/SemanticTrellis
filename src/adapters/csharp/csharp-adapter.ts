@@ -14,7 +14,7 @@ import type { LanguageAdapter, LanguageExtractionInput } from "../../ports/langu
 import { ensureAstGrepLanguages } from "../ast-grep-runtime.js";
 import { compactPrefix } from "../compact-text.js";
 
-const VERSION = "ast-grep-napi-0.45.1-csharp-0.0.6-v4";
+const VERSION = "ast-grep-napi-0.45.1-csharp-0.0.6-v5";
 const EXTENSIONS = new Set([".cs"]);
 
 /** A syntax node with the range read once; every range read crosses into native code. */
@@ -83,6 +83,15 @@ const CONSTRUCTION_KIND = "object_creation_expression";
 const USING_KIND = "using_directive";
 const BASE_LIST_KIND = "base_list";
 const ERROR_KIND = "ERROR";
+const PROPERTY_KIND = "property_declaration";
+const DELEGATE_KIND = "delegate_declaration";
+const VARIABLE_DECLARATION_KIND = "variable_declaration";
+const PARAMETER_KIND = "parameter";
+const IMPLICIT_PARAMETER_KIND = "implicit_parameter";
+const FOREACH_KIND = "foreach_statement";
+const CONSTRAINTS_KIND = "type_parameter_constraints_clause";
+// A name declared together with its type inside an expression or a clause.
+const NAMED_TYPE_KINDS = ["declaration_pattern", "declaration_expression", "catch_declaration"];
 
 // Every kind the extractor needs, matched in one walk of the tree. Matching
 // each kind with its own walk dominated extraction time on large files.
@@ -96,6 +105,12 @@ const COLLECTED_KINDS = [
   USING_KIND,
   BASE_LIST_KIND,
   ERROR_KIND,
+  VARIABLE_DECLARATION_KIND,
+  PARAMETER_KIND,
+  IMPLICIT_PARAMETER_KIND,
+  FOREACH_KIND,
+  CONSTRAINTS_KIND,
+  ...NAMED_TYPE_KINDS,
 ];
 const COLLECT_RULE = { rule: { any: COLLECTED_KINDS.map((kind) => ({ kind })) } };
 
@@ -372,22 +387,324 @@ function simpleNameFromText(value: string): string | null {
   return match?.[1] ?? null;
 }
 
-function invocationTarget(node: SgNode): { name: string; qualifier: string | null } | null {
+/** The value a call is made on, when it is a name whose declaration can be looked up. */
+interface Receiver {
+  name: string;
+  /** Written as `this.name`: a member of the enclosing type, never a local. */
+  member: boolean;
+}
+
+interface InvocationTarget {
+  name: string;
+  qualifier: string | null;
+  receiver: Receiver | null;
+}
+
+function receiverOf(expression: SgNode | null): Receiver | null {
+  if (expression === null) return null;
+  const kind = expression.kind();
+  if (kind === "identifier") {
+    return { name: expression.text().replace(/^@/, ""), member: false };
+  }
+  if (kind !== "member_access_expression") return null;
+  const name = safeField(expression, "name");
+  if (safeField(expression, "expression")?.kind() !== "this" || name?.kind() !== "identifier") {
+    return null;
+  }
+  return { name: name.text().replace(/^@/, ""), member: true };
+}
+
+function invocationTarget(node: SgNode): InvocationTarget | null {
   const functionNode = safeField(node, "function");
   if (functionNode === null) return null;
   const kind = functionNode.kind();
   if (kind === "identifier" || kind === "generic_name") {
     const name = simpleNameFromText(functionNode.text());
-    return name === null ? null : { name, qualifier: null };
+    return name === null ? null : { name, qualifier: null, receiver: null };
   }
   if (kind === "member_access_expression" || kind === "member_binding_expression") {
     const nameNode = safeField(functionNode, "name");
     const name = simpleNameFromText(nameNode?.text() ?? functionNode.text());
-    return name === null
-      ? null
-      : { name, qualifier: normalizedQualifier(functionNode.text()) };
+    if (name === null) return null;
+    return {
+      name,
+      qualifier: normalizedQualifier(functionNode.text()),
+      receiver: kind === "member_access_expression"
+        ? receiverOf(safeField(functionNode, "expression"))
+        : null,
+    };
+  }
+  if (kind === "conditional_access_expression") {
+    // `value?.Method()`: the method is the binding after the condition.
+    const condition = safeField(functionNode, "condition");
+    const binding = functionNode.children().find(
+      (child) => child.kind() === "member_binding_expression",
+    );
+    const nameNode = binding === undefined ? null : safeField(binding, "name");
+    const name = nameNode === null ? null : simpleNameFromText(nameNode.text());
+    if (name === null) return null;
+    return {
+      name,
+      qualifier: normalizedQualifier(functionNode.text()),
+      receiver: receiverOf(condition),
+    };
   }
   return null;
+}
+
+/**
+ * The declared type of each name, by the scope that declares it. Null stands
+ * for a name whose type cannot be told from its declaration; a lookup stops
+ * there instead of taking an outer declaration of the same name.
+ */
+type DeclaredTypes = Map<string, string | null>;
+
+/** The scope for names declared outside every declaration, as in top-level statements. */
+const FILE_SCOPE = "file";
+
+const TYPE_NAME = /^[\p{L}_][\p{L}\p{N}_]*(?:\.[\p{L}_][\p{L}\p{N}_]*)*$/u;
+
+/**
+ * The name a call on a value of this type is qualified with, or null when the
+ * type names no declaration of the repository: `var`, a predefined type, an
+ * array, or a tuple.
+ */
+function declaredTypeName(type: SgNode | null): string | null {
+  if (type === null) return null;
+  const kind = String(type.kind());
+  if (kind === "nullable_type" || kind === "pointer_type" || kind === "ref_type" || kind === "scoped_type") {
+    return declaredTypeName(safeField(type, "type"));
+  }
+  if (
+    kind === "implicit_type" ||
+    kind === "predefined_type" ||
+    kind === "array_type" ||
+    kind === "tuple_type" ||
+    kind === "function_pointer_type"
+  ) {
+    return null;
+  }
+  const name = normalizedQualifier(type.text());
+  return TYPE_NAME.test(name) ? name : null;
+}
+
+/** The type that `var name = ...` takes from a construction or a cast, or null. */
+function initializerTypeName(declarator: SgNode): string | null {
+  const value = declarator.children().filter((child) => child.isNamed()).at(-1);
+  if (value === undefined) return null;
+  const kind = value.kind();
+  if (kind === "object_creation_expression" || kind === "cast_expression") {
+    return declaredTypeName(safeField(value, "type"));
+  }
+  if (kind === "as_expression") return declaredTypeName(safeField(value, "right"));
+  return null;
+}
+
+/** The scopes that contain a range, kept current while ranges are visited in document order. */
+interface ScopeSweep {
+  nextScope: number;
+  active: ScopeRecord[];
+}
+
+function scopesAround(
+  scopes: readonly ScopeRecord[],
+  state: ScopeSweep,
+  start: number,
+  end: number,
+): readonly ScopeRecord[] {
+  while (
+    state.nextScope < scopes.length &&
+    (scopes[state.nextScope]?.startOffset ?? Number.POSITIVE_INFINITY) <= start
+  ) {
+    const scope = scopes[state.nextScope];
+    if (scope !== undefined) state.active.push(scope);
+    state.nextScope += 1;
+  }
+  state.active = state.active.filter((scope) => scope.endOffset >= end);
+  return state.active;
+}
+
+/** Whether `left` is nested more deeply than `right`: a later start, then an earlier end. */
+function innerThan(left: ScopeRecord, right: ScopeRecord): boolean {
+  return left.startOffset > right.startOffset ||
+    (left.startOffset === right.startOffset && left.endOffset < right.endOffset);
+}
+
+const TYPE_SCOPE_KINDS = new Set<StructuralSymbolKind>(["class", "struct", "record", "interface"]);
+// A parameter directly inside one of these belongs to a delegate or to nothing
+// that has a body; its name is not in scope anywhere.
+const NO_PARAMETER_SCOPE_KINDS = new Set<StructuralSymbolKind>(["module", "enum", "interface"]);
+
+interface TypedName {
+  start: number;
+  end: number;
+  name: string;
+  type: string | null;
+  /** Declare in the scope around the declaration's own scope, as for a property. */
+  outer: boolean;
+  parameter: boolean;
+}
+
+/**
+ * The one type each generic parameter is constrained to: `where T : IShape`
+ * lets a call on a `T` be qualified with `IShape`. A parameter constrained to
+ * several types is left out; which of them declares the method is not known.
+ */
+function collectConstraints(byKind: NodesByKind): TypedName[] {
+  const constraints: TypedName[] = [];
+  for (const clause of nodesOf(byKind, CONSTRAINTS_KIND)) {
+    const named = clause.node.children().filter((child) => child.isNamed());
+    const parameter = named[0];
+    if (parameter === undefined || parameter.kind() !== "identifier") continue;
+    const types = named
+      .filter((child) => child.kind() === "type_parameter_constraint")
+      .map((child) => safeField(child, "type"))
+      .filter((type): type is SgNode => type !== null);
+    if (types.length !== 1) continue;
+    constraints.push({
+      start: clause.range.start.index,
+      end: clause.range.end.index,
+      name: parameter.text().replace(/^@/, ""),
+      type: declaredTypeName(types[0] ?? null),
+      outer: false,
+      parameter: false,
+    });
+  }
+  return constraints;
+}
+
+/**
+ * Reads the type each name is declared with: fields, properties, parameters,
+ * locals, loop variables, and names declared in patterns, `out` arguments, and
+ * `catch` clauses. Only what one file says is used; a type declared in another
+ * file is found later, by name, when the reference is resolved.
+ */
+function collectTypedNames(byKind: NodesByKind): TypedName[] {
+  const names: TypedName[] = [];
+  const add = (range: Range, name: string | null, type: string | null, outer = false, parameter = false): void => {
+    if (name === null || name === "_") return;
+    names.push({ start: range.start.index, end: range.end.index, name, type, outer, parameter });
+  };
+  const declarators = (declaration: SgNode): SgNode[] =>
+    declaration.children().filter((child) => child.kind() === "variable_declarator");
+
+  // A field is declared in the type around it, not in its own scope.
+  const fieldDeclarations = new Set<number>();
+  for (const [astKind] of FIELD_KINDS) {
+    for (const field of nodesOf(byKind, astKind)) {
+      const declaration = field.node.children().find(
+        (child) => child.kind() === VARIABLE_DECLARATION_KIND,
+      );
+      if (declaration === undefined) continue;
+      fieldDeclarations.add(declaration.range().start.index);
+      const type = declaredTypeName(safeField(declaration, "type"));
+      for (const declarator of declarators(declaration)) add(field.range, nameField(declarator), type);
+    }
+  }
+  for (const property of nodesOf(byKind, PROPERTY_KIND)) {
+    add(property.range, nameField(property.node), declaredTypeName(safeField(property.node, "type")), true);
+  }
+  for (const declaration of nodesOf(byKind, VARIABLE_DECLARATION_KIND)) {
+    if (fieldDeclarations.has(declaration.range.start.index)) continue;
+    const typeNode = safeField(declaration.node, "type");
+    const type = declaredTypeName(typeNode);
+    const implicit = typeNode?.kind() === "implicit_type";
+    for (const declarator of declarators(declaration.node)) {
+      add(declaration.range, nameField(declarator), type ?? (implicit ? initializerTypeName(declarator) : null));
+    }
+  }
+  const delegates = nodesOf(byKind, DELEGATE_KIND);
+  let delegate = 0;
+  for (const parameter of nodesOf(byKind, PARAMETER_KIND)) {
+    const start = parameter.range.start.index;
+    while (delegate < delegates.length && (delegates[delegate]?.range.end.index ?? 0) < start) delegate += 1;
+    if ((delegates[delegate]?.range.start.index ?? Number.POSITIVE_INFINITY) <= start) continue;
+    add(parameter.range, nameField(parameter.node), declaredTypeName(safeField(parameter.node, "type")), false, true);
+  }
+  // `value => ...`: a name without a type, which hides any other of that name.
+  for (const parameter of nodesOf(byKind, IMPLICIT_PARAMETER_KIND)) {
+    add(parameter.range, parameter.node.text().trim().replace(/^@/, ""), null);
+  }
+  for (const loop of nodesOf(byKind, FOREACH_KIND)) {
+    const variable = safeField(loop.node, "left");
+    if (variable?.kind() !== "identifier") continue;
+    add(loop.range, variable.text().replace(/^@/, ""), declaredTypeName(safeField(loop.node, "type")));
+  }
+  for (const kind of NAMED_TYPE_KINDS) {
+    for (const declaration of nodesOf(byKind, kind)) {
+      const variable = safeField(declaration.node, "name");
+      if (variable?.kind() !== "identifier") continue;
+      add(declaration.range, variable.text().replace(/^@/, ""), declaredTypeName(safeField(declaration.node, "type")));
+    }
+  }
+  return names.sort((left, right) => left.start - right.start || right.end - left.end);
+}
+
+function declaredTypesByScope(
+  scopes: readonly ScopeRecord[],
+  names: readonly TypedName[],
+): Map<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes> {
+  const byScope = new Map<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>();
+  const state: ScopeSweep = { nextScope: 0, active: [] };
+  for (const declared of names) {
+    let scope: ScopeRecord | undefined;
+    for (const candidate of scopesAround(scopes, state, declared.start, declared.end)) {
+      if (
+        declared.outer &&
+        candidate.startOffset === declared.start &&
+        candidate.endOffset === declared.end
+      ) {
+        continue;
+      }
+      if (scope === undefined || innerThan(candidate, scope)) scope = candidate;
+    }
+    if (declared.parameter && (scope === undefined || NO_PARAMETER_SCOPE_KINDS.has(scope.symbol.kind))) {
+      continue;
+    }
+    const key = scope ?? FILE_SCOPE;
+    let types = byScope.get(key);
+    if (types === undefined) {
+      types = new Map();
+      byScope.set(key, types);
+    }
+    // One scope may declare a name twice, in two blocks that do not overlap.
+    // Which one a use means is not followed, so the type counts only when
+    // every declaration of the name agrees on it.
+    const known = types.get(declared.name);
+    types.set(declared.name, known === undefined || known === declared.type ? declared.type : null);
+  }
+  return byScope;
+}
+
+/**
+ * The declared type of the value a call is made on, looked up from the
+ * innermost scope around the call outward, or null when it is not declared in
+ * this file or its type cannot be told.
+ */
+function receiverType(
+  receiver: Receiver,
+  around: readonly ScopeRecord[],
+  byScope: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
+  constraints: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
+): string | null {
+  const chain = [...around].sort((left, right) => (innerThan(left, right) ? -1 : 1));
+  let declared: string | null | undefined;
+  for (const scope of chain) {
+    if (receiver.member && !TYPE_SCOPE_KINDS.has(scope.symbol.kind)) continue;
+    const types = byScope.get(scope);
+    if (types?.has(receiver.name)) {
+      declared = types.get(receiver.name) ?? null;
+      break;
+    }
+  }
+  if (declared === undefined && !receiver.member) declared = byScope.get(FILE_SCOPE)?.get(receiver.name);
+  if (declared === undefined || declared === null) return null;
+  // A value of a generic parameter is called through the parameter's constraint.
+  for (const scope of chain) {
+    const constrained = constraints.get(scope)?.get(declared);
+    if (constrained !== undefined) return constrained ?? declared;
+  }
+  return declared;
 }
 
 function collectReferences(byKind: NodesByKind): ReferenceCandidate[] {
@@ -413,34 +730,11 @@ function collectReferences(byKind: NodesByKind): ReferenceCandidate[] {
   return references.sort((left, right) => left.range.start.index - right.range.start.index);
 }
 
-function ownerFor(
-  candidate: ReferenceCandidate,
-  fileSymbol: StructuralSymbol,
-  scopes: ScopeRecord[],
-  state: { nextScope: number; active: ScopeRecord[] },
-): StructuralSymbol {
-  const start = candidate.range.start.index;
-  const end = candidate.range.end.index;
-  while (
-    state.nextScope < scopes.length &&
-    (scopes[state.nextScope]?.startOffset ?? Number.POSITIVE_INFINITY) <= start
-  ) {
-    const scope = scopes[state.nextScope];
-    if (scope !== undefined) state.active.push(scope);
-    state.nextScope += 1;
-  }
-  state.active = state.active.filter((scope) => scope.endOffset >= end);
-  // The innermost open scope: latest start, then earliest end, first one on a tie.
+/** The innermost of the scopes around a reference; the first one on a tie. */
+function ownerFor(around: readonly ScopeRecord[], fileSymbol: StructuralSymbol): StructuralSymbol {
   let owner: ScopeRecord | undefined;
-  for (const scope of state.active) {
-    if (scope.startOffset > start) continue;
-    if (
-      owner === undefined ||
-      scope.startOffset > owner.startOffset ||
-      (scope.startOffset === owner.startOffset && scope.endOffset < owner.endOffset)
-    ) {
-      owner = scope;
-    }
+  for (const scope of around) {
+    if (owner === undefined || innerThan(scope, owner)) owner = scope;
   }
   return owner?.symbol ?? fileSymbol;
 }
@@ -491,9 +785,11 @@ function buildReferences(
   fileSymbol: StructuralSymbol,
   scopes: ScopeRecord[],
   candidates: ReferenceCandidate[],
+  declaredTypes: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
+  constraints: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
 ): StructuralReference[] {
   const references: StructuralReference[] = [];
-  const state = { nextScope: 0, active: [] as ScopeRecord[] };
+  const state: ScopeSweep = { nextScope: 0, active: [] };
   const referenceCounts = new Map<string, number>();
   const ordinal = (
     ownerSymbolId: string,
@@ -506,17 +802,28 @@ function buildReferences(
     return value;
   };
   for (const candidate of candidates) {
-    const owner = ownerFor(candidate, fileSymbol, scopes, state);
+    const around = scopesAround(
+      scopes,
+      state,
+      candidate.range.start.index,
+      candidate.range.end.index,
+    );
+    const owner = ownerFor(around, fileSymbol);
     if (candidate.kind === "invocation") {
       const target = invocationTarget(candidate.node);
       if (target === null) continue;
+      // A call on a value whose declaration names its type is qualified with
+      // that type, so it resolves like a call written on the type itself.
+      const type = target.receiver === null
+        ? null
+        : receiverType(target.receiver, around, declaredTypes, constraints);
       references.push(referenceRecord(
         path,
         owner.id,
         candidate.range,
         "call",
         target.name,
-        target.qualifier,
+        type === null ? target.qualifier : `${type}.${target.name}`,
         argumentCountOf(candidate.node),
         ordinal(owner.id, "call", target.name),
       ));
@@ -634,6 +941,8 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         fileSymbol,
         built.scopes,
         collectReferences(byKind),
+        declaredTypesByScope(built.scopes, collectTypedNames(byKind)),
+        declaredTypesByScope(built.scopes, collectConstraints(byKind)),
       ),
       diagnostics: parseDiagnostics(input.path, input.source, nodesOf(byKind, ERROR_KIND)),
     };

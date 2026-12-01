@@ -71,10 +71,12 @@ namespace Game.Core
           ownerSymbolId: serviceField?.id,
         }),
         expect.objectContaining({ kind: "call", targetName: "Helper", ownerSymbolId: run?.id }),
+        // `service` is a field declared as `Service`, so the call is qualified
+        // with the type and not with the name of the field.
         expect.objectContaining({
           kind: "call",
           targetName: "Execute",
-          targetQualifier: "service.Execute",
+          targetQualifier: "Service.Execute",
           ownerSymbolId: run?.id,
         }),
         expect.objectContaining({ kind: "construct", targetName: "Item", ownerSymbolId: run?.id }),

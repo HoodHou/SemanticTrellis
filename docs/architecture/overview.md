@@ -33,14 +33,21 @@ The structural index stores one disposable contribution per supported source
 file. A contribution contains symbols, unresolved references, non-fatal parser
 diagnostics, the source hash, and the exact extractor identity. TypeScript and
 JavaScript use the TypeScript Compiler API adapter. C# uses the ast-grep Node API
-with its prebuilt Tree-sitter C# grammar. Python uses the same runtime with a
-prebuilt Tree-sitter Python grammar and represents dynamically ambiguous calls
-as conservative `invoke` references. Lua uses a prebuilt Tree-sitter Lua grammar
+with its prebuilt Tree-sitter C# grammar; a call on a local, parameter, field,
+or property is qualified with the type that name is declared with in the same
+file, so it resolves like a call written on the type. Python uses the same
+runtime with a prebuilt Tree-sitter Python grammar and represents dynamically
+ambiguous calls as conservative `invoke` references. Lua uses a prebuilt
+Tree-sitter Lua grammar
 and models module tables, callbacks, `require` imports, and dynamic invocation in
 the same contribution format. Markdown contributes heading, table, and relative
 link facts. `.strellis.json` projections contribute sheet, field, and row-id
 facts. Code literals that uniquely name those facts become `references` edges.
 Other languages plug into the same registry.
+
+A reference resolves by name to a declaration of its own language. Lua is the
+one exception: inside a C# host it reaches C# declarations through the host's
+binding layer.
 
 ### Artifact projections
 

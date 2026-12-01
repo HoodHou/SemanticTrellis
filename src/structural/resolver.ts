@@ -57,7 +57,38 @@ function add(map: Map<string, StructuralSymbol[]>, key: string, symbol: Structur
   map.set(key, values);
 }
 
+const SCRIPT_EXTENSIONS = new Set(["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]);
+const languageFamilies = new Map<string, string>();
+
+/** The language a path is written in; TypeScript and JavaScript are one. */
+function languageFamily(path: string): string {
+  let family = languageFamilies.get(path);
+  if (family === undefined) {
+    const extension = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+    family = SCRIPT_EXTENSIONS.has(extension) ? "script" : extension === "pyi" ? "py" : extension;
+    // Paths repeat for every reference of a file; a small bound keeps the
+    // memory of a long-running process flat.
+    if (languageFamilies.size >= 4_096) languageFamilies.clear();
+    languageFamilies.set(path, family);
+  }
+  return family;
+}
+
+/**
+ * Whether code in one file can name a declaration in another. A name is
+ * shared within one language. Lua that runs inside a C# host also reaches C#
+ * declarations by name, through the binding layer of the host; nothing
+ * reaches the other way by name. Without this rule a C# call on a `List`
+ * resolves to a Lua module that happens to be called `List`.
+ */
+function nameReaches(fromPath: string, toPath: string): boolean {
+  const from = languageFamily(fromPath);
+  const to = languageFamily(toPath);
+  return from === to || (from === "lua" && to === "cs");
+}
+
 function validTarget(reference: StructuralReference, symbol: StructuralSymbol): boolean {
+  if (!nameReaches(reference.path, symbol.path)) return false;
   switch (reference.kind) {
     case "call":
       return CALL_TARGET_KINDS.has(symbol.kind);
