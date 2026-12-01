@@ -140,6 +140,18 @@ function acceptsArguments(reference: StructuralReference, symbol: StructuralSymb
     (symbol.callArity.max === null || reference.argumentCount <= symbol.callArity.max);
 }
 
+/**
+ * Whether a call that passes fewer arguments than the declaration has
+ * parameters may still mean it. Lua fills a parameter that gets no argument
+ * with nil, and optional trailing parameters are written exactly so.
+ */
+function acceptsFewerArguments(reference: StructuralReference, symbol: StructuralSymbol): boolean {
+  return languageFamily(symbol.path) === "lua" &&
+    reference.argumentCount !== null &&
+    symbol.callArity !== null &&
+    reference.argumentCount < symbol.callArity.min;
+}
+
 interface Selection {
   target: StructuralSymbol | null;
   ambiguous: boolean;
@@ -148,10 +160,23 @@ interface Selection {
 function selectUnique(
   reference: StructuralReference,
   values: readonly StructuralSymbol[],
+  fewerArguments = true,
 ): Selection {
-  const allowed = values.filter(
-    (symbol) => validTarget(reference, symbol) && acceptsArguments(reference, symbol),
+  const takes = values.filter(
+    (symbol) =>
+      validTarget(reference, symbol) &&
+      (acceptsArguments(reference, symbol) ||
+        (fewerArguments && acceptsFewerArguments(reference, symbol))),
   );
+  // A declaration in the caller's own language is the nearer one. Lua reaches
+  // the host by name only for a name that no Lua declaration answers.
+  const family = languageFamily(reference.path);
+  const own = takes.filter((symbol) => languageFamily(symbol.path) === family);
+  const pool = own.length > 0 ? own : takes;
+  // A declaration that takes exactly these arguments is chosen before one
+  // that would have some of its parameters left out.
+  const exact = pool.filter((symbol) => acceptsArguments(reference, symbol));
+  const allowed = exact.length > 0 ? exact : pool;
   if (allowed.length > 1 && allowed.every((symbol) => symbol.partial)) {
     const identities = new Set(
       allowed.map((symbol) => `${symbol.kind}:${symbol.qualifiedName}`),
@@ -310,6 +335,19 @@ function resolveImport(
   return null;
 }
 
+const SELF_CHAIN = /^(?:this|base|self|cls)\.[^.]+\./;
+
+/**
+ * Whether the call is made on a member of the enclosing declaration, as in
+ * `self.view.run()`. Its receiver is whatever `view` holds. The declarations
+ * around the call say nothing about that, and a method of the same name next
+ * to the call is not the one that is called.
+ */
+function callsThroughMember(reference: StructuralReference): boolean {
+  const qualifier = qualifierName(reference.targetQualifier);
+  return qualifier !== null && SELF_CHAIN.test(qualifier);
+}
+
 function hasUnknownReceiver(reference: StructuralReference): boolean {
   const qualifier = qualifierName(reference.targetQualifier);
   const explicitlyScoped = qualifier?.startsWith("this.") === true ||
@@ -356,13 +394,21 @@ function resolveReference(
     ambiguous ||= localExact.ambiguous || exact.ambiguous || suffix.ambiguous;
   }
   const unknownReceiver = hasUnknownReceiver(reference);
-  if (reference.kind !== "references" && target === null && !unknownReceiver) {
+  const throughMember = callsThroughMember(reference);
+  if (reference.kind !== "references" && target === null && !unknownReceiver && !throughMember) {
     const scoped = scopedTarget(reference, lookup);
     target = scoped.target;
     ambiguous ||= scoped.ambiguous;
   }
   if (reference.kind !== "references" && target === null && !unknownReceiver) {
-    const named = selectUnique(reference, lookup.symbolsByName(reference.targetName));
+    // A call through a member is matched by name as before, and only by a
+    // declaration that takes exactly its arguments: nothing else is known
+    // about its receiver.
+    const named = selectUnique(
+      reference,
+      lookup.symbolsByName(reference.targetName),
+      !throughMember,
+    );
     target = named.target;
     ambiguous ||= named.ambiguous;
   }
@@ -427,10 +473,12 @@ export function resolutionLookupKeys(
       qualifiedSuffixes.add(qualifier);
     }
     if (hasUnknownReceiver(reference)) continue;
-    visitScopedQualifiedNames(reference, lookup, (qualifiedName) => {
-      qualifiedNames.add(qualifiedName);
-      return false;
-    });
+    if (!callsThroughMember(reference)) {
+      visitScopedQualifiedNames(reference, lookup, (qualifiedName) => {
+        qualifiedNames.add(qualifiedName);
+        return false;
+      });
+    }
     names.add(reference.targetName);
   }
   return { names, qualifiedNames, qualifiedSuffixes };

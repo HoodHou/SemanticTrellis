@@ -55,7 +55,7 @@ import {
   type CatalogChange,
   type CrossLayerCatalog,
 } from "../structural/cross-layer.js";
-import { EXTRACTOR_FINGERPRINT, pathMayHaveStructure } from "../structural/freshness.js";
+import { INDEX_FINGERPRINT, pathMayHaveStructure } from "../structural/freshness.js";
 import { resolutionLookupKeys, resolveFileReferences } from "../structural/resolver.js";
 import { sourceTermsOf } from "../structural/source-evidence.js";
 
@@ -567,7 +567,7 @@ async function probeStaleness(
   exact = false,
 ): Promise<StalenessProbe> {
   const header = reader.header();
-  if (!header.complete || header.extractorFingerprint !== EXTRACTOR_FINGERPRINT) {
+  if (!header.complete || header.extractorFingerprint !== INDEX_FINGERPRINT) {
     freshTrees.delete(root);
     return { stale: true };
   }
@@ -1054,6 +1054,12 @@ async function refreshStructuralIndex(
     const previous = store.header();
     // An empty index resolves every file, so definition changes need no tracking.
     const trackDefinitions = store.fileCount() > 0;
+    // The rules of resolution changed, or an adapter did. A file that is
+    // parsed again is resolved anyway; every other file may now resolve to
+    // other targets although nothing it references changed.
+    if (trackDefinitions && previous.extractorFingerprint !== INDEX_FINGERPRINT) {
+      store.markAllForResolution();
+    }
     const snapshotFiles = new Map((snapshot?.files ?? []).map((file) => [file.path, file]));
     const forceHash = await pathsToHash(absoluteRoot, previous.repositoryRevision, repositoryState);
     const scan = await scanRepositoryDetailed(absoluteRoot, config.source, {
@@ -1196,7 +1202,7 @@ async function refreshStructuralIndex(
       repositoryRevision: repositoryState?.revision ?? null,
       untrackedPaths: (repositoryState?.untrackedPaths ?? [])
         .filter((path) => store.file(path) !== null),
-      extractorFingerprint: EXTRACTOR_FINGERPRINT,
+      extractorFingerprint: INDEX_FINGERPRINT,
       sourceTreeStamp: scan.tree?.digest ?? null,
     };
     if (!sameHeader(store.header(), header)) {
