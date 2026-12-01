@@ -74,6 +74,41 @@ const INSTRUCTIONS = [
   "Unsupported artifact projection rule: Never ignore a relevant unsupported artifact or decode it as text. After approval, bind a .strellis.json or .strellis.md sidecar, call projection_validate, then projection_register. Never write a projection directly.",
 ].join(" ");
 
+const QUERY_INSTRUCTIONS =
+  "One fixed repository, read-only. Use ask to discover, and grep or trace for an exact lookup.";
+
+/** The tools an agent needs to read a repository; none of them writes. */
+export const QUERY_TOOLS: readonly string[] = [
+  "semantic_trellis_ask",
+  "semantic_trellis_trace",
+  "semantic_trellis_grep",
+  "semantic_trellis_file_symbols",
+  "semantic_trellis_symbol_search",
+  "semantic_trellis_graph",
+];
+
+export type McpServerMode = "full" | "query";
+
+export interface McpServerOptions {
+  /**
+   * `full`, the default, registers every tool and returns each result as text
+   * and as structured content. `query` registers only the read tools,
+   * declares no output schema, and returns each result once, as text: an
+   * agent that only reads then pays for six tools instead of all of them and
+   * for one copy of each result instead of two.
+   */
+  mode?: McpServerMode | undefined;
+}
+
+type ToolResult = Awaited<ReturnType<typeof safe>>;
+
+/** The same result without its structured copy. */
+function textOnly(result: ToolResult) {
+  return "isError" in result && result.isError === true
+    ? { content: result.content, isError: true as const }
+    : { content: result.content };
+}
+
 function success<T extends Record<string, unknown>>(value: T) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(value) }],
@@ -113,18 +148,41 @@ async function safeText(action: () => Promise<unknown>) {
   }
 }
 
-export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServer {
+export function createSemanticTrellisMcpServer(
+  repositoryRoot: string,
+  options: McpServerOptions = {},
+): McpServer {
   const root = resolve(repositoryRoot);
+  const query = options.mode === "query";
   const server = new McpServer(
     {
       name: "semantic-trellis",
       version: VERSION,
       websiteUrl: "https://github.com/HoodHou/SemanticTrellis",
     },
-    { instructions: INSTRUCTIONS },
+    { instructions: query ? QUERY_INSTRUCTIONS : INSTRUCTIONS },
   );
 
-  server.registerTool(
+  // Every tool is declared once below. In query mode the tools outside the
+  // read set are not registered, and a registered tool loses its output
+  // schema together with the structured copy of its result: the protocol
+  // requires structured content of a tool that declares a schema.
+  const registerTool = ((
+    name: string,
+    config: Record<string, unknown>,
+    handler: (...parameters: never[]) => Promise<ToolResult>,
+  ) => {
+    if (!query) return server.registerTool(name, config as never, handler as never);
+    if (!QUERY_TOOLS.includes(name)) return undefined;
+    const { outputSchema: _outputSchema, ...declared } = config;
+    return server.registerTool(
+      name,
+      declared as never,
+      (async (...parameters: never[]) => textOnly(await handler(...parameters))) as never,
+    );
+  }) as typeof server.registerTool;
+
+  registerTool(
     "semantic_trellis_bootstrap_preview",
     {
       title: "Preview AI Bootstrap Disclosure",
@@ -141,7 +199,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
     async () => safe(async () => ({ ...(await previewAgentBootstrap(root)) })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_bootstrap_start",
     {
       title: "Start or Resume Full AI Bootstrap",
@@ -170,7 +228,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_unsupported_list",
     {
       title: "List Unsupported Repository Artifacts",
@@ -194,7 +252,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_projection_status",
     {
       title: "Read Artifact Projection Status",
@@ -218,7 +276,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_projection_validate",
     {
       title: "Validate Artifact Projection",
@@ -241,7 +299,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_projection_register",
     {
       title: "Register Validated Artifact Projection",
@@ -271,7 +329,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_bootstrap_status",
     {
       title: "Read AI Bootstrap Status",
@@ -288,7 +346,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
     async () => safe(async () => ({ ...(await getAgentBootstrapStatus(root)) })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_bootstrap_next_batch",
     {
       title: "Read Next Source Review Batch",
@@ -308,7 +366,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       safeText(() => getNextBootstrapSourceBatch(root, maxCharacters, maxUnits)),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_bootstrap_submit_chunk_summaries",
     {
       title: "Submit AI Chunk Summaries",
@@ -332,7 +390,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_bootstrap_next_rollups",
     {
       title: "Read Next File Rollup Batch",
@@ -348,7 +406,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
     async ({ limit }) => safeText(() => getNextBootstrapRollups(root, limit)),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_bootstrap_submit_file_summaries",
     {
       title: "Submit AI File Summaries",
@@ -372,7 +430,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_bootstrap_context",
     {
       title: "Read AI Curation Context",
@@ -391,7 +449,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
     async ({ offset, limit }) => safeText(() => getBootstrapCurationContext(root, offset, limit)),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_bootstrap_complete",
     {
       title: "Complete AI Bootstrap",
@@ -413,7 +471,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       safe(async () => ({ ...(await finishAgentBootstrap(root, sessionId, graphDigest)) })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_status",
     {
       title: "SemanticTrellis Status",
@@ -430,7 +488,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
     async () => safe(async () => ({ ...(await projectStatus(root)) })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_graph",
     {
       title: "Read Curated Graph",
@@ -454,7 +512,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_search",
     {
       title: "Search Curated Graph",
@@ -475,7 +533,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       safe(async () => ({ query, hits: searchGraph(await loadGraph(root), query, limit) })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_review_queue",
     {
       title: "Read Review Queue",
@@ -509,7 +567,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       }),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_review_context",
     {
       title: "Read Incremental Review Context",
@@ -533,7 +591,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_audit",
     {
       title: "Audit Curated Graph",
@@ -566,7 +624,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       }),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_sync",
     {
       title: "Sync Repository Delta",
@@ -584,7 +642,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
     async () => safe(async () => ({ ...(await syncProject(root)) })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_structure",
     {
       title: "Refresh Structural Contributions",
@@ -602,7 +660,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
     async () => safe(async () => ({ ...(await buildStructuralIndex(root)).metrics })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_grep",
     {
       title: "Symbol-Aware Structural Grep",
@@ -656,7 +714,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       )),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_file_symbols",
     {
       title: "Read File Symbols",
@@ -684,7 +742,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       )),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_trace",
     {
       title: "Trace Structural References",
@@ -714,7 +772,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       )),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_symbol_search",
     {
       title: "Search Structural Symbols",
@@ -745,7 +803,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       )),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_ask",
     {
       title: "Ask About Repository Code",
@@ -780,7 +838,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       )),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_validate_patch",
     {
       title: "Validate Curation Patch",
@@ -798,7 +856,7 @@ export function createSemanticTrellisMcpServer(repositoryRoot: string): McpServe
       safe(async () => ({ ...(await validateCurationPatch(root, asGraphPatch(patch))) })),
   );
 
-  server.registerTool(
+  registerTool(
     "semantic_trellis_apply_patch",
     {
       title: "Apply Validated Curation Patch",

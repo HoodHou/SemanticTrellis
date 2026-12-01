@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.2 - 2026-12-01
+
+### Added
+
+- `strellis-mcp <repository> --mode query` and `strellis mcp --mode query`
+  start the MCP server for an agent that only reads. It registers the six read
+  tools, declares no output schema, and returns each result once, as text. The
+  tool list shrinks from 69,997 to 4,161 characters. The environment variable
+  `SEMANTIC_TRELLIS_MCP_MODE` sets the same mode. The default is unchanged.
+- The server entry points reject an option or a mode they do not know instead
+  of ignoring it.
+
 ## 0.12.1 - 2026-12-01
 
 ### Fixed

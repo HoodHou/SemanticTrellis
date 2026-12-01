@@ -96,7 +96,7 @@ strellis symbols <file> [repository] --include-body
 strellis trace <symbol> [repository] --direction incoming --depth 2 --include-body
 strellis search-symbols <query> [repository]
 strellis ask <query> [repository] --in src
-strellis mcp [repository]
+strellis mcp [repository] [--mode query]
 ```
 
 The `curate` command consumes an explicit JSON patch. This is the first durable
@@ -121,6 +121,12 @@ node dist/mcp/stdio.js /path/to/repository
 The server exposes curated graph search, graph neighborhoods, status, audit,
 review queue access, incremental sync, and guarded curation. Canonical writes
 require a validation token tied to the exact patch and current graph state.
+
+An agent that only reads the repository can start the server with
+`--mode query`. It then offers the six read tools, declares no output schema,
+and returns each result once, as text, which makes the tool list about
+seventeen times smaller and halves every result for a host that forwards both
+copies to its model.
 
 The disposable structural layer uses the TypeScript Compiler API for TypeScript
 and JavaScript and the ast-grep Node API with a prebuilt Tree-sitter grammar for
