@@ -87,8 +87,36 @@ function nameReaches(fromPath: string, toPath: string): boolean {
   return from === to || (from === "lua" && to === "cs");
 }
 
+const LANGUAGE_MARK = "::";
+
+/**
+ * A qualifier may say in which language its target is declared, as in
+ * `cs::Game.Host.Api.Request`. An adapter writes it for a call it knows to go
+ * into another language; the target is then looked for there and nowhere
+ * else, however the name reads in the language of the caller.
+ */
+function qualifierLanguage(qualifier: string | null): string | null {
+  if (qualifier === null) return null;
+  const mark = qualifier.indexOf(LANGUAGE_MARK);
+  return mark > 0 ? qualifier.slice(0, mark) : null;
+}
+
+/** The qualifier without the language it may name. */
+function qualifierName(qualifier: string | null): string | null {
+  if (qualifier === null) return null;
+  const mark = qualifier.indexOf(LANGUAGE_MARK);
+  return mark > 0 ? qualifier.slice(mark + LANGUAGE_MARK.length) : qualifier;
+}
+
 function validTarget(reference: StructuralReference, symbol: StructuralSymbol): boolean {
-  if (!nameReaches(reference.path, symbol.path)) return false;
+  const language = qualifierLanguage(reference.targetQualifier);
+  if (
+    language === null
+      ? !nameReaches(reference.path, symbol.path)
+      : languageFamily(symbol.path) !== language
+  ) {
+    return false;
+  }
   switch (reference.kind) {
     case "call":
       return CALL_TARGET_KINDS.has(symbol.kind);
@@ -283,7 +311,7 @@ function resolveImport(
 }
 
 function hasUnknownReceiver(reference: StructuralReference): boolean {
-  const qualifier = reference.targetQualifier;
+  const qualifier = qualifierName(reference.targetQualifier);
   const explicitlyScoped = qualifier?.startsWith("this.") === true ||
     qualifier?.startsWith("base.") === true ||
     qualifier?.startsWith("self.") === true ||
@@ -313,15 +341,16 @@ function resolveReference(
   } else if (reference.kind === "import") {
     target = resolveImport(reference, lookup);
   }
-  if (reference.kind !== "references" && target === null && reference.targetQualifier !== null) {
-    const qualifiedCandidates = lookup.symbolsByQualifiedName(reference.targetQualifier);
+  const qualifier = qualifierName(reference.targetQualifier);
+  if (reference.kind !== "references" && target === null && qualifier !== null) {
+    const qualifiedCandidates = lookup.symbolsByQualifiedName(qualifier);
     const localExact = selectUnique(
       reference,
       qualifiedCandidates.filter((symbol) => symbol.path === reference.path),
     );
     const exact = selectUnique(reference, qualifiedCandidates);
     const suffix = localExact.target === null && exact.target === null
-      ? selectUnique(reference, lookup.symbolsByQualifiedSuffix(reference.targetQualifier))
+      ? selectUnique(reference, lookup.symbolsByQualifiedSuffix(qualifier))
       : { target: null, ambiguous: false };
     target = localExact.target ?? exact.target ?? suffix.target;
     ambiguous ||= localExact.ambiguous || exact.ambiguous || suffix.ambiguous;
@@ -392,9 +421,10 @@ export function resolutionLookupKeys(
       qualifiedNames.add(raw);
       continue;
     }
-    if (reference.targetQualifier !== null) {
-      qualifiedNames.add(reference.targetQualifier);
-      qualifiedSuffixes.add(reference.targetQualifier);
+    const qualifier = qualifierName(reference.targetQualifier);
+    if (qualifier !== null) {
+      qualifiedNames.add(qualifier);
+      qualifiedSuffixes.add(qualifier);
     }
     if (hasUnknownReceiver(reference)) continue;
     visitScopedQualifiedNames(reference, lookup, (qualifiedName) => {
