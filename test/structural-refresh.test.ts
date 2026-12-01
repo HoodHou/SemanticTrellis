@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const calls = vi.hoisted(() => ({
   gitState: 0,
   forceHash: [] as unknown[],
+  include: [] as unknown[],
   literalPaths: [] as string[],
 }));
 
@@ -26,6 +27,7 @@ vi.mock("../src/infrastructure/repository-scanner.js", async (importOriginal) =>
   const original = await importOriginal<typeof import("../src/infrastructure/repository-scanner.js")>();
   const scanRepositoryDetailed: typeof original.scanRepositoryDetailed = (root, policy, options = {}) => {
     calls.forceHash.push(options.forceHash);
+    calls.include.push(options.include);
     return original.scanRepositoryDetailed(root, policy, options);
   };
   return { ...original, scanRepositoryDetailed };
@@ -116,6 +118,29 @@ describe("structural refresh", () => {
     expect(result.totalHits).toBeGreaterThan(0);
     // The probe that found the new file passes its Git state on to the build.
     expect(calls.gitState).toBe(1);
+  });
+
+  it("scans only the files a language adapter reads", async () => {
+    const root = await repository({
+      ...CODE,
+      "docs/guide.md": "# Guide\n",
+      "data/settings.json": '{ "value": 1 }\n',
+      "data/pipeline.yaml": "steps: []\n",
+      "native/driver.c": "int main(void) { return 0; }\n",
+    });
+
+    calls.include.length = 0;
+    const built = await buildStructuralIndex(root);
+
+    // Seven files match the source policy; four of them have an adapter.
+    expect(built.metrics).toMatchObject({ filesDiscovered: 4, filesSupported: 4, parsedFiles: 4 });
+    const include = calls.include.at(-1) as (path: string) => boolean;
+    expect(include("src/main.ts")).toBe(true);
+    expect(include("docs/guide.md")).toBe(true);
+    expect(include("data/table.strellis.json")).toBe(true);
+    expect(include("data/settings.json")).toBe(false);
+    expect(include("data/pipeline.yaml")).toBe(false);
+    expect(include("native/driver.c")).toBe(false);
   });
 
   it("hashes only the paths that differ after another commit", async () => {

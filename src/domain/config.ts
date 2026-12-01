@@ -35,6 +35,8 @@ const DEFAULT_EXTENSIONS = [
 
 const DEFAULT_EXCLUDED_DIRECTORIES = [
   ".git",
+  ".hg",
+  ".svn",
   ".claude",
   ".codex",
   ".semantic-trellis",

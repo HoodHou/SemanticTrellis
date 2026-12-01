@@ -67,7 +67,9 @@ replace the lookup maps that earlier versions kept in memory.
 The header stores repository revision and untracked state, the extractor
 fingerprint, metric totals, and whether the last build completed. Each file
 row stores its resolution metrics. An unchanged file reuses its rows without
-parsing, and a changed file replaces only its own rows. A clean Git tree whose
+parsing, and a changed file replaces only its own rows. A build commits the
+rows of up to 64 parsed files in one transaction, and likewise the resolved
+targets of up to 64 files. A clean Git tree whose
 revision matches the index skips the repository scan. Repeated reads compare
 indexed file and directory timestamps and skip Git status when that stamp is
 unchanged. A missing or different extractor fingerprint forces one rebuild.
