@@ -16,8 +16,8 @@
   process as well, and a requested refresh skipped its scan. In a tree of at
   most 768 directories the next read finds the file. In a larger tree it is
   found about one walk of the tree later when it is created near indexed
-  files and at most ten walks later otherwise: 4.4 s and 24 s on a generated
-  tree of 41,802 directories, 0.8 s and 1.9 s at 3,302 directories.
+  files and at most ten walks later otherwise: 5.1 s and 28 s on a generated
+  tree of 41,802 directories, 1.1 s and 2.0 s at 3,302 directories.
 
 ### Changed
 
@@ -29,20 +29,20 @@
 - With Git, a tree of more than 768 directories is not stamped, because
   reading it costs as much as Git status or more; every read of such a tree
   asks Git. A warm read costs more: on generated repositories it went from 10
-  to 11 ms at 160 files in 57 directories, from 85 to 100 ms at 1,800 files
-  in 761 directories, and from 170 to 200 ms at 4,000 files in 3,302
+  to 12 ms at 160 files in 57 directories, from 86 to 104 ms at 1,800 files
+  in 761 directories, and from 158 to 205 ms at 4,000 files in 3,302
   directories.
 - Without Git, a scan stamps the tree it walks and the index header stores
   the stamp. The header row is optional and the structural schema stays
   version 11; an existing index is scanned once to record it.
 - Without Git, a read of an unchanged tree starts no Git process and opens
   the index once instead of three times, and a refresh no longer asks Git for
-  a repository state. A warm read went from 36 to 11 ms at 57 directories,
-  from 96 to 94 ms at 761, from 172 to 131 ms at 3,302, and from 179 to
-  143 ms at 41,802.
+  a repository state. A warm read went from 39 to 11 ms at 57 directories,
+  from 96 to 93 ms at 761, from 171 to 133 ms at 3,302, and from 191 to
+  148 ms at 41,802.
 - Without Git, a tree of more than 768 directories is walked at most once in
   ten times the duration of a walk, and the first read of a process walks it:
-  0.2 s at 3,302 directories and 1.9 s at 41,802. See ADR 0028.
+  0.2 s at 3,302 directories and 2.4 s at 41,802. See ADR 0028.
 - Without Git, the read that builds the index reports the files it parsed,
   as it already did with Git. Before, its build metrics said that nothing was
   parsed, so the MCP read tools left out `refreshed` for that read.

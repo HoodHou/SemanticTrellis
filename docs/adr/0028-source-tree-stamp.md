@@ -46,27 +46,28 @@ would enter, not only for the indexed ones. `benchmarks/freshness-probe.mjs`
 measures that on generated repositories where between one fortieth and four
 fifths of the directories hold C# files and every ten directories share a
 parent that holds only subdirectories. Times are in milliseconds: the median
-of 15 runs, then the median of two to four rounds, on Windows with Node.js
-24.13.0 and Git 2.53.0 while other processes loaded the CPU. The tree of
-41,802 directories has no Git and was measured in one round. The comparison
-is with 0.11.2; 0.12.0 did not change the probe.
+of 15 runs, then the median of two rounds, on Windows with Node.js 24.13.0
+and Git 2.53.0 while other processes loaded the CPU. The tree of 41,802
+directories has no Git and was measured in one round. The comparison is with
+0.12.0.
 
-| Indexed files | Directories | Git status | Stat indexed files | Stat indexed directories (0.11.2) | Plus their ancestors | Stat every directory | Read every directory |
+| Indexed files | Directories | Git status | Stat indexed files | Stat indexed directories (0.12.0) | Plus their ancestors | Stat every directory | Read every directory |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 160 | 57 | 31 | 5.3 | 2.0 | 2.3 | 2.4 | 3.2 |
-| 1,800 | 761 | 40 | 58 | 19 | 23 | 31 | 35 |
-| 2,000 | 827 | 40 | 64 | 22 | 26 | 33 | 38 |
-| 4,000 | 3,302 | 63 | 125 | 30 | 47 | 134 | 151 |
-| 4,000 | 41,802 | no Git | 130 | not measured | not measured | 2,029 | 1,904 |
+| 160 | 57 | 29 | 5.1 | 1.9 | 2.3 | 2.3 | 3.2 |
+| 1,800 | 761 | 40 | 58 | 20 | 24 | 31 | 35 |
+| 2,000 | 827 | 40 | 63 | 21 | 25 | 32 | 38 |
+| 4,000 | 3,302 | 63 | 122 | 29 | 45 | 132 | 148 |
+| 4,000 | 41,802 | no Git | 139 | not measured | not measured | 2,119 | 2,378 |
 
-- Statting one directory costs about 40 microseconds and reading one 46 to
-  56. Neither is reliably the cheaper one: in other runs on the same machine
-  a stat cost between 18 and 57 microseconds.
-- Git status costs 31 to 63 ms, about 30 of it fixed. By interpolation, from
-  roughly 850 directories up it answers for the whole tree in less time than
+- Statting one directory costs 40 to 50 microseconds and reading one 45 to
+  57. Neither is reliably the cheaper one: in other runs on the same machine
+  a stat cost between 18 and 57 microseconds, and the tree of 41,802
+  directories was read in 1.9 s in an earlier round.
+- Git status costs 29 to 63 ms, about 30 of it fixed. By interpolation, from
+  roughly 800 directories up it answers for the whole tree in less time than
   reading every directory takes.
 - Without Git nothing answers for the whole tree. A Git status that fails
-  still costs 24 ms.
+  still costs 25 ms.
 - Statting the ancestors of indexed directories is cheap, but it closes only
   the first of the three cases.
 
@@ -133,7 +134,7 @@ is with 0.11.2; 0.12.0 did not change the probe.
 
 With Git:
 
-- Stamp the ancestors of indexed directories as well. It adds 0.3 to 17 ms
+- Stamp the ancestors of indexed directories as well. It adds 0.4 to 16 ms
   and keeps the index-driven design, but a source file created in a directory
   of other files, or in an empty directory, is still missed.
 - Stat every directory and compare modification times. The list of
@@ -141,17 +142,17 @@ With Git:
   anyway and would stay in memory, growing with the tree. It costs about the
   same per directory as reading it.
 - Stamp every directory without a limit. At 3,302 directories the stamp alone
-  costs 151 ms on every read, against 63 ms for Git status.
+  costs 148 ms on every read, against 63 ms for Git status.
 - Drop the stamp and always ask Git. This is what a large tree now does. A
-  small repository would pay for it on every read: about 42 ms instead of
-  11 ms at 160 files.
+  small repository would pay for it on every read: about 43 ms instead of
+  12 ms at 160 files.
 - Watch the tree for changes. A watcher holds directory handles for the life
   of the process, which ADR 0024 avoids, and can drop events under load.
 
 Without Git:
 
 - Walk a tree of any size for every read. It is exact, and at 41,802
-  directories it adds 1.9 s to every read.
+  directories it adds 2.4 s to every read.
 - Scan for every read. A scan reads the same directories and also the
   metadata of every candidate file, and runs through the build.
 - Keep the stamp in memory only, as with Git. A new process would have
@@ -175,44 +176,44 @@ the tree; that column is one sample per round.
 
 With Git:
 
-| Indexed files | Directories | Warm probe, 0.11.2 | Warm probe, this change | First probe, 0.11.2 | First probe, this change | New file found, 0.11.2 | New file found, this change |
+| Indexed files | Directories | Warm probe, 0.12.0 | Warm probe, this change | First probe, 0.12.0 | First probe, this change | New file found, 0.12.0 | New file found, this change |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 160 | 57 | 9.9 | 11 | 42 | 43 | no | yes |
-| 1,800 | 761 | 85 | 100 | 120 | 138 | no | yes |
-| 2,000 | 827 | 94 | 115 | 130 | 142 | no | yes |
-| 4,000 | 3,302 | 170 | 200 | 227 | 209 | no | yes |
+| 160 | 57 | 9.9 | 12 | 42 | 44 | no | yes |
+| 1,800 | 761 | 86 | 104 | 123 | 157 | no | yes |
+| 2,000 | 827 | 98 | 116 | 134 | 139 | no | yes |
+| 4,000 | 3,302 | 158 | 205 | 229 | 235 | no | yes |
 
 Without Git. The last two columns give the time from creating a file until
 the index holds it, with one read following the other and the refresh
-included. 0.11.2 does not find the file until an indexed file changes.
+included. 0.12.0 does not find the file until an indexed file changes.
 
-| Indexed files | Directories | Warm probe, 0.11.2 | Warm probe, this change | Probe that walks, this change | New file found, 0.11.2 | Found near indexed files | Found elsewhere |
+| Indexed files | Directories | Warm probe, 0.12.0 | Warm probe, this change | Probe that walks, this change | New file found, 0.12.0 | Found near indexed files | Found elsewhere |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 160 | 57 | 36 | 11 | 12 | never | 59 | 57 |
-| 1,800 | 761 | 96 | 94 | 98 | never | 258 | 259 |
-| 4,000 | 3,302 | 172 | 131 | 325 | never | 821 | 1,865 |
-| 4,000 | 41,802 | 179 | 143 | 2,066 | never | 4,375 | 23,889 |
+| 160 | 57 | 39 | 11 | 12 | never | 57 | 56 |
+| 1,800 | 761 | 96 | 93 | 95 | never | 263 | 266 |
+| 4,000 | 3,302 | 171 | 133 | 324 | never | 1,076 | 2,011 |
+| 4,000 | 41,802 | 191 | 148 | 2,530 | never | 5,088 | 27,501 |
 
 - With Git, a long-running process finds a source file wherever it is
   created, on the next read. So does a file that a rewritten `.gitignore`
   stops hiding.
 - With Git, up to 768 directories a warm read reads every directory instead
-  of statting the indexed ones. That costs 1 ms more at 57 directories and
-  15 ms more at 761.
+  of statting the indexed ones. That costs 2 ms more at 57 directories and
+  18 ms more at 761.
 - With Git, above 768 directories a warm read asks Git again, as it did
-  before ADR 0021. That costs 21 ms more at 827 directories and 30 ms more at
+  before ADR 0021. That costs 18 ms more at 827 directories and 47 ms more at
   3,302. A tree whose working copy has many changed files also hashes each of
   them on every read, because the probe verifies the paths Git reports as
   changed.
 - Without Git, up to 768 directories the next read finds a new file. A warm
-  read costs 11 ms instead of 36 at 57 directories and 94 instead of 96 at
+  read costs 11 ms instead of 39 at 57 directories and 93 instead of 96 at
   761: the walk costs about what the failing Git status did.
 - Without Git, above 768 directories a new file is found within the bound
   above, not at once. A file created near indexed files was in the index
-  0.8 s later at 3,302 directories and 4.4 s later at 41,802; a file created
-  elsewhere after 1.9 s and 24 s. A warm read costs 131 ms instead of 172 and
-  143 instead of 179, and about one read in ten walk durations pays for a
-  walk on top: 0.2 s and 1.9 s. The first read after a pause is such a read.
+  1.1 s later at 3,302 directories and 5.1 s later at 41,802; a file created
+  elsewhere after 2.0 s and 28 s. A warm read costs 133 ms instead of 171 and
+  148 instead of 191, and about one read in ten walk durations pays for a
+  walk on top: 0.2 s and 2.4 s. The first read after a pause is such a read.
 - Without Git, a new process walks the tree on its first read. For the CLI
   that is every read.
 - A directory that Git ignores but the source policy does not exclude, a
