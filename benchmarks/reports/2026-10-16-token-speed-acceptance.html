@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SemanticTrellis Token 与速度验收</title>
+  <title>SemanticTrellis token and speed acceptance</title>
   <style>
     :root {
       color-scheme: light;
@@ -18,7 +18,7 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-family: "Segoe UI", sans-serif;
       color: var(--ink);
       background: var(--paper);
       line-height: 1.5;
@@ -82,122 +82,122 @@
   <main>
     <header>
       <div>
-        <h1>Token 节省与速度验收</h1>
-        <p class="meta">SemanticTrellis 0.10.4 · 对比基线 0.10.3（312c60f）· 2026-10-16 · 本仓库实测</p>
+        <h1>Token savings and speed acceptance</h1>
+        <p class="meta">SemanticTrellis 0.10.4 · baseline 0.10.3 (312c60f) · 2026-10-16 · measured on this repository</p>
       </div>
-      <div class="verdict">通过</div>
+      <div class="verdict">Passed</div>
     </header>
 
     <section class="stats">
-      <div class="stat"><b>66%</b><span>会话提示词字符下降</span></div>
-      <div class="stat"><b>79%</b><span>策展摘要字符下降</span></div>
-      <div class="stat"><b>51%</b><span>Bootstrap 提交次数下降</span></div>
-      <div class="stat"><b>9.5 ms</b><span>第二次 ask</span></div>
+      <div class="stat"><b>66%</b><span>Fewer session prompt characters</span></div>
+      <div class="stat"><b>79%</b><span>Fewer curated summary characters</span></div>
+      <div class="stat"><b>51%</b><span>Fewer bootstrap submissions</span></div>
+      <div class="stat"><b>9.5 ms</b><span>Second ask</span></div>
     </section>
 
-    <h2>Token</h2>
-    <p>字符按英文约 4 个字符折 1 个 token 估算，只作量级。实测比较的是文本长度。</p>
+    <h2>Tokens</h2>
+    <p>Tokens are estimated at about 4 characters of English each and show the order of magnitude only. What was measured and compared is text length.</p>
     <table>
       <thead>
-        <tr><th>项目</th><th>0.10.3</th><th>0.10.4</th><th>节省</th><th>约合 token</th></tr>
+        <tr><th>Item</th><th>0.10.3</th><th>0.10.4</th><th>Saved</th><th>Approximate tokens</th></tr>
       </thead>
       <tbody>
         <tr>
-          <td>MCP 服务器说明</td>
-          <td>1,974 字符</td>
-          <td>460 字符</td>
+          <td>MCP server instructions</td>
+          <td>1,974 characters</td>
+          <td>460 characters</td>
           <td class="pass">77%</td>
-          <td>约 494 → 115</td>
+          <td>about 494 → 115</td>
         </tr>
         <tr>
-          <td>31 条工具描述</td>
-          <td>4,728 字符</td>
-          <td>1,818 字符</td>
+          <td>31 tool descriptions</td>
+          <td>4,728 characters</td>
+          <td>1,818 characters</td>
           <td class="pass">62%</td>
-          <td>约 1,182 → 455</td>
+          <td>about 1,182 → 455</td>
         </tr>
         <tr>
-          <td>说明 + 工具描述合计</td>
-          <td>6,702 字符</td>
-          <td>2,278 字符</td>
+          <td>Instructions and tool descriptions together</td>
+          <td>6,702 characters</td>
+          <td>2,278 characters</td>
           <td class="pass">66%</td>
-          <td>约 1,676 → 570</td>
+          <td>about 1,676 → 570</td>
         </tr>
         <tr>
-          <td>15 个策展节点摘要</td>
-          <td>3,676 字符</td>
-          <td>785 字符</td>
+          <td>15 curated node summaries</td>
+          <td>3,676 characters</td>
+          <td>785 characters</td>
           <td class="pass">79%</td>
-          <td>约 919 → 196</td>
+          <td>about 919 → 196</td>
         </tr>
       </tbody>
     </table>
-    <p class="note">每次连上 MCP 都会带上说明和工具描述。这一项每次会话大约少 1,100 个 token。策展图被 <code>ask</code> 或 <code>graph</code> 读到时，摘要大约少 720 个 token。</p>
+    <p class="note">Every MCP connection carries the instructions and the tool descriptions. That part is about 1,100 tokens smaller in each session. When <code>ask</code> or <code>graph</code> reads the curated graph, the summaries are about 720 tokens smaller.</p>
 
-    <h2>Bootstrap 提交</h2>
-    <p class="note">按当前仓库合格文本、排除 lockfile 后计算。旧路径是 12,000 字符切块，每块一次总结再加一次文件总结。新路径是 20,000 字符，单块文件只提交一次文件总结。</p>
+    <h2>Bootstrap submissions</h2>
+    <p class="note">Computed over the eligible text of this repository with lockfiles excluded. The old path cut chunks of 12,000 characters and took one summary per chunk plus one summary per file. The new path uses 20,000 characters, and a file that is a single chunk submits only its file summary.</p>
     <table>
       <thead>
-        <tr><th></th><th>12,000 字符、两步提交</th><th>20,000 字符、单块直通</th></tr>
+        <tr><th></th><th>12,000 characters, two-step submission</th><th>20,000 characters, single-chunk pass-through</th></tr>
       </thead>
       <tbody>
-        <tr><td>合格文件</td><td>111</td><td>111</td></tr>
-        <tr><td>切块数</td><td>128</td><td>114</td></tr>
-        <tr><td>单块文件</td><td>95</td><td>108</td></tr>
-        <tr><td>总结提交次数</td><td>239</td><td>117</td></tr>
-        <tr><td>下降</td><td></td><td class="pass">51%（少 122 次）</td></tr>
+        <tr><td>Eligible files</td><td>111</td><td>111</td></tr>
+        <tr><td>Chunks</td><td>128</td><td>114</td></tr>
+        <tr><td>Single-chunk files</td><td>95</td><td>108</td></tr>
+        <tr><td>Summary submissions</td><td>239</td><td>117</td></tr>
+        <tr><td>Reduction</td><td></td><td class="pass">51% (122 fewer)</td></tr>
       </tbody>
     </table>
 
-    <h2>单次检索包体</h2>
+    <h2>Payload of one retrieval</h2>
     <table>
       <thead>
-        <tr><th>调用</th><th>包体</th><th>约合 token</th><th>内容</th></tr>
+        <tr><th>Call</th><th>Payload</th><th>Approximate tokens</th><th>Content</th></tr>
       </thead>
       <tbody>
         <tr>
-          <td><code>ask</code>「validate curation patch」</td>
-          <td>6,937 字符</td>
-          <td>约 1,734</td>
-          <td>仍低于 7,000 字符上限。下游是 <code>applyGraphPatch</code> 和 <code>auditGraph</code></td>
+          <td><code>ask</code> "validate curation patch"</td>
+          <td>6,937 characters</td>
+          <td>about 1,734</td>
+          <td>Still below the 7,000-character limit. The callees are <code>applyGraphPatch</code> and <code>auditGraph</code></td>
         </tr>
         <tr>
-          <td><code>grep</code>「Graph patch rejected」</td>
-          <td>818 字符</td>
-          <td>约 205</td>
-          <td>只剩 <code>applyGraphPatch</code>，测试组没有占预算</td>
+          <td><code>grep</code> "Graph patch rejected"</td>
+          <td>818 characters</td>
+          <td>about 205</td>
+          <td>Only <code>applyGraphPatch</code> remains; the test group takes none of the budget</td>
         </tr>
       </tbody>
     </table>
 
-    <h2>速度</h2>
-    <p class="note">同一进程里先刷新索引，再测热路径。刷新解析了 14 个文件，热重建解析数为 0。</p>
+    <h2>Speed</h2>
+    <p class="note">Within one process the index is refreshed first and the hot paths are measured afterwards. The refresh parsed 14 files; the hot rebuild parsed 0.</p>
     <table>
       <thead>
-        <tr><th>步骤</th><th>耗时</th><th>说明</th></tr>
+        <tr><th>Step</th><th>Time</th><th>Notes</th></tr>
       </thead>
       <tbody>
-        <tr><td>结构索引刷新</td><td>560.5 ms</td><td>解析 14 个文件</td></tr>
-        <tr><td>热重建</td><td>48.5 ms</td><td>0 个文件重新解析</td></tr>
-        <tr><td>第一次 ask</td><td>15.4 ms</td><td>建立目录时间戳</td></tr>
-        <tr><td>第二次 ask</td><td class="pass">9.5 ms</td><td>索引构建耗时 0 ms</td></tr>
-        <tr><td>第一次 grep</td><td>6.3 ms</td><td></td></tr>
-        <tr><td>第二次 grep</td><td class="pass">3.4 ms</td><td>其中扫描 2.15 ms</td></tr>
+        <tr><td>Structural index refresh</td><td>560.5 ms</td><td>Parsed 14 files</td></tr>
+        <tr><td>Hot rebuild</td><td>48.5 ms</td><td>0 files parsed again</td></tr>
+        <tr><td>First ask</td><td>15.4 ms</td><td>Records the directory timestamps</td></tr>
+        <tr><td>Second ask</td><td class="pass">9.5 ms</td><td>Index build time 0 ms</td></tr>
+        <tr><td>First grep</td><td>6.3 ms</td><td></td></tr>
+        <tr><td>Second grep</td><td class="pass">3.4 ms</td><td>Of which the scan took 2.15 ms</td></tr>
       </tbody>
     </table>
 
-    <h2>对照</h2>
+    <h2>Comparison</h2>
     <table>
       <thead>
-        <tr><th>路径</th><th>优化前实测</th><th>这次</th></tr>
+        <tr><th>Path</th><th>Measured before the optimization</th><th>This run</th></tr>
       </thead>
       <tbody>
-        <tr><td>热 ask</td><td>65–75 ms</td><td>9.5–15.4 ms</td></tr>
-        <tr><td>热 grep</td><td>约 60 ms</td><td>3.4–6.3 ms</td></tr>
-        <tr><td>grep 包体</td><td>约 2,800 字符，含测试组</td><td>818 字符，只有正文</td></tr>
+        <tr><td>Hot ask</td><td>65–75 ms</td><td>9.5–15.4 ms</td></tr>
+        <tr><td>Hot grep</td><td>about 60 ms</td><td>3.4–6.3 ms</td></tr>
+        <tr><td>grep payload</td><td>about 2,800 characters, including the test group</td><td>818 characters, production code only</td></tr>
       </tbody>
     </table>
-    <p class="note">命令：<code>npx tsx</code> 对本仓库调用 <code>buildStructuralIndex</code>、<code>askProject</code>、<code>grepStructure</code>，并用 <code>git show 312c60f</code> 对比提示词和策展摘要。</p>
+    <p class="note">Commands: <code>npx tsx</code> calling <code>buildStructuralIndex</code>, <code>askProject</code>, and <code>grepStructure</code> on this repository, with <code>git show 312c60f</code> to compare the prompts and the curated summaries.</p>
   </main>
 </body>
 </html>
