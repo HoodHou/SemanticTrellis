@@ -40,7 +40,7 @@ Usage:
   strellis trace <symbol> [repository] [--direction incoming|outgoing|both] [--depth N] [--include-body] [--json]
   strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--json]
   strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--json]
-  strellis mcp [repository]
+  strellis mcp [repository] [--mode query]
   strellis version
   strellis help
 
@@ -471,8 +471,9 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         return 0;
       }
       case "mcp": {
-        const { serveSemanticTrellisStdio } = await import("../mcp/stdio.js");
-        serveSemanticTrellisStdio(rootFrom(rest[0]));
+        const { parseStdioArguments, serveSemanticTrellisStdio } = await import("../mcp/stdio.js");
+        const parsed = parseStdioArguments(rest);
+        serveSemanticTrellisStdio(rootFrom(parsed.repository), { mode: parsed.mode });
         return 0;
       }
       default:

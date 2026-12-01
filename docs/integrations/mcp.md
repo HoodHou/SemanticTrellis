@@ -59,6 +59,34 @@ exposed as conservative `invoke` edges.
 | `semantic_trellis_validate_patch` | Validate a patch without writing |
 | `semantic_trellis_apply_patch` | Apply the exact validated patch to the canonical graph |
 
+## Query mode
+
+```bash
+node dist/mcp/stdio.js /absolute/path/to/repository --mode query
+```
+
+Query mode is for an agent that reads a repository and never curates it. The
+server then registers six tools: `semantic_trellis_ask`,
+`semantic_trellis_trace`, `semantic_trellis_grep`,
+`semantic_trellis_file_symbols`, `semantic_trellis_symbol_search`, and
+`semantic_trellis_graph`. None of them writes. They declare no output schema
+and return each result once, as the one-line JSON text that the full server
+sends next to its structured copy. Inputs, descriptions, and results are
+otherwise those of the full server.
+
+The mode can also be set with the environment variable
+`SEMANTIC_TRELLIS_MCP_MODE=query`; the option wins when both are given. Without
+either the server runs in full mode, as before. Bootstrap, sync, review, and
+curation need full mode. See
+[ADR 0032](../adr/0032-query-mode-for-agents-that-only-read.md).
+
+| What an agent is sent | Full mode | Query mode |
+|---|---|---|
+| Tools | 28 | 6 |
+| Tool list, characters | 69,997 | 4,161 |
+| Of which names, descriptions, and input schemas | 16,001 | 3,234 |
+| A result | text and structured content | text |
+
 ## Resources
 
 - `semantic-trellis://status`
@@ -148,6 +176,9 @@ default_tools_approval_mode = "writes"
 
 The `writes` approval mode lets read-only context tools run normally while the
 host asks before tools that update local state or the canonical graph.
+
+For an agent that only reads, add `"--mode", "query"` after the repository
+path in `args`.
 
 Restart Codex after changing MCP configuration. The ChatGPT desktop app, Codex
 CLI, and IDE extension share the same Codex-host configuration.

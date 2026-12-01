@@ -3,12 +3,63 @@
 import { serveStdio, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createSemanticTrellisMcpServer } from "./server.js";
+import {
+  createSemanticTrellisMcpServer,
+  type McpServerMode,
+  type McpServerOptions,
+} from "./server.js";
 
-export function serveSemanticTrellisStdio(repositoryRoot: string): StdioServerHandle {
+export interface StdioArguments {
+  /** The repository argument as given; undefined when none was. */
+  repository: string | undefined;
+  mode: McpServerMode;
+}
+
+function modeFrom(value: string | undefined): McpServerMode {
+  if (value === "full" || value === "query") return value;
+  throw new Error(`Unknown MCP mode: ${value ?? "(missing)"}. Use --mode full or --mode query.`);
+}
+
+/**
+ * Reads `[repository] [--mode full|query]`. Without the option the mode comes
+ * from `SEMANTIC_TRELLIS_MCP_MODE`, and is `full` when that is unset too.
+ */
+export function parseStdioArguments(
+  argumentsList: readonly string[],
+  environment: Record<string, string | undefined> = process.env,
+): StdioArguments {
+  let repository: string | undefined;
+  let mode: McpServerMode | undefined;
+  for (let index = 0; index < argumentsList.length; index += 1) {
+    const argument = argumentsList[index] as string;
+    if (argument === "--mode") {
+      index += 1;
+      mode = modeFrom(argumentsList[index]);
+    } else if (argument.startsWith("--mode=")) {
+      mode = modeFrom(argument.slice("--mode=".length));
+    } else if (argument.startsWith("--")) {
+      throw new Error(`Unknown option: ${argument}. The only option is --mode full or --mode query.`);
+    } else if (repository === undefined) {
+      repository = argument;
+    } else {
+      throw new Error(`Unexpected argument: ${argument}. One server serves one repository.`);
+    }
+  }
+  const configured = environment.SEMANTIC_TRELLIS_MCP_MODE;
+  return {
+    repository,
+    mode: mode ?? (configured === undefined || configured === "" ? "full" : modeFrom(configured)),
+  };
+}
+
+export function serveSemanticTrellisStdio(
+  repositoryRoot: string,
+  options: McpServerOptions = {},
+): StdioServerHandle {
   const root = resolve(repositoryRoot);
-  const handle = serveStdio(() => createSemanticTrellisMcpServer(root));
-  console.error(`[semantic-trellis] MCP server ready for ${root}`);
+  const handle = serveStdio(() => createSemanticTrellisMcpServer(root, options));
+  const suffix = options.mode === "query" ? " in query mode" : "";
+  console.error(`[semantic-trellis] MCP server ready for ${root}${suffix}`);
   return handle;
 }
 
@@ -22,6 +73,12 @@ function installShutdown(handle: StdioServerHandle): void {
 
 const entry = process.argv[1];
 if (entry !== undefined && import.meta.url === pathToFileURL(entry).href) {
-  const root = process.argv[2] ?? process.env.SEMANTIC_TRELLIS_ROOT ?? process.cwd();
-  installShutdown(serveSemanticTrellisStdio(root));
+  try {
+    const parsed = parseStdioArguments(process.argv.slice(2));
+    const root = parsed.repository ?? process.env.SEMANTIC_TRELLIS_ROOT ?? process.cwd();
+    installShutdown(serveSemanticTrellisStdio(root, { mode: parsed.mode }));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

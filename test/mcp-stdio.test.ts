@@ -55,4 +55,42 @@ describe("MCP stdio entry point", () => {
     expect(stderr).toContain("[semantic-trellis] MCP server ready");
     expect(stderr).not.toContain("ExperimentalWarning");
   });
+
+  it("starts in query mode from the command line", async () => {
+    const root = await mkdtemp(join(tmpdir(), "semantic-trellis-stdio-query-"));
+    temporaryRoots.push(root);
+    await mkdir(join(root, "src"));
+    await writeFile(join(root, "src", "entry.ts"), "export const entry = true;\n", "utf8");
+    await initializeProject(root);
+    await bootstrapProject(root);
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ["--import", "tsx", "src/mcp/stdio.ts", root, "--mode", "query"],
+      cwd: process.cwd(),
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "semantic-trellis-stdio-query-test", version: "1.0.0" });
+    let stderr = "";
+    transport.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    await client.connect(transport);
+    try {
+      const { tools } = await client.listTools();
+      expect(tools).toHaveLength(6);
+      expect(tools.every((tool) => tool.outputSchema === undefined)).toBe(true);
+
+      const symbols = await client.callTool({
+        name: "semantic_trellis_file_symbols",
+        arguments: { file: "src/entry.ts" },
+      });
+      expect(symbols.isError).not.toBe(true);
+      expect(symbols.structuredContent).toBeUndefined();
+    } finally {
+      await client.close();
+    }
+    expect(stderr).toContain("MCP server ready");
+    expect(stderr).toContain("in query mode");
+  });
 });
