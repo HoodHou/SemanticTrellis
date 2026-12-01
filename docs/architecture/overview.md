@@ -47,7 +47,10 @@ Other languages plug into the same registry.
 
 A reference resolves by name to a declaration of its own language. Lua is the
 one exception: inside a C# host it reaches C# declarations through the host's
-binding layer.
+binding layer. In a file that names xLua's `CS` table, the Lua adapter follows
+a host type through locals, table fields, and function results, and marks a
+call on such a value with the language of its target, so the call resolves to
+the C# declaration and to nothing else.
 
 ### Artifact projections
 

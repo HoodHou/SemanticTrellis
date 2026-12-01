@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.12.6 - 2026-12-01
+
+### Changed
+
+- A Lua call on a type of the C# host resolves to the C# declaration. In a
+  file that names xLua's `CS` table, the Lua adapter follows a host type
+  through locals, fields of a table, and what a function returns, and
+  qualifies a call on such a value with the type. In a private repository the
+  edges from Lua into C# went from 1,607 to 1,821, and a trace from a Lua
+  button handler now reaches the C# method behind the bridge.
+- A qualifier may name the language of its target, as in
+  `cs::Game.Host.Api.Request`. The target is then looked for among the
+  declarations of that language only, so a call on a host type never resolves
+  to a Lua table of the same name.
+- A call into the host carries no argument count: the binding layer returns
+  `out` parameters as results.
+- A global variable is not followed, and a file that does not name the host
+  table is extracted as before.
+- The Lua extractor version advances, so an existing index parses its Lua
+  files again on the next refresh. See ADR 0036.
+
 ## 0.12.5 - 2026-12-01
 
 ### Changed

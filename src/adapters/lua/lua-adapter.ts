@@ -23,8 +23,15 @@ import {
 } from "../ast-grep-nodes.js";
 import { ensureAstGrepLanguages } from "../ast-grep-runtime.js";
 import { compactPrefix } from "../compact-text.js";
+import {
+  HOST_ANALYSIS_KINDS,
+  HOST_LANGUAGE,
+  mentionsHostTypes,
+  readHostTypes,
+  type HostTypes,
+} from "./host-types.js";
 
-const VERSION = "ast-grep-napi-0.45.1-lua-0.0.7-v2";
+const VERSION = "ast-grep-napi-0.45.1-lua-0.0.7-v3";
 const EXTENSIONS = new Set([".lua"]);
 
 const FUNCTION_DECLARATION_KIND = "function_declaration";
@@ -33,10 +40,10 @@ const ASSIGNMENT_KIND = "assignment_statement";
 const CALL_KIND = "function_call";
 const FUNCTION_KINDS = new Set([FUNCTION_DECLARATION_KIND, FUNCTION_DEFINITION_KIND]);
 // Every kind the extractor needs, plus parse issues, matched in one walk.
-const COLLECT_RULE = collectRule(
-  [FUNCTION_DECLARATION_KIND, FUNCTION_DEFINITION_KIND, ASSIGNMENT_KIND, CALL_KIND],
-  true,
-);
+const COLLECTED_KINDS = [FUNCTION_DECLARATION_KIND, FUNCTION_DEFINITION_KIND, ASSIGNMENT_KIND, CALL_KIND];
+const COLLECT_RULE = collectRule(COLLECTED_KINDS, true);
+// For a file that names the host's types: also what the analysis of them reads.
+const HOST_COLLECT_RULE = collectRule([...COLLECTED_KINDS, ...HOST_ANALYSIS_KINDS], true);
 const IGNORED_EMPTY_KINDS = new Set(["chunk", "comment_content"]);
 
 type NodesByKind = ReadonlyMap<string, LocatedNode[]>;
@@ -142,7 +149,9 @@ function stringValue(node: SgNode): string | null {
   return null;
 }
 
-function callTarget(node: SgNode): { name: string; qualifier: string | null } | null {
+function callTarget(
+  node: SgNode,
+): { name: string; qualifier: string | null; parts: string[] } | null {
   const nameNode = safeField(node, "name");
   const parts = indexParts(nameNode);
   if (parts === null || parts.length === 0) return null;
@@ -150,6 +159,7 @@ function callTarget(node: SgNode): { name: string; qualifier: string | null } | 
   return {
     name,
     qualifier: parts.length > 1 ? parts.join(".") : null,
+    parts,
   };
 }
 
@@ -244,6 +254,16 @@ function collectDeclarations(
   );
 }
 
+/** The dotted name of each function that has one; a callback has none. */
+function functionNames(candidates: readonly DeclarationCandidate[]): Map<LocatedNode, string> {
+  const names = new Map<LocatedNode, string>();
+  for (const candidate of candidates) {
+    if (!FUNCTION_KINDS.has(candidate.located.kind) || candidate.kind === "callback") continue;
+    names.set(candidate.located, candidate.qualifiedParts?.join(".") ?? candidate.name);
+  }
+  return names;
+}
+
 function buildSymbols(
   path: string,
   source: string,
@@ -316,9 +336,13 @@ function argumentValues(node: SgNode): SgNode[] {
   return argumentsNode.isNamed() ? [argumentsNode] : [];
 }
 
-function collectReferences(byKind: NodesByKind): ReferenceCandidate[] {
+function collectReferences(
+  byKind: NodesByKind,
+  hostTypes: HostTypes | null,
+): ReferenceCandidate[] {
   const references: ReferenceCandidate[] = [];
-  for (const { node, range } of byKind.get(CALL_KIND) ?? []) {
+  for (const located of byKind.get(CALL_KIND) ?? []) {
+    const { node, range } = located;
     const target = callTarget(node);
     if (target === null) continue;
     const values = argumentValues(node);
@@ -335,12 +359,20 @@ function collectReferences(byKind: NodesByKind): ReferenceCandidate[] {
         continue;
       }
     }
+    // A call on a value that holds a type of the host is qualified with that
+    // type and with the host's language, so it resolves to the C# declaration
+    // and never to a Lua table that carries the same name.
+    const hostTarget = hostTypes === null ? null : hostTypes.hostTarget(located, target.parts);
     references.push({
       range,
       kind: "invoke",
       targetName: target.name,
-      targetQualifier: target.qualifier,
-      argumentCount: values.some((value) => value.kind() === "vararg_expression")
+      targetQualifier: hostTarget === null
+        ? target.qualifier
+        : `${HOST_LANGUAGE}::${hostTarget}`,
+      // The binding layer returns `out` parameters instead of taking them, so
+      // the arguments of a call into the host do not count its parameters.
+      argumentCount: hostTarget !== null || values.some((value) => value.kind() === "vararg_expression")
         ? null
         : values.length,
     });
@@ -442,14 +474,14 @@ export class LuaLanguageAdapter implements LanguageAdapter {
       callArity: null,
       partial: false,
     };
-    const nodes = locateAll(root, COLLECT_RULE);
+    const host = mentionsHostTypes(input.source);
+    const nodes = locateAll(root, host ? HOST_COLLECT_RULE : COLLECT_RULE);
     const byKind = groupByKind(nodes);
-    const built = buildSymbols(
-      input.path,
-      input.source,
-      fileSymbol,
-      collectDeclarations(nodes, byKind),
-    );
+    const declarations = collectDeclarations(nodes, byKind);
+    const built = buildSymbols(input.path, input.source, fileSymbol, declarations);
+    const hostTypes = host
+      ? readHostTypes(input.source, nodes, functionNames(declarations))
+      : null;
     return {
       path: input.path,
       hash: input.hash,
@@ -462,7 +494,7 @@ export class LuaLanguageAdapter implements LanguageAdapter {
         input.path,
         fileSymbol,
         built.scopes,
-        collectReferences(byKind),
+        collectReferences(byKind, hostTypes),
       ),
       diagnostics: parseDiagnostics(input.path, input.source, nodes),
     };
