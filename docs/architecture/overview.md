@@ -128,6 +128,13 @@ once, and the text of a result is one line of JSON. A symbol id already holds
 the path, the kind, and the qualified name. The CLI and the library return the
 complete results.
 
+A trace follows callers upward and callees downward from its focus and does
+not turn around at a symbol it reached, so a shared helper does not pull in
+everything that uses it. Its source comes in reading order: the focus, then
+its nearest callers and callees in turn. Over MCP a trace returns that source
+within a budget, each caller around the line of its reference, and lists a
+bounded number of symbols, nearest first, with a count of the rest.
+
 ### Curator proposals
 
 An AI curator never writes the graph directly. It emits a patch containing

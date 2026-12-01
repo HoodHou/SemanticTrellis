@@ -149,6 +149,9 @@ export function compactTrace(result: TraceResult) {
       ambiguous: result.trace.ambiguous,
       focus: result.trace.focus.map((symbol) => symbol.id),
       symbols: result.trace.symbols.map(compactSymbol),
+      // Symbols the trace reached that are farther from the focus than the
+      // ones listed; absent when every symbol is listed.
+      ...(result.omittedSymbols > 0 ? { omittedSymbols: result.omittedSymbols } : {}),
       edges: [...groups.values()],
       suggestions: result.trace.suggestions.map((suggestion) => ({
         ...compactSymbol(suggestion.symbol),

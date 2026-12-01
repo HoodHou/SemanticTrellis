@@ -6,7 +6,12 @@ import type {
   TraceDirection,
 } from "../domain/structural.js";
 import type { StructuralIndexReader } from "../ports/structural-index.js";
-import { symbolsForFile, traceStructuralGraph } from "../structural/queries.js";
+import {
+  nearestOfTrace,
+  symbolsForFile,
+  traceReadingOrder,
+  traceStructuralGraph,
+} from "../structural/queries.js";
 import { cjkBigrams } from "../structural/source-evidence.js";
 import { readVerifiedSource } from "../infrastructure/source-cache.js";
 import { withStructuralIndex } from "./structure.js";
@@ -34,6 +39,8 @@ export interface FileSymbolsResult {
 
 export interface TraceResult {
   trace: StructuralTrace;
+  /** Symbols the trace reached and `maxSymbols` left out; 0 without that option. */
+  omittedSymbols: number;
   sourceContexts: StructuralSymbolSource[];
   build: StructuralBuildMetrics;
 }
@@ -44,6 +51,7 @@ function contextForSymbol(
   remainingCharacters: number,
   maxLinesPerSymbol?: number,
   query?: string,
+  aroundLine?: number,
 ): { value: StructuralSymbolSource | null; used: number } {
   if (remainingCharacters <= 0) return { value: null, used: 0 };
   const lines = source.split(/\r?\n/);
@@ -68,9 +76,11 @@ function contextForSymbol(
         .filter((term) => term.length >= 3),
       ...cjkBigrams(rawQuery),
     ])];
-    let bestOffset = 0;
+    // A known line is where to look; otherwise the line that best matches the query.
+    const known = aroundLine !== undefined && aroundLine >= symbolStartLine && aroundLine <= symbolEndLine;
+    let bestOffset = known ? aroundLine - symbolStartLine : 0;
     let bestScore = 0;
-    for (let offset = 0; offset <= symbolEndLine - symbolStartLine; offset += 1) {
+    for (let offset = 0; !known && offset <= symbolEndLine - symbolStartLine; offset += 1) {
       const text = (lines[symbolStartLine - 1 + offset] ?? "").toLowerCase();
       let score = normalizedQuery.length > 0 && text.includes(normalizedQuery) ? 1_000 : 0;
       for (const term of terms) {
@@ -123,21 +133,33 @@ export function symbolSourceHashes(
   return hashes;
 }
 
-export async function getSymbolSourceContexts(
+/** One symbol whose source is wanted, and how much of it. */
+interface SourceRequest {
+  symbol: StructuralSymbol;
+  /** The most lines to return; the whole symbol when undefined. */
+  maxLines?: number | undefined;
+  /** Text the returned lines should be centered on when the symbol is longer. */
+  around?: string | undefined;
+  /** A line the returned lines should be centered on; it wins over `around`. */
+  aroundLine?: number | undefined;
+}
+
+/** Source for each request in order, until the character budget is used up. */
+async function collectSourceContexts(
   root: string,
-  symbols: StructuralSymbol[],
-  options: StructuralSourceOptions,
+  requests: Iterable<SourceRequest>,
+  maxSourceCharacters: number | undefined,
   hashes: ReadonlyMap<string, string>,
 ): Promise<StructuralSymbolSource[]> {
-  if (options.includeBody !== true) return [];
   let remaining = Math.max(
     0,
-    Math.min(200_000, Math.floor(options.maxSourceCharacters ?? 20_000)),
+    Math.min(200_000, Math.floor(maxSourceCharacters ?? 20_000)),
   );
   const sources = new Map<string, string>();
   const output: StructuralSymbolSource[] = [];
-  for (const symbol of symbols) {
+  for (const request of requests) {
     if (remaining <= 0) break;
+    const { symbol } = request;
     let source = sources.get(symbol.path);
     if (source === undefined) {
       const hash = hashes.get(symbol.path);
@@ -149,13 +171,76 @@ export async function getSymbolSourceContexts(
       source,
       symbol,
       remaining,
-      options.maxLinesPerSymbol,
-      options.query,
+      request.maxLines,
+      request.around,
+      request.aroundLine,
     );
     if (taken.value !== null) output.push(taken.value);
     remaining -= taken.used;
   }
   return output;
+}
+
+export async function getSymbolSourceContexts(
+  root: string,
+  symbols: StructuralSymbol[],
+  options: StructuralSourceOptions,
+  hashes: ReadonlyMap<string, string>,
+): Promise<StructuralSymbolSource[]> {
+  if (options.includeBody !== true) return [];
+  return collectSourceContexts(
+    root,
+    symbols.map((symbol) => ({
+      symbol,
+      maxLines: options.maxLinesPerSymbol,
+      around: options.query,
+    })),
+    options.maxSourceCharacters,
+    hashes,
+  );
+}
+
+export interface TraceSourceOptions {
+  includeBody?: boolean;
+  maxSourceCharacters?: number;
+  /** The most lines of a focus symbol to return; the whole symbol when undefined. */
+  focusLines?: number | undefined;
+  /** The most lines of any other symbol to return; the whole symbol when undefined. */
+  neighborLines?: number | undefined;
+  /**
+   * The most symbols to return, nearest to the focus first; every symbol the
+   * trace reached when undefined. The result says how many were left out.
+   */
+  maxSymbols?: number | undefined;
+  repairStale?: boolean;
+}
+
+/**
+ * Source for a trace in its reading order, so that a small budget is spent on
+ * the focus and its nearest callers and callees first.
+ *
+ * A caller that is longer than its share is shown around the line of its
+ * reference to the symbol it reaches; that is the line the trace is about. A
+ * symbol that only imports its neighbor, or is only imported by it, is
+ * skipped: the edge already says all that its source would.
+ */
+async function getTraceSourceContexts(
+  root: string,
+  trace: StructuralTrace,
+  options: TraceSourceOptions,
+  hashes: ReadonlyMap<string, string>,
+): Promise<StructuralSymbolSource[]> {
+  if (options.includeBody !== true) return [];
+  const requests: SourceRequest[] = [];
+  for (const step of traceReadingOrder(trace)) {
+    if (step.importOnly) continue;
+    requests.push({
+      symbol: step.symbol,
+      maxLines: step.level === 0 ? options.focusLines : options.neighborLines,
+      aroundLine: step.line ?? undefined,
+    });
+  }
+  return collectSourceContexts(root, requests, options.maxSourceCharacters, hashes);
 }
 
 export async function getFileSymbols(
@@ -192,19 +277,23 @@ export async function traceProjectStructure(
   direction: TraceDirection = "incoming",
   depth = 1,
   refresh = false,
-  options: StructuralSourceOptions = {},
+  options: TraceSourceOptions = {},
 ): Promise<TraceResult> {
   return withStructuralIndex(
     root,
     { refresh, repairStale: options.repairStale !== false },
     async (index, build) => {
-      const { trace, hashes } = index.snapshot(() => {
-        const traced = traceStructuralGraph(index, query, direction, depth);
-        return { trace: traced, hashes: symbolSourceHashes(index, traced.symbols) };
+      const { trace, omittedSymbols, hashes } = index.snapshot(() => {
+        const whole = traceStructuralGraph(index, query, direction, depth);
+        const nearest = options.maxSymbols === undefined
+          ? { trace: whole, omittedSymbols: 0 }
+          : nearestOfTrace(whole, options.maxSymbols);
+        return { ...nearest, hashes: symbolSourceHashes(index, nearest.trace.symbols) };
       });
       return {
         trace,
-        sourceContexts: await getSymbolSourceContexts(root, trace.symbols, options, hashes),
+        omittedSymbols,
+        sourceContexts: await getTraceSourceContexts(root, trace, options, hashes),
         build,
       };
     },

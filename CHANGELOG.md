@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.12.4 - 2026-12-01
+
+### Changed
+
+- A trace in both directions follows callers upward and callees downward and
+  no longer walks back from a callee to its other callers. A depth-2 trace
+  that reached 176 symbols through one shared helper now returns the 6 on the
+  chain. `incoming` and `outgoing` are unchanged.
+- Source of a trace comes in reading order: the focus first, then its nearest
+  callers and callees in turn. Before, it came in path order and a small
+  budget could leave the focus out. A symbol connected by imports alone gets
+  no source.
+- Over MCP, `semantic_trellis_trace` now returns source by default, follows
+  both directions, and lists at most 30 symbols, nearest first; `limit`,
+  `includeBody`, `direction`, and `maxSourceCharacters` change that. A long
+  caller is cut to 30 lines around the line of its reference. The result says
+  in `omittedSymbols` how many symbols it left out.
+- The tool description and the server instructions say which question a trace
+  answers. See ADR 0034.
+
+### Added
+
+- An edge carries `line`, the line of its reference.
+- `traceProjectStructure` takes `focusLines`, `neighborLines`, and
+  `maxSymbols`, and its result has `omittedSymbols`. The CLI defaults are
+  unchanged.
+
 ## 0.12.3 - 2026-12-01
 
 ### Changed
