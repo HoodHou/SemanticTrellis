@@ -152,6 +152,16 @@ class MemoryIndexReader implements StructuralIndexReader {
       .map(indexedFile);
   }
 
+  sourceTermFilePage(
+    _terms: readonly string[],
+    afterPath: string | null,
+    limit: number,
+    pathPrefix?: string | null,
+  ): IndexedFile[] {
+    // A value in memory keeps no term index, so every file may match.
+    return this.filePage(afterPath, limit, pathPrefix);
+  }
+
   fileCount(pathPrefix?: string | null): number {
     return this.contributions()
       .filter((contribution) => underPrefix(contribution.path, pathPrefix)).length;

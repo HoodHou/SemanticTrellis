@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.12.0 - 2026-12-01
+
+### Changed
+
+- The MCP read tools `file_symbols`, `trace`, `grep`, `symbol_search`, and
+  `ask` return compact results, and the text of every tool result is JSON on
+  one line. A symbol is its id, its lines, and its signature; a trace lists
+  the callers of each target once; a file outline is smaller than its file.
+  The output schemas of these five tools changed. The CLI and the library
+  return the complete results as before.
+- The structural cache schema is version 11. Existing indexes are rebuilt once.
+- Symbol search finds a text of three characters or more through a trigram
+  index instead of reading every symbol row. Results are unchanged.
+- A question in Chinese, Japanese, or Korean reads only the files that contain
+  one of its two-character terms. Results are unchanged.
+- A pass over many files, such as a grep of the whole repository, no longer
+  evicts the source cache, so a repository larger than the cache budget keeps
+  part of it cached between passes.
+- The two benchmark reports under `benchmarks/reports/` are in English.
+
+### Notes
+
+- A first build is slower by about a tenth and the index file is about a third
+  larger, for the two new indexes.
+- A SQLite build without the FTS5 module keeps working: search reads every row
+  and every file, as before.
+
 ## 0.11.2 - 2026-12-01
 
 ### Changed

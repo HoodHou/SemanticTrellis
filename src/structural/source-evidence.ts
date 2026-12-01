@@ -75,6 +75,23 @@ export function cjkBigrams(value: string): string[] {
   return [...terms];
 }
 
+/**
+ * Every two-character term a text can match: the adjacent pairs of each CJK
+ * run. A text contains a term of `cjkBigrams` exactly when the term is in this
+ * list, so an index of these terms tells which files a question can match.
+ */
+export function sourceTermsOf(source: string): string[] {
+  const terms = new Set<string>();
+  for (const run of source.match(CJK_RUN) ?? []) {
+    let previous: string | null = null;
+    for (const character of run) {
+      if (previous !== null) terms.add(`${previous}${character}`);
+      previous = character;
+    }
+  }
+  return [...terms];
+}
+
 export function createSourceTermMatcher(terms: readonly string[]): SourceTermMatcher {
   const firstCodeUnits = new Uint8Array(65_536);
   const pairBits = new Map<number, number>();

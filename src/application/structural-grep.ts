@@ -349,7 +349,7 @@ async function grepIndex(
     const sources = await mapWithConcurrency(
       page,
       FILE_WINDOW,
-      (file) => readVerifiedSource(root, file.path, file.hash),
+      (file) => readVerifiedSource(root, file.path, file.hash, { sweep: true }),
     );
     page.forEach((file, position) => {
       searchFile(file, sources[position] ?? "");
