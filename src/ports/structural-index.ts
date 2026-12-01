@@ -186,10 +186,17 @@ export interface StructuralIndexHeaderUpdate {
 
 /**
  * Write access used by a structural build. Every method is one complete
- * transaction, so an interrupted build leaves a consistent index that records
- * which files still need resolution.
+ * transaction, or part of the one `batch` it is called in, so an interrupted
+ * build leaves a consistent index that records which files still need
+ * resolution.
  */
 export interface StructuralIndexWriter extends StructuralIndexReader {
+  /**
+   * Runs the writes made by `write` as one transaction: all of them are stored
+   * or none is. `write` is synchronous, so the transaction never spans an
+   * event-loop turn.
+   */
+  batch<T>(write: () => T): T;
   touchFile(path: string, sourceSize: number, sourceMtimeMs: number): void;
   replaceFile(contribution: FileContribution, options: FileWriteOptions): void;
   removeFile(path: string, trackDefinitions: boolean): boolean;

@@ -63,18 +63,21 @@ local snapshot. It emits added, changed, and removed files and maps those files
 to curated nodes through source provenance.
 
 The structural index is one SQLite database that no process loads as a whole.
-Symbol-level maintenance replaces a changed file's rows in one transaction and
-leaves every other file's rows in place. A target-name index identifies
+Symbol-level maintenance replaces all rows of a changed file together, a
+bounded batch of files per transaction, and leaves every other file's rows in
+place. A target-name index identifies
 unchanged files whose references may be affected by changed definitions.
 Resolution-relevant symbol identities are compared before propagation, so
 implementation-only edits stay within their owning file. Only changed and
 affected files are re-resolved; an unchanged refresh skips edge resolution and
 writes nothing.
 
-A refresh holds one file's source and contribution at a time. It yields to the
-event loop as parsing proceeds, once a bounded amount of source has been parsed
-or a short time has passed, so native parser memory is released during the
-build. After another commit is checked out it hashes only the paths that differ
+A refresh scans only the files a language adapter reads; other eligible text
+is neither read nor hashed. Without Git it lists several directories at a time.
+It holds one file's source at a time and the contributions of at most one
+batch of parsed files, which are committed together. It yields to the event
+loop as parsing proceeds, once a bounded amount of source has been parsed or a
+short time has passed, so native parser memory is released during the build. After another commit is checked out it hashes only the paths that differ
 between the two commits or that Git reports as changed. When documents change,
 it compares the catalog before and after and reloads only the code files whose
 literals resolve differently. One refresh runs at a time per repository, and a

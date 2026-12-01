@@ -67,4 +67,32 @@ describe("repository scanner metadata reads", () => {
       "two.png",
     ]);
   });
+
+  it("reads no metadata of eligible files the caller does not include", async () => {
+    const root = await mkdtemp(join(tmpdir(), "semantic-trellis-scanner-include-"));
+    temporaryRoots.push(root);
+    await mkdir(join(root, "src"));
+    await mkdir(join(root, "data"));
+    await execFileAsync("git", ["init", "--quiet"], { cwd: root, windowsHide: true });
+    await writeFile(join(root, "src", "entry.ts"), "export const entry = true;\n", "utf8");
+    await writeFile(join(root, "data", "settings.json"), '{ "value": 1 }\n', "utf8");
+    await writeFile(join(root, "data", "pipeline.yaml"), "steps: []\n", "utf8");
+    const policy = createDefaultConfig("scanner").source;
+
+    metadata.paths.length = 0;
+    const everything = await scanRepositoryDetailed(root, policy);
+    expect(everything.files.map((file) => file.path)).toEqual([
+      "data/pipeline.yaml",
+      "data/settings.json",
+      "src/entry.ts",
+    ]);
+
+    metadata.paths.length = 0;
+    const included = await scanRepositoryDetailed(root, policy, {
+      include: (path) => path.endsWith(".ts"),
+    });
+    expect(included.discoveryMode).toBe("git");
+    expect(included.files.map((file) => file.path)).toEqual(["src/entry.ts"]);
+    expect(metadata.paths.map((path) => basename(path))).toEqual(["entry.ts"]);
+  });
 });

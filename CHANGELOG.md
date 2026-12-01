@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.11.2 - 2026-12-01
+## 0.11.3 - 2026-12-01
 
 ### Fixed
 
@@ -20,9 +20,31 @@
 - A tree of more than 768 directories is not stamped, because reading it
   costs as much as Git status or more; every read of such a tree asks Git.
 - A warm read costs more. On generated repositories it went from 10 to 12 ms
-  at 160 files in 57 directories, from 86 to 98 ms at 1,800 files in 761
-  directories, and from 161 to 207 ms at 4,000 files in 3,302 directories.
-  See ADR 0027.
+  at 160 files in 57 directories, from 85 to 102 ms at 1,800 files in 761
+  directories, and from 170 to 203 ms at 4,000 files in 3,302 directories.
+  See ADR 0028.
+
+## 0.11.2 - 2026-12-01
+
+### Changed
+
+- A structural refresh scans only the files a language adapter reads. Other
+  files that match the source policy, such as plain JSON or YAML, are no longer
+  read and hashed by every refresh. `filesDiscovered` in the build metrics now
+  counts the scanned files, so it equals `filesSupported`.
+- Without Git, the scanner lists up to 16 directories and reads the metadata
+  of up to 32 files at a time instead of one after another. The scan result is
+  unchanged.
+- A build commits the rows of up to 64 parsed files, and the resolved targets
+  of up to 64 files, in one transaction instead of one transaction per file.
+  A build that fails still stores the files it had parsed.
+- New projects exclude `.svn` and `.hg` directories by default. An existing
+  `.semantic-trellis/config.json` keeps its list; add the two names by hand.
+
+### Fixed
+
+- Without Git, a file deleted while the repository is scanned no longer fails
+  the scan; it is treated as absent.
 
 ## 0.11.1 - 2026-11-30
 

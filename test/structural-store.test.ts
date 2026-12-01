@@ -258,6 +258,40 @@ describe("structural index store", () => {
     expect(index.referenceNamesByFile["src/helper.ts"]).toEqual([]);
   });
 
+  it("stores a batch of writes together, or none of them when one fails", async () => {
+    const root = await temporaryRoot();
+    const sample = sampleContributions();
+    const options = { document: false, catalogEpoch: 0, trackDefinitions: false };
+    const store = createStructuralStore(root);
+    try {
+      expect(() => store.batch(() => {
+        store.replaceFile(sample["src/helper.ts"]!, options);
+        throw new Error("stop");
+      })).toThrow("stop");
+      expect(store.file("src/helper.ts")).toBeNull();
+      expect(store.fileCount()).toBe(0);
+
+      // A batch returns what its writes return and nests inside another one.
+      const stored = store.batch(() => {
+        store.replaceFile(sample["src/helper.ts"]!, options);
+        store.batch(() => store.replaceFile(sample["src/main.ts"]!, options));
+        return store.fileCount();
+      });
+      expect(stored).toBe(2);
+    } finally {
+      store.close();
+    }
+
+    // Both files were committed: another connection reads them.
+    const reopened = openStructuralStore(root);
+    try {
+      expect(reopened?.file("src/helper.ts")?.hash).toBe(sample["src/helper.ts"]!.hash);
+      expect(reopened?.file("src/main.ts")?.hash).toBe(sample["src/main.ts"]!.hash);
+    } finally {
+      reopened?.close();
+    }
+  });
+
   it("leaves one database file and no connection behind", async () => {
     const root = await temporaryRoot();
     const store = createStructuralStore(root);
