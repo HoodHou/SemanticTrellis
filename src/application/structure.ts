@@ -8,6 +8,7 @@ import {
   type StructuralBuildMetrics,
   type StructuralBuildResult,
   type StructuralIndex,
+  type StructuralResolutionMetrics,
 } from "../domain/structural.js";
 import { digestBytes, incrementalDigest } from "../infrastructure/digest.js";
 import {
@@ -55,6 +56,10 @@ const FILE_PAGE = 512;
 const RESOLUTION_PAGE = 128;
 const YIELD_INTERVAL_MS = 25;
 const FINISH_ATTEMPTS = 5;
+/** Files whose rows are committed together during a build. */
+const WRITE_BATCH_FILES = 64;
+/** Source characters parsed into one batch before it is committed early. */
+const WRITE_BATCH_CHARACTERS = 1024 * 1024;
 
 function directoryAllowed(path: string, excluded: ReadonlySet<string>): boolean {
   return !path.split("/").some((segment) => excluded.has(segment.toLowerCase()));
@@ -381,9 +386,52 @@ interface BuildCounters {
   parsedDocuments: number;
 }
 
+/**
+ * The rows of files parsed so far, held until they are committed together.
+ *
+ * One transaction per file made a first build spend more time committing than
+ * storing rows. A batch holds the contributions of a bounded number of files
+ * and of a bounded amount of source, never their text. `flush` must run before
+ * anything reads what the batch holds.
+ */
+class PendingWrites {
+  private writes: Array<() => void> = [];
+  private characters = 0;
+
+  constructor(private readonly store: StructuralIndexWriter) {}
+
+  add(write: () => void, characters = 0): void {
+    this.writes.push(write);
+    this.characters += characters;
+    if (this.writes.length >= WRITE_BATCH_FILES || this.characters >= WRITE_BATCH_CHARACTERS) {
+      this.flush();
+    }
+  }
+
+  flush(): void {
+    if (this.writes.length === 0) return;
+    const writes = this.writes;
+    this.writes = [];
+    this.characters = 0;
+    this.store.batch(() => {
+      for (const write of writes) write();
+    });
+  }
+
+  /** Keeps the files parsed before a build failed, so the next build reuses them. */
+  flushAfterFailure(): void {
+    try {
+      this.flush();
+    } catch {
+      // The failure that stopped the build is the one to report.
+    }
+  }
+}
+
 async function refreshFile(
   root: string,
   store: StructuralIndexWriter,
+  pending: PendingWrites,
   file: FileRecord,
   adapter: LanguageAdapter,
   catalog: (() => CrossLayerCatalog) | null,
@@ -401,7 +449,8 @@ async function refreshFile(
     prior.extractorVersion === adapter.version
   ) {
     if (prior.sourceSize !== file.size || prior.sourceMtimeMs !== (file.mtimeMs ?? 0)) {
-      store.touchFile(file.path, file.size, file.mtimeMs ?? 0);
+      const mtimeMs = file.mtimeMs ?? 0;
+      pending.add(() => store.touchFile(file.path, file.size, mtimeMs));
     }
     counters.reusedFiles += 1;
     return;
@@ -418,8 +467,14 @@ async function refreshFile(
   if (!document && catalog !== null) {
     contribution = withCrossLayerReferences(contribution, parsed.source, catalog());
   }
+  // Captured before the first document change of this build is committed.
   if (document) beforeDocumentChange?.();
-  store.replaceFile(contribution, { document, catalogEpoch, trackDefinitions });
+  const stored = contribution;
+  pending.add(
+    () => store.replaceFile(stored, { document, catalogEpoch, trackDefinitions }),
+    parsed.source.length,
+  );
+  // The cache is keyed by content hash, so it may run ahead of the rows.
   rememberVerifiedSource(root, file.path, parsed.hash, parsed.size, parsed.mtimeMs, parsed.source);
   counters.parsedFiles += 1;
   if (document) counters.parsedDocuments += 1;
@@ -495,7 +550,16 @@ async function refreshLiteralReferences(
   }
 }
 
-/** Resolves every file that is marked, one transaction per file. */
+interface FileResolution {
+  path: string;
+  targets: Array<string | null>;
+  metrics: StructuralResolutionMetrics;
+}
+
+/**
+ * Resolves every file that is marked. References are read and resolved one
+ * file at a time; the results of a few files are committed together.
+ */
 async function resolvePendingFiles(store: StructuralIndexWriter): Promise<number> {
   store.markPendingResolutions();
   const lookup = store.symbolLookup();
@@ -505,26 +569,38 @@ async function resolvePendingFiles(store: StructuralIndexWriter): Promise<number
     const page = store.pendingResolutionPage(RESOLUTION_PAGE);
     if (page.length === 0) return resolvedFiles;
     let progressed = false;
+    let resolutions: FileResolution[] = [];
+    const commit = (): void => {
+      if (resolutions.length === 0) return;
+      const batch = resolutions;
+      resolutions = [];
+      const stored = store.batch(() => batch.reduce(
+        (count, resolution) =>
+          count + (store.writeResolution(resolution.path, resolution.targets, resolution.metrics) ? 1 : 0),
+        0,
+      ));
+      resolvedFiles += stored;
+      if (stored > 0) progressed = true;
+    };
     for (const path of page) {
       const input = store.resolutionInput(path);
       if (input === null) continue;
       lookup.useFileSymbols(input.symbols);
       lookup.prime(resolutionLookupKeys(lookup, input.references));
       const resolved = resolveFileReferences(lookup, input.references);
-      const stored = store.writeResolution(
+      resolutions.push({
         path,
-        resolved.targets.map((target) => target?.id ?? null),
-        resolved.metrics,
-      );
-      if (stored) {
-        resolvedFiles += 1;
-        progressed = true;
-      }
-      if (performance.now() - lastYield >= YIELD_INTERVAL_MS) {
+        targets: resolved.targets.map((target) => target?.id ?? null),
+        metrics: resolved.metrics,
+      });
+      const due = performance.now() - lastYield >= YIELD_INTERVAL_MS;
+      if (due || resolutions.length >= WRITE_BATCH_FILES) commit();
+      if (due) {
         await yieldBetweenBatches();
         lastYield = performance.now();
       }
     }
+    commit();
     if (!progressed) {
       throw new Error("Structural resolution made no progress; another process is rewriting the index.");
     }
@@ -575,6 +651,7 @@ async function refreshStructuralIndex(
     : probedState;
   const pacer = createYieldPacer();
   const store = createStructuralStore(absoluteRoot);
+  const pending = new PendingWrites(store);
   try {
     const previous = store.header();
     // An empty index resolves every file, so definition changes need no tracking.
@@ -582,6 +659,10 @@ async function refreshStructuralIndex(
     const snapshotFiles = new Map((snapshot?.files ?? []).map((file) => [file.path, file]));
     const forceHash = await pathsToHash(absoluteRoot, previous.repositoryRevision, repositoryState);
     const scan = await scanRepositoryDetailed(absoluteRoot, config.source, {
+      // Only files a language adapter reads can enter the index. Without this,
+      // every other eligible file is read and hashed again by each refresh,
+      // because no index row remembers it.
+      include: (path) => registry.adapterFor(path) !== null,
       previousFile: (path) => {
         const indexed = store.file(path);
         return indexed === null
@@ -619,10 +700,16 @@ async function refreshStructuralIndex(
     for (;;) {
       const page = store.filePage(after, FILE_PAGE);
       if (page.length === 0) break;
-      for (const indexed of page) {
-        if (supported.has(indexed.path)) continue;
-        if (isStructuralDocumentLanguage(indexed.language)) beforeDocumentChange();
-        if (store.removeFile(indexed.path, trackDefinitions)) removedFiles += 1;
+      const gone = page.filter((indexed) => !supported.has(indexed.path));
+      if (gone.length > 0) {
+        removedFiles += store.batch(() => {
+          let removed = 0;
+          for (const indexed of gone) {
+            if (isStructuralDocumentLanguage(indexed.language)) beforeDocumentChange();
+            if (store.removeFile(indexed.path, trackDefinitions)) removed += 1;
+          }
+          return removed;
+        });
       }
       after = page[page.length - 1]?.path ?? null;
     }
@@ -641,6 +728,7 @@ async function refreshStructuralIndex(
       await refreshFile(
         absoluteRoot,
         store,
+        pending,
         file,
         adapter,
         null,
@@ -651,6 +739,8 @@ async function refreshStructuralIndex(
         beforeDocumentChange,
       );
     }
+    // The catalog below is read from the stored documents.
+    pending.flush();
 
     let catalogState = store.catalogState();
     if (
@@ -673,6 +763,7 @@ async function refreshStructuralIndex(
       await refreshFile(
         absoluteRoot,
         store,
+        pending,
         file,
         adapter,
         currentCatalog,
@@ -683,6 +774,7 @@ async function refreshStructuralIndex(
         null,
       );
     }
+    pending.flush();
 
     if (store.staleCatalogPage(catalogState.epoch, null, 1).length > 0) {
       const change = before !== null && catalogState.epoch !== catalogBefore.epoch
@@ -735,6 +827,9 @@ async function refreshStructuralIndex(
       ...totals.resolution,
       durationMs: elapsed(started),
     });
+  } catch (error) {
+    pending.flushAfterFailure();
+    throw error;
   } finally {
     store.close();
   }

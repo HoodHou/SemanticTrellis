@@ -1,12 +1,17 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { lstat, opendir, readFile, stat } from "node:fs/promises";
-import { extname, join, relative, resolve, sep } from "node:path";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { extname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { FileRecord, SourcePolicy } from "../domain/model.js";
 import { decodeSourceText } from "./text-decoder.js";
 
 const execFileAsync = promisify(execFile);
+
+/** Directories listed at the same time when Git does not name the files. */
+const WALK_CONCURRENCY = 16;
+/** Files whose metadata is read at the same time. */
+const METADATA_CONCURRENCY = 32;
 
 interface Candidate {
   absolutePath: string;
@@ -29,14 +34,21 @@ interface ScanPolicy {
    * inventory needs every artifact; a source scan needs only eligible ones.
    */
   sourcesOnly: boolean;
+  /** Narrows a source scan further, also before any metadata is read. */
+  include: ((relativePath: string) => boolean) | null;
 }
 
-function scanPolicy(policy: SourcePolicy, sourcesOnly: boolean): ScanPolicy {
+function scanPolicy(
+  policy: SourcePolicy,
+  sourcesOnly: boolean,
+  include: ((relativePath: string) => boolean) | null = null,
+): ScanPolicy {
   return {
     excludedDirectories: new Set(policy.excludeDirectories.map((name) => name.toLowerCase())),
     extensions: new Set(policy.extensions.map((extension) => extension.toLowerCase())),
     maxFileBytes: policy.maxFileBytes,
     sourcesOnly,
+    include,
   };
 }
 
@@ -47,6 +59,18 @@ function directoryAllowed(relativePath: string, policy: ScanPolicy): boolean {
 
 function extensionAllowed(relativePath: string, policy: ScanPolicy): boolean {
   return policy.extensions.has(extname(relativePath).toLowerCase());
+}
+
+/** Whether the scan wants this file at all; decided from the path alone. */
+function wanted(relativePath: string, policy: ScanPolicy): boolean {
+  if (!policy.sourcesOnly) return true;
+  if (!extensionAllowed(relativePath, policy)) return false;
+  return policy.include === null || policy.include(relativePath);
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && "code" in error &&
+    (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
 async function gitVisiblePaths(root: string): Promise<string[] | null> {
@@ -73,10 +97,10 @@ async function collectGitCandidates(
   policy: ScanPolicy,
 ): Promise<Candidate[]> {
   const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
-  const candidates = await mapWithConcurrency(paths, 32, async (gitPath): Promise<Candidate | null> => {
+  const candidates = await mapWithConcurrency(paths, METADATA_CONCURRENCY, async (gitPath): Promise<Candidate | null> => {
     const relativePath = toPosixPath(gitPath);
     if (!directoryAllowed(relativePath, policy)) return null;
-    if (policy.sourcesOnly && !extensionAllowed(relativePath, policy)) return null;
+    if (!wanted(relativePath, policy)) return null;
     const absolutePath = resolve(root, gitPath);
     if (absolutePath !== root && !absolutePath.startsWith(rootPrefix)) return null;
     try {
@@ -98,35 +122,89 @@ async function collectGitCandidates(
   return candidates.filter((candidate): candidate is Candidate => candidate !== null);
 }
 
-async function collectCandidates(
-  root: string,
-  directory: string,
-  policy: ScanPolicy,
-  candidates: Candidate[],
-): Promise<void> {
-  const entries = await opendir(directory);
+/** A directory or file met by the walk. */
+interface WalkEntry {
+  absolutePath: string;
+  /** Repository-relative with forward slashes; empty for the root. */
+  relativePath: string;
+}
 
-  for await (const entry of entries) {
-    const absolutePath = join(directory, entry.name);
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isDirectory()) {
+/**
+ * Lists the wanted regular files below the root when Git does not name them.
+ *
+ * Several directories are listed at once, so the result has no defined order.
+ * Symbolic links are not followed and excluded directories are not entered.
+ */
+async function walkWantedFiles(root: string, policy: ScanPolicy): Promise<WalkEntry[]> {
+  const found: WalkEntry[] = [];
+  const pending: WalkEntry[] = [{ absolutePath: root, relativePath: "" }];
+
+  const list = async (directory: WalkEntry): Promise<void> => {
+    const entries = await readdir(directory.absolutePath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      // An excluded name is skipped as a directory and as a file, as Git paths are.
       if (policy.excludedDirectories.has(entry.name.toLowerCase())) continue;
-      await collectCandidates(root, absolutePath, policy, candidates);
-      continue;
+      const absolutePath = join(directory.absolutePath, entry.name);
+      const relativePath = toPosixPath(
+        directory.relativePath === "" ? entry.name : `${directory.relativePath}/${entry.name}`,
+      );
+      if (entry.isDirectory()) {
+        pending.push({ absolutePath, relativePath });
+      } else if (entry.isFile() && wanted(relativePath, policy)) {
+        found.push({ absolutePath, relativePath });
+      }
     }
-    if (!entry.isFile()) continue;
-    const relativePath = toPosixPath(relative(root, absolutePath));
-    if (!directoryAllowed(relativePath, policy)) continue;
-    if (policy.sourcesOnly && !extensionAllowed(relativePath, policy)) continue;
+  };
 
-    const fileStat = await stat(absolutePath);
-    candidates.push({
-      absolutePath,
-      relativePath,
-      size: fileStat.size,
-      mtimeMs: fileStat.mtimeMs,
-    });
-  }
+  await new Promise<void>((finish, fail) => {
+    let listing = 0;
+    let failed = false;
+    const listMore = (): void => {
+      while (!failed && listing < WALK_CONCURRENCY) {
+        const directory = pending.pop();
+        if (directory === undefined) break;
+        listing += 1;
+        list(directory).then(
+          () => {
+            listing -= 1;
+            if (pending.length === 0 && listing === 0) finish();
+            else listMore();
+          },
+          (error: unknown) => {
+            failed = true;
+            fail(error);
+          },
+        );
+      }
+    };
+    listMore();
+  });
+  return found;
+}
+
+async function collectCandidates(root: string, policy: ScanPolicy): Promise<Candidate[]> {
+  const found = await walkWantedFiles(root, policy);
+  const candidates = await mapWithConcurrency(
+    found,
+    METADATA_CONCURRENCY,
+    async ({ absolutePath, relativePath }): Promise<Candidate | null> => {
+      try {
+        const fileStat = await stat(absolutePath);
+        return {
+          absolutePath,
+          relativePath,
+          size: fileStat.size,
+          mtimeMs: fileStat.mtimeMs,
+        };
+      } catch (error) {
+        // Deleted after its directory was listed; the scan sees it as absent.
+        if (isMissing(error)) return null;
+        throw error;
+      }
+    },
+  );
+  return candidates.filter((candidate): candidate is Candidate => candidate !== null);
 }
 
 async function mapWithConcurrency<T, R>(
@@ -177,6 +255,12 @@ export interface RepositoryScanOptions {
   previousFile?: ((path: string) => FileRecord | undefined) | undefined;
   captureSource?: ((path: string) => boolean) | undefined;
   forceHash?: boolean | ReadonlySet<string> | undefined;
+  /**
+   * Keeps only the eligible paths this accepts. A rejected file is never
+   * read, not even its metadata, so a caller that uses a subset of the source
+   * policy does not pay for the rest.
+   */
+  include?: ((path: string) => boolean) | undefined;
 }
 
 function mustHash(path: string, option: RepositoryScanOptions["forceHash"]): boolean {
@@ -195,11 +279,8 @@ async function discoverCandidates(
 
   const gitPaths = await gitVisiblePaths(absoluteRoot);
   const candidates = gitPaths === null
-    ? []
+    ? await collectCandidates(absoluteRoot, policy)
     : await collectGitCandidates(absoluteRoot, gitPaths, policy);
-  if (gitPaths === null) {
-    await collectCandidates(absoluteRoot, absoluteRoot, policy, candidates);
-  }
   candidates.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
   return {
     discoveryMode: gitPaths === null ? "filesystem" : "git",
@@ -238,8 +319,11 @@ export async function scanRepositoryDetailed(
   options: RepositoryScanOptions = {},
 ): Promise<RepositoryScan> {
   const absoluteRoot = resolve(root);
-  // Paths with another extension are dropped before their metadata is read.
-  const discovered = await discoverCandidates(absoluteRoot, scanPolicy(policy, true));
+  // Paths the scan does not want are dropped before their metadata is read.
+  const discovered = await discoverCandidates(
+    absoluteRoot,
+    scanPolicy(policy, true, options.include ?? null),
+  );
   const candidates = discovered.candidates.filter(
     (candidate) => candidate.size <= policy.maxFileBytes,
   );

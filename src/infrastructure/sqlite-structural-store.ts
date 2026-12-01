@@ -815,6 +815,10 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     });
   }
 
+  batch<T>(write: () => T): T {
+    return this.transaction(write);
+  }
+
   touchFile(path: string, sourceSize: number, sourceMtimeMs: number): void {
     this.transaction(() => {
       this.run(

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.11.2 - 2026-12-01
+
+### Changed
+
+- A structural refresh scans only the files a language adapter reads. Other
+  files that match the source policy, such as plain JSON or YAML, are no longer
+  read and hashed by every refresh. `filesDiscovered` in the build metrics now
+  counts the scanned files, so it equals `filesSupported`.
+- Without Git, the scanner lists up to 16 directories and reads the metadata
+  of up to 32 files at a time instead of one after another. The scan result is
+  unchanged.
+- A build commits the rows of up to 64 parsed files, and the resolved targets
+  of up to 64 files, in one transaction instead of one transaction per file.
+  A build that fails still stores the files it had parsed.
+- New projects exclude `.svn` and `.hg` directories by default. An existing
+  `.semantic-trellis/config.json` keeps its list; add the two names by hand.
+
+### Fixed
+
+- Without Git, a file deleted while the repository is scanned no longer fails
+  the scan; it is treated as absent.
+
 ## 0.11.1 - 2026-11-30
 
 ### Changed
