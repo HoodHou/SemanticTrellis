@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { FileRecord } from "../domain/model.js";
+import type { FileRecord, SourcePolicy } from "../domain/model.js";
 import {
   isStructuralDocumentLanguage,
   type FileContribution,
@@ -9,7 +9,7 @@ import {
   type StructuralBuildResult,
   type StructuralIndex,
 } from "../domain/structural.js";
-import { digestBytes, incrementalDigest } from "../infrastructure/digest.js";
+import { digestBytes } from "../infrastructure/digest.js";
 import {
   createYieldPacer,
   yieldBetweenBatches,
@@ -27,6 +27,7 @@ import {
   readVerifiedSource,
   rememberVerifiedSource,
 } from "../infrastructure/source-cache.js";
+import { stampSourceTree } from "../infrastructure/source-tree-stamp.js";
 import {
   createStructuralStore,
   discardStructuralStore,
@@ -52,6 +53,13 @@ import { EXTRACTOR_FINGERPRINT, pathMayHaveStructure } from "../structural/fresh
 import { resolutionLookupKeys, resolveFileReferences } from "../structural/resolver.js";
 
 const FILE_PAGE = 512;
+/**
+ * The largest tree whose directories are read on every probe. Reading this
+ * many directories costs about as much as one Git status, so for a larger
+ * tree asking Git is the cheaper way to learn that no file was added
+ * (ADR 0027).
+ */
+const STAMPED_DIRECTORIES = 768;
 const RESOLUTION_PAGE = 128;
 const YIELD_INTERVAL_MS = 25;
 const FINISH_ATTEMPTS = 5;
@@ -113,37 +121,28 @@ function buildResult(root: string, metrics: StructuralBuildMetrics): StructuralB
   return result;
 }
 
-interface FreshDirectoryStamp {
+/** What this process knows about a tree that Git last reported as clean. */
+interface FreshTree {
   revision: string;
-  directories: string;
+  /**
+   * The source tree stamp taken before Git was asked. Null when the tree
+   * cannot be stamped, so every probe asks Git.
+   */
+  stamp: string | null;
 }
 
-const freshDirectoryStamps = new Map<string, FreshDirectoryStamp>();
+const freshTrees = new Map<string, FreshTree>();
 
-async function directoryStampPart(directory: string): Promise<string> {
-  try {
-    const fileStat = await stat(directory);
-    return `${directory}:${fileStat.mtimeMs}\n`;
-  } catch {
-    return `${directory}:missing\n`;
-  }
-}
-
-/** A digest of the modification times of the root and every indexed directory. */
-async function directoryStamp(root: string, reader: StructuralIndexReader): Promise<string> {
-  const digest = incrementalDigest();
-  digest.update(await directoryStampPart(root));
-  let after: string | null = null;
-  for (;;) {
-    const page = reader.directoryPage(after, FILE_PAGE);
-    if (page.length === 0) break;
-    const parts = await Promise.all(
-      page.map((directory) => directoryStampPart(resolve(root, directory))),
-    );
-    for (const part of parts) digest.update(part);
-    after = page[page.length - 1] ?? null;
-  }
-  return digest.digest();
+/**
+ * Stamps every directory a scan would enter, so a file that appears in a
+ * directory without any indexed file still changes the stamp.
+ */
+function sourceTreeStamp(root: string, policy: SourcePolicy): Promise<string | null> {
+  return stampSourceTree(root, {
+    excludeDirectories: policy.excludeDirectories,
+    indexable: pathMayHaveStructure,
+    maxDirectories: STAMPED_DIRECTORIES,
+  });
 }
 
 async function indexedFilesDiffer(root: string, reader: StructuralIndexReader): Promise<boolean> {
@@ -185,25 +184,32 @@ interface StalenessProbe {
 async function probeStaleness(root: string, reader: StructuralIndexReader): Promise<StalenessProbe> {
   const header = reader.header();
   if (!header.complete || header.extractorFingerprint !== EXTRACTOR_FINGERPRINT) {
-    freshDirectoryStamps.delete(root);
+    freshTrees.delete(root);
     return { stale: true };
   }
   // Taken before Git is asked, so a file created during the probe changes the
   // next stamp and is not mistaken for part of the clean state.
-  let directories: string | null = null;
+  let stamp: string | null = null;
+  let policy: SourcePolicy | undefined;
   if (header.discoveryMode === "git") {
     if (await indexedFilesDiffer(root, reader)) {
-      freshDirectoryStamps.delete(root);
+      freshTrees.delete(root);
       return { stale: true };
     }
-    directories = await directoryStamp(root, reader);
-    const fresh = freshDirectoryStamps.get(root);
-    if (
-      fresh !== undefined &&
-      fresh.revision === header.repositoryRevision &&
-      fresh.directories === directories
-    ) {
-      return { stale: false };
+    const fresh = freshTrees.get(root);
+    // A tree that could not be stamped is not walked again until the index
+    // goes stale; until then Git answers every probe.
+    if (fresh === undefined || fresh.stamp !== null) {
+      policy = (await loadConfig(root)).source;
+      stamp = await sourceTreeStamp(root, policy);
+      if (
+        fresh !== undefined &&
+        stamp !== null &&
+        fresh.revision === header.repositoryRevision &&
+        fresh.stamp === stamp
+      ) {
+        return { stale: false };
+      }
     }
   }
   const gitState = await readGitRepositoryState(root);
@@ -211,8 +217,8 @@ async function probeStaleness(root: string, reader: StructuralIndexReader): Prom
     if (gitState.revision !== header.repositoryRevision) {
       return { stale: true, gitState };
     }
-    const config = await loadConfig(root);
-    const excluded = new Set(config.source.excludeDirectories.map((value) => value.toLowerCase()));
+    policy ??= (await loadConfig(root)).source;
+    const excluded = new Set(policy.excludeDirectories.map((value) => value.toLowerCase()));
     const untracked = new Set(gitState.untrackedPaths);
     const relevantTracked = gitState.changedPaths.filter((path) =>
       !untracked.has(path) &&
@@ -223,10 +229,7 @@ async function probeStaleness(root: string, reader: StructuralIndexReader): Prom
       directoryAllowed(path, excluded) && pathMayHaveStructure(path),
     );
     if (relevantTracked.length === 0 && structuralUntracked.length === 0) {
-      freshDirectoryStamps.set(root, {
-        revision: header.repositoryRevision ?? "",
-        directories: directories ?? await directoryStamp(root, reader),
-      });
+      freshTrees.set(root, { revision: header.repositoryRevision ?? "", stamp });
       return { stale: false, gitState };
     }
     const { createDefaultLanguageRegistry } = await import("../structural/registry.js");
@@ -238,7 +241,7 @@ async function probeStaleness(root: string, reader: StructuralIndexReader): Prom
     for (const path of gitState.untrackedPaths) {
       if (!allowed(path)) continue;
       try {
-        if ((await stat(resolve(root, path))).size <= config.source.maxFileBytes) {
+        if ((await stat(resolve(root, path))).size <= policy.maxFileBytes) {
           untrackedPaths.push(path);
         }
       } catch {
@@ -270,10 +273,7 @@ async function probeStaleness(root: string, reader: StructuralIndexReader): Prom
         return { stale: true, gitState };
       }
     }
-    freshDirectoryStamps.set(root, {
-      revision: header.repositoryRevision ?? "",
-      directories: directories ?? await directoryStamp(root, reader),
-    });
+    freshTrees.set(root, { revision: header.repositoryRevision ?? "", stamp });
     return { stale: false, gitState };
   }
   return { stale: await indexedFilesDiffer(root, reader), gitState };

@@ -86,7 +86,11 @@ the next one reuses every stored file whose hash still matches and resolves
 the files that are still marked.
 
 Read queries open the index, probe Git deltas or source stats, repair stale
-contributions once before retrying, and close the index again. Each query
+contributions once before retrying, and close the index again. A long-running
+process skips the Git probe only while every indexed file keeps its size and
+modification time and no directory of the source tree gains or loses a
+subdirectory or an indexable file, so a file created in a directory that held
+no source is found by the next read. Each query
 reads the rows it needs through indexes, so its memory follows the size of its
 result instead of the size of the repository. Source reads are verified and
 cached by content hash within a bounded least-recently-used budget, with

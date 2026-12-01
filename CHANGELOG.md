@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.11.2 - 2026-12-01
+
+### Fixed
+
+- A long-running process now finds a source file created in a directory that
+  held no indexed file: a directory with only subdirectories, with only files
+  that cannot be indexed, or with nothing in it. Since 0.10.2 a server that
+  had already seen a clean tree kept answering from the old index until some
+  other change made it ask Git. A new process was not affected.
+- A `.gitignore` rewritten in place is noticed on the next read.
+
+### Changed
+
+- The freshness stamp reads every directory a source scan would enter and
+  digests the names of its subdirectories and indexable files, instead of
+  comparing the modification times of the directories that hold indexed
+  files. A file that cannot be indexed no longer makes the next read ask Git.
+- A tree of more than 768 directories is not stamped, because reading it
+  costs as much as Git status or more; every read of such a tree asks Git.
+- A warm read costs more. On generated repositories it went from 10 to 12 ms
+  at 160 files in 57 directories, from 86 to 98 ms at 1,800 files in 761
+  directories, and from 161 to 207 ms at 4,000 files in 3,302 directories.
+  See ADR 0027.
+
 ## 0.11.1 - 2026-11-30
 
 ### Changed

@@ -68,9 +68,14 @@ The header stores repository revision and untracked state, the extractor
 fingerprint, metric totals, and whether the last build completed. Each file
 row stores its resolution metrics. An unchanged file reuses its rows without
 parsing, and a changed file replaces only its own rows. A clean Git tree whose
-revision matches the index skips the repository scan. Repeated reads compare
-indexed file and directory timestamps and skip Git status when that stamp is
-unchanged. A missing or different extractor fingerprint forces one rebuild.
+revision matches the index skips the repository scan. Repeated reads in one
+process compare the size and modification time of every indexed file and a
+stamp of the source tree, and skip Git status when both are unchanged. The
+stamp is kept in memory only. It digests, for every directory a source scan
+would enter, the names of its subdirectories and indexable files and the size
+and modification time of its `.gitignore`. A tree of more than 768 directories
+is not stamped, and every read of it asks Git. A missing or different
+extractor fingerprint forces one rebuild.
 
 The current structural cache schema is version 10, stored in the database's
 `user_version`. A database of another version is emptied and rebuilt, and a
