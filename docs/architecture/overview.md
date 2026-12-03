@@ -50,7 +50,10 @@ one exception: inside a C# host it reaches C# declarations through the host's
 binding layer. In a file that names xLua's `CS` table, the Lua adapter follows
 a host type through locals, table fields, and function results, and marks a
 call on such a value with the language of its target, so the call resolves to
-the C# declaration and to nothing else.
+the C# declaration and to nothing else. Any other reference prefers a
+declaration in its own language, and a Lua declaration can take a call that
+leaves trailing arguments out. The index records the version of these rules;
+when it differs, a refresh resolves every file again without parsing any.
 
 ### Artifact projections
 

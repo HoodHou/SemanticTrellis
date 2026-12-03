@@ -216,6 +216,13 @@ class MemoryIndexReader implements StructuralIndexReader {
     return this.symbols().filter((symbol) => symbol.qualifiedName === qualifiedName);
   }
 
+  symbolsByQualifiedSuffix(suffix: string): StructuralSymbol[] {
+    if (!suffix.includes(".")) return [];
+    return this.symbols().filter((symbol) =>
+      symbol.kind !== "file" &&
+      (symbol.qualifiedName === suffix || symbol.qualifiedName.endsWith(`.${suffix}`)));
+  }
+
   symbolsByName(name: string): StructuralSymbol[] {
     return this.symbols().filter((symbol) => symbol.name === name);
   }

@@ -104,6 +104,12 @@ export interface StructuralIndexReader {
   /** Every declaration that carries one of the ids. */
   symbolsWithIds(ids: readonly string[]): StructuralSymbol[];
   symbolsByQualifiedName(qualifiedName: string): StructuralSymbol[];
+  /**
+   * Symbols whose qualified name ends with a dot and the suffix, or is the
+   * suffix. The suffix names at least two parts, as in `Session.Submit`; file
+   * symbols are never returned.
+   */
+  symbolsByQualifiedSuffix(suffix: string): StructuralSymbol[];
   symbolsByName(name: string): StructuralSymbol[];
 
   edgesFrom(symbolIds: readonly string[]): StructuralEdge[];
@@ -246,6 +252,8 @@ export interface StructuralIndexWriter extends StructuralIndexReader {
 
   /** Marks the files that reference a changed definition name. */
   markPendingResolutions(): void;
+  /** Marks every file, for an index that was resolved by other rules. */
+  markAllForResolution(): void;
   pendingResolutionPage(limit: number): string[];
   resolutionInput(path: string): ResolutionInput | null;
   /**

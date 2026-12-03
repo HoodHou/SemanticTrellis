@@ -731,6 +731,20 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     ));
   }
 
+  symbolsByQualifiedSuffix(suffix: string): StructuralSymbol[] {
+    // Only a qualified name with a dot has its reverse stored.
+    if (!suffix.includes(".")) return [];
+    const end = reversed(suffix);
+    return orderedSymbols(this.all(
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS}
+        WHERE s.qualified_reversed >= ? AND s.qualified_reversed < (? || '/')`,
+      end,
+      end,
+    )).filter((symbol) =>
+      symbol.kind !== "file" &&
+      (symbol.qualifiedName === suffix || symbol.qualifiedName.endsWith(`.${suffix}`)));
+  }
+
   symbolsByName(name: string): StructuralSymbol[] {
     return orderedSymbols(this.all(
       `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS} WHERE s.name = ?`,
@@ -1266,6 +1280,13 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
   }
 
   // -------------------------------------------------------------- resolution
+
+  markAllForResolution(): void {
+    this.transaction(() => {
+      this.run("UPDATE files SET needs_resolution = 1 WHERE needs_resolution = 0");
+      this.markPending();
+    });
+  }
 
   markPendingResolutions(): void {
     this.transaction(() => {

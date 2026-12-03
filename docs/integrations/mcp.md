@@ -111,6 +111,8 @@ and then read each file.
   its reference.
 - When the trace reached more symbols than `limit`, `omittedSymbols` says how
   many are not listed.
+- The symbol may be written as an id, a qualified name, the end of one
+  (`Session.Submit`), or a Lua method with its colon (`Proxy:Send`).
 - A name that several symbols carry traces all of them and sets `ambiguous`.
   Where two languages use the same name on both sides of a bridge, that one
   trace shows both sides.

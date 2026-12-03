@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.12.7 - 2026-12-01
+
+### Fixed
+
+- A trace finds a symbol written as `Table:method`, as the end of its
+  qualified name (`Api.Handle` for `Game.Host.Api.Handle`), or as an id whose
+  name leaves out the namespace. Each of these missed before and cost an
+  agent another call.
+- A Lua call that passes fewer arguments than a Lua method declares resolves
+  to that method. Before, the method was ruled out by its argument count, and
+  a C# method of the same name could be taken instead: 857 such edges for one
+  name in a private repository. A reference now prefers a declaration in its
+  own language.
+- A call through a member, `self.view.run()`, no longer resolves to a method
+  of the calling declaration that shares the name.
+
+### Changed
+
+- The index records a version of the rules of resolution. When it differs, the
+  next refresh resolves every file again without parsing any. See ADR 0037.
+
 ## 0.12.6 - 2026-12-01
 
 ### Changed

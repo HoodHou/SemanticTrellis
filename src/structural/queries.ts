@@ -45,13 +45,58 @@ const SOURCE_EVIDENCE_WEIGHT = 400;
 const EVIDENCE_ONLY_BONUS = 12 + 6 + CALLABLE_BONUS;
 const EVIDENCE_BATCH = 200;
 
+/**
+ * The symbols a query names. A query is read the way people and agents write
+ * a symbol, most exact first:
+ *
+ * 1. a symbol id;
+ * 2. a qualified name, also with the colon of a Lua method: `Proxy:Send`;
+ * 3. the end of a qualified name, as in `Session.Submit` for
+ *    `Game.Host.Session.Submit`;
+ * 4. an id whose name is only the end of the qualified name, as an agent
+ *    writes it from a path and a class it has seen;
+ * 5. a bare name.
+ *
+ * The first step that finds anything answers; several symbols are an
+ * ambiguous answer, not a miss.
+ */
 export function resolveSymbolQuery(source: StructuralIndexSource, query: string): StructuralSymbol[] {
   const reader = structuralReader(source);
   const byId = reader.symbolsWithId(query);
   if (byId.length > 0) return byId;
-  const byQualifiedName = reader.symbolsByQualifiedName(query);
-  if (byQualifiedName.length > 0) return byQualifiedName;
-  return reader.symbolsByName(query);
+  const mark = query.indexOf("#");
+  if (mark < 0) {
+    const byQualifiedName = reader.symbolsByQualifiedName(query);
+    if (byQualifiedName.length > 0) return byQualifiedName;
+    // `Table:method` is how Lua writes and calls a method of `Table`.
+    const dotted = query.replace(/:+/g, ".");
+    if (dotted !== query) {
+      const byDottedName = reader.symbolsByQualifiedName(dotted);
+      if (byDottedName.length > 0) return byDottedName;
+    }
+    const bySuffix = reader.symbolsByQualifiedSuffix(dotted);
+    if (bySuffix.length > 0) return bySuffix;
+    return reader.symbolsByName(query);
+  }
+  // `path#kind:Name`, where Name may leave out the namespace.
+  const path = query.slice(0, mark);
+  const rest = query.slice(mark + 1);
+  const colon = rest.indexOf(":");
+  const kind = colon < 0 ? null : rest.slice(0, colon);
+  const name = colon < 0 ? rest : rest.slice(colon + 1);
+  if (name.length === 0) return [];
+  const candidates = [
+    ...reader.symbolsByQualifiedName(name),
+    ...reader.symbolsByQualifiedSuffix(name),
+    ...(name.includes(".") ? [] : reader.symbolsByName(name)),
+  ];
+  const seen = new Set<string>();
+  return candidates.filter((symbol) => {
+    if (symbol.path !== path || (kind !== null && symbol.kind !== kind)) return false;
+    if (seen.has(symbol.id)) return false;
+    seen.add(symbol.id);
+    return true;
+  });
 }
 
 function normalizedWords(value: string): string[] {
