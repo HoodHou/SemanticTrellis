@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.12.8 - 2026-12-08
+
+### Changed
+
+- A trace of a class or a table lists its members: functions and methods
+  first, 40 unless told otherwise, with a count of the rest. A class whose
+  returned source is whole does not list them again. Over MCP they come under
+  the path of their file, in the form of a file outline.
+- A trace whose callers were asked for and that finds no resolved reference to
+  its focus lists the lines of text that name it, outside its own
+  declarations. This finds a property that is only read, a method that is
+  handed over by its name in a string, and a class that a table of names
+  refers to. A name that is on more than 40 lines is searched again behind
+  the class or table that declares it. The lines are text, not edges, and are
+  returned in a field of their own with the regular expression that was
+  searched. See ADR 0038.
+- In a private repository, 12 of the 16 traces that had come back empty in an
+  agent test now return members or such lines. A search takes 70 to 160 ms on
+  4,273 files and is not run when a trace finds a caller. In a repeat of the
+  agent test no dead end was followed by a text search any more; the number
+  of requests in a session did not change.
+- The CLI `trace` command prints the members and the mentions, and its JSON
+  output carries `members` and `mentions`.
+
 ## 0.12.7 - 2026-12-01
 
 ### Fixed

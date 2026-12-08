@@ -148,6 +148,13 @@ its nearest callers and callees in turn. Over MCP a trace returns that source
 within a budget, each caller around the line of its reference, and lists a
 bounded number of symbols, nearest first, with a count of the rest.
 
+A trace also answers where the graph has no edge to follow. A focus that is a
+class or a table lists its members, unless the returned source already shows
+them. A focus whose callers were asked for and that no resolved reference
+leads to lists the lines of text that name it, outside its own declarations.
+Those lines come from a search of the indexed source at query time; they are
+not edges and are not stored.
+
 ### Curator proposals
 
 An AI curator never writes the graph directly. It emits a patch containing

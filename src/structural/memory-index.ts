@@ -12,6 +12,7 @@ import type {
   StructuralIndexHeader,
   StructuralIndexReader,
   StructuralIndexTotals,
+  SymbolMembers,
   SymbolOutline,
   SymbolSearchCandidate,
   TermFrequencies,
@@ -225,6 +226,37 @@ class MemoryIndexReader implements StructuralIndexReader {
 
   symbolsByName(name: string): StructuralSymbol[] {
     return this.symbols().filter((symbol) => symbol.name === name);
+  }
+
+  membersOf(
+    declarations: readonly StructuralSymbol[],
+    first: readonly StructuralSymbolKind[],
+    limit: number,
+  ): SymbolMembers {
+    const qualifiedName = declarations[0]?.qualifiedName;
+    if (qualifiedName === undefined) return { symbols: [], total: 0 };
+    const parents = new Set(declarations.map((symbol) => symbol.id));
+    const leading = new Set(first);
+    // Files in plain text order, as a stored index reads them; the position in
+    // a file is kept.
+    const members = this.symbols()
+      .filter((symbol) =>
+        symbol.parentId !== null &&
+        parents.has(symbol.parentId) &&
+        symbol.qualifiedName.startsWith(`${qualifiedName}.`))
+      .sort((left, right) => compareText(left.path, right.path));
+    const taken = [
+      ...members.filter((symbol) => leading.has(symbol.kind)),
+      ...members.filter((symbol) => !leading.has(symbol.kind)),
+    ].slice(0, Math.max(0, Math.floor(limit)));
+    const ordered = taken.sort((left, right) => left.path.localeCompare(right.path));
+    return {
+      symbols: [
+        ...ordered.filter((symbol) => leading.has(symbol.kind)),
+        ...ordered.filter((symbol) => !leading.has(symbol.kind)),
+      ],
+      total: members.length,
+    };
   }
 
   private edgesOf(

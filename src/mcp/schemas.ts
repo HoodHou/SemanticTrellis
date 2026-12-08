@@ -332,6 +332,30 @@ export const structuralTraceOutputSchema = z.object({
     // Given only when the trace reached more symbols than `limit` lists.
     omittedSymbols: z.number().int().positive().optional(),
     edges: z.array(compactEdgesSchema),
+    // Given for a class or table in the focus, unless its source shows them.
+    members: z.array(z.object({
+      path: z.string(),
+      symbols: z.array(compactFileSymbolSchema),
+    })).optional(),
+    omittedMembers: z.number().int().positive().optional(),
+    // Given when the callers were asked for and no resolved reference leads
+    // to the focus: the lines of text that name it.
+    mentions: z.object({
+      pattern: z.string(),
+      total: z.number().int().nonnegative(),
+      groups: z.array(z.object({
+        symbol: z.string(),
+        totalHits: z.number().int().positive().optional(),
+        hits: z.array(z.object({
+          line: z.number().int().positive(),
+          text: z.string(),
+        })),
+      })),
+      broader: z.object({
+        pattern: z.string(),
+        total: z.number().int().nonnegative(),
+      }).optional(),
+    }).optional(),
     suggestions: z.array(compactSymbolSchema.extend({ score: z.number() })),
   }),
   sourceContexts: z.array(compactSourceSchema),

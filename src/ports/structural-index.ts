@@ -50,6 +50,12 @@ export interface SymbolOutline {
   endLine: number;
 }
 
+/** Some of the symbols a declaration contains, and how many it contains. */
+export interface SymbolMembers {
+  symbols: StructuralSymbol[];
+  total: number;
+}
+
 export interface SymbolSearchCandidate {
   symbol: StructuralSymbol;
   inDegree: number;
@@ -111,6 +117,17 @@ export interface StructuralIndexReader {
    */
   symbolsByQualifiedSuffix(suffix: string): StructuralSymbol[];
   symbolsByName(name: string): StructuralSymbol[];
+  /**
+   * The symbols whose parent is one of the declarations, at most `limit` of
+   * them: those of the kinds in `first` before the others, each part ordered
+   * by file path and position. The declarations share one qualified name, as
+   * the parts of a partial class do.
+   */
+  membersOf(
+    declarations: readonly StructuralSymbol[],
+    first: readonly StructuralSymbolKind[],
+    limit: number,
+  ): SymbolMembers;
 
   edgesFrom(symbolIds: readonly string[]): StructuralEdge[];
   edgesTo(symbolIds: readonly string[]): StructuralEdge[];

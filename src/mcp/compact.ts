@@ -103,21 +103,39 @@ function regularId(symbol: StructuralSymbol): string {
     : `${symbol.path}#${symbol.kind}:${symbol.qualifiedName}`;
 }
 
+/** A symbol listed under the path of its file. */
+function compactFileSymbol(symbol: StructuralSymbol): CompactFileSymbol {
+  return {
+    kind: symbol.kind,
+    name: symbol.qualifiedName,
+    lines: lines(symbol),
+    ...signature(symbol),
+    ...(symbol.id === regularId(symbol) ? {} : { id: symbol.id }),
+    ...(symbol.partial ? { partial: true as const } : {}),
+  };
+}
+
 export function compactFileSymbols(result: FileSymbolsResult) {
   return {
     // The one file the request resolved to; a base name is answered by its path.
     path: result.symbols[0]?.path ?? result.file,
-    symbols: result.symbols.map((symbol): CompactFileSymbol => ({
-      kind: symbol.kind,
-      name: symbol.qualifiedName,
-      lines: lines(symbol),
-      ...signature(symbol),
-      ...(symbol.id === regularId(symbol) ? {} : { id: symbol.id }),
-      ...(symbol.partial ? { partial: true as const } : {}),
-    })),
+    symbols: result.symbols.map(compactFileSymbol),
     sourceContexts: result.sourceContexts.map(compactSource),
     ...refreshed(result.build),
   };
+}
+
+/** The members of the focus by file, each path once. */
+function compactMembers(result: TraceResult): Array<{ path: string; symbols: CompactFileSymbol[] }> {
+  const files = new Map<string, CompactFileSymbol[]>();
+  for (const group of result.members) {
+    for (const member of group.members) {
+      const symbols = files.get(member.path) ?? [];
+      symbols.push(compactFileSymbol(member));
+      files.set(member.path, symbols);
+    }
+  }
+  return [...files].map(([path, symbols]) => ({ path, symbols }));
 }
 
 export interface CompactEdges {
@@ -140,6 +158,9 @@ export function compactTrace(result: TraceResult) {
     group.from.push(edge.from);
     groups.set(key, group);
   }
+  const members = compactMembers(result);
+  const omittedMembers = result.members.reduce((total, group) => total + group.omitted, 0);
+  const mentions = result.mentions;
   return {
     trace: {
       query: result.trace.query,
@@ -153,6 +174,27 @@ export function compactTrace(result: TraceResult) {
       // ones listed; absent when every symbol is listed.
       ...(result.omittedSymbols > 0 ? { omittedSymbols: result.omittedSymbols } : {}),
       edges: [...groups.values()],
+      // What a class or table in the focus declares, as a file outline lists
+      // it: the id of a member is `<path>#<kind>:<name>` unless `id` is given.
+      ...(members.length > 0 ? { members } : {}),
+      ...(omittedMembers > 0 ? { omittedMembers } : {}),
+      // Lines of text that name a focus without resolved callers; they are
+      // not edges. Absent when no search ran.
+      ...(mentions === null
+        ? {}
+        : {
+          mentions: {
+            pattern: mentions.pattern,
+            total: mentions.total,
+            groups: mentions.groups.map((group) => ({
+              symbol: group.symbolId,
+              // Given only when the symbol has more matching lines than listed.
+              ...(group.totalHits > group.hits.length ? { totalHits: group.totalHits } : {}),
+              hits: group.hits,
+            })),
+            ...(mentions.broader === undefined ? {} : { broader: mentions.broader }),
+          },
+        }),
       suggestions: result.trace.suggestions.map((suggestion) => ({
         ...compactSymbol(suggestion.symbol),
         score: suggestion.score,

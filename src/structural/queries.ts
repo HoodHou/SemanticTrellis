@@ -642,6 +642,70 @@ export function nearestOfTrace(
   };
 }
 
+// The kinds that declare members. A Lua table is a module, or a variable when
+// a call creates it, as a class library does.
+const MEMBER_HOLDER_KINDS = new Set<StructuralSymbolKind>([
+  "module",
+  "class",
+  "interface",
+  "struct",
+  "record",
+  "type",
+  "enum",
+  "variable",
+]);
+const MEMBERS_LISTED_FIRST: readonly StructuralSymbolKind[] = [...CALLABLE_SEARCH_KINDS];
+
+/** Whether a symbol of this kind can declare members, as a class or a table does. */
+export function holdsMembers(symbol: StructuralSymbol): boolean {
+  return MEMBER_HOLDER_KINDS.has(symbol.kind);
+}
+
+/** What the declarations of one qualified name contain. */
+export interface DeclaredMembers {
+  /** The qualified name the members are declared under. */
+  of: string;
+  /** Functions and methods first, then the rest; each part in file order. */
+  members: StructuralSymbol[];
+  /** How many members there are, listed or not. */
+  total: number;
+}
+
+/**
+ * The members of the classes and tables among the symbols, at most `limit` of
+ * them in all. The parts of a partial class answer as one. A symbol that
+ * declares no member is left out.
+ *
+ * Nothing references a class by calling it, so a trace of one has few edges;
+ * what an agent asks next is what the class contains.
+ */
+export function declaredMembers(
+  source: StructuralIndexSource,
+  symbols: readonly StructuralSymbol[],
+  limit: number,
+): DeclaredMembers[] {
+  const reader = structuralReader(source);
+  const holders = new Map<string, StructuralSymbol[]>();
+  for (const symbol of symbols) {
+    if (!holdsMembers(symbol)) continue;
+    const declarations = holders.get(symbol.qualifiedName) ?? [];
+    declarations.push(symbol);
+    holders.set(symbol.qualifiedName, declarations);
+  }
+  if (holders.size === 0) return [];
+  return reader.snapshot(() => {
+    let room = Math.max(0, Math.floor(limit));
+    const output: DeclaredMembers[] = [];
+    for (const [of, declarations] of holders) {
+      const found = reader.membersOf(declarations, MEMBERS_LISTED_FIRST, room);
+      if (found.total === 0) continue;
+      room -= found.symbols.length;
+      output.push({ of, members: found.symbols, total: found.total });
+    }
+    return output;
+  });
+}
+
 export function symbolsForFile(source: StructuralIndexSource, fileQuery: string): StructuralSymbol[] {
   const reader = structuralReader(source);
   const normalized = fileQuery.replace(/\\/g, "/");
