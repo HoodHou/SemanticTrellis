@@ -441,11 +441,32 @@ export function selectCalleeCruxSymbols(
   });
 }
 
-export function traceStructuralGraph(
+/** The most levels a trace walks on either side of its focus. */
+export const MAX_TRACE_DEPTH = 8;
+
+/** How far a followed chain is walked. */
+interface ChainRoom {
+  /** The levels that are walked whatever they reach. */
+  levels: number;
+  /** The symbols the walk may reach in all, the focus included. */
+  symbols: number;
+  /** The symbols it may reach past those levels. */
+  beyond: number;
+}
+
+/**
+ * Walks the references around the symbols a query names, one level at a time.
+ * With `room`, the walk is a followed chain: past its first levels it goes on
+ * for as long as it has reached no more symbols than its room, and the trace
+ * says how many levels it walked. Without it, the walk takes `depth` levels
+ * and the trace says so.
+ */
+function walkTrace(
   source: StructuralIndexSource,
   query: string,
-  direction: TraceDirection = "incoming",
-  depth = 1,
+  direction: TraceDirection,
+  depth: number,
+  room: ChainRoom | null,
 ): StructuralTrace {
   const reader = structuralReader(source);
   const safeDepth = Math.max(0, Math.floor(depth));
@@ -455,7 +476,7 @@ export function traceStructuralGraph(
       return {
         query,
         direction,
-        depth: safeDepth,
+        depth: room === null ? safeDepth : 0,
         found: false,
         focus: [],
         symbols: [],
@@ -476,7 +497,15 @@ export function traceStructuralGraph(
     const seenUpward = new Set(upward);
     const seenDownward = new Set(downward);
 
+    let walked = 0;
+    let within = 0;
     for (let level = 0; level < safeDepth; level += 1) {
+      if (room !== null && level >= room.levels) {
+        if (level === room.levels) within = selected.size;
+        // A followed chain stops after the level that reached more than can
+        // be listed: nothing farther would be.
+        if (selected.size > room.symbols || selected.size - within > room.beyond) break;
+      }
       const nextUpward = new Set<string>();
       const nextDownward = new Set<string>();
       if (upward.size > 0) {
@@ -498,6 +527,7 @@ export function traceStructuralGraph(
         }
       }
       if (nextUpward.size === 0 && nextDownward.size === 0) break;
+      walked = level + 1;
       upward = nextUpward;
       downward = nextDownward;
     }
@@ -506,7 +536,7 @@ export function traceStructuralGraph(
     return {
       query,
       direction,
-      depth: safeDepth,
+      depth: room === null ? safeDepth : walked,
       found: true,
       focus: [...focus].sort((left, right) => left.id.localeCompare(right.id)),
       symbols: [...selected]
@@ -517,6 +547,49 @@ export function traceStructuralGraph(
       ambiguous: focus.length > 1,
       suggestions: [],
     };
+  });
+}
+
+/** The symbols within `depth` references of the symbols a query names. */
+export function traceStructuralGraph(
+  source: StructuralIndexSource,
+  query: string,
+  direction: TraceDirection = "incoming",
+  depth = 1,
+): StructuralTrace {
+  return walkTrace(source, query, direction, depth, null);
+}
+
+/**
+ * The chain through the symbols a query names, as far as it goes: callers of
+ * callers upward and callees of callees downward. The first `levels` levels
+ * are walked as `traceStructuralGraph` walks them. Past them the walk ends
+ * when nothing is left to follow, when `MAX_TRACE_DEPTH` levels are walked, or
+ * when it has reached more than `maxSymbols` symbols, or more than `maxBeyond`
+ * past those levels. `depth` of the trace is the number of levels that added
+ * a symbol.
+ *
+ * How far a chain goes is not known before it is walked. A caller that had to
+ * choose a depth asked again for every level it had guessed too few.
+ *
+ * The level that passes the room is walked whole, so a trace with more
+ * symbols than its room says that the chain goes on, and `nearestOfTrace`
+ * keeps the nearest of them. One level costs two reads of the index however
+ * many symbols it reaches, and a chain is walked at most one level past its
+ * room.
+ */
+export function followStructuralChain(
+  source: StructuralIndexSource,
+  query: string,
+  direction: TraceDirection,
+  maxSymbols: number,
+  maxBeyond: number = maxSymbols,
+  levels = 1,
+): StructuralTrace {
+  return walkTrace(source, query, direction, MAX_TRACE_DEPTH, {
+    levels: Math.max(1, Math.floor(levels)),
+    symbols: Math.max(0, Math.floor(maxSymbols)),
+    beyond: Math.max(0, Math.floor(maxBeyond)),
   });
 }
 
@@ -622,16 +695,28 @@ export function traceReadingOrder(trace: StructuralTrace): TraceReadingStep[] {
  * reading order and the edges between them. Focus symbols are always kept. A
  * symbol is kept only after everything nearer on its side, so every kept
  * symbol is still connected to the focus.
+ *
+ * With `maxBeyond`, no more than that many of the kept symbols are farther
+ * from the focus than `levels` levels. The symbols within those levels are
+ * what a trace is asked for; a chain behind them is followed as far as it is
+ * worth its size.
  */
 export function nearestOfTrace(
   trace: StructuralTrace,
   maxSymbols: number,
+  maxBeyond?: number,
+  levels = 1,
 ): { trace: StructuralTrace; omittedSymbols: number } {
   const room = Math.max(trace.focus.length, Math.floor(maxSymbols));
-  if (trace.symbols.length <= room) return { trace, omittedSymbols: 0 };
-  const kept = new Set(
-    traceReadingOrder(trace).slice(0, room).map((step) => step.symbol.id),
-  );
+  const steps = traceReadingOrder(trace);
+  let beyond = maxBeyond === undefined ? Infinity : Math.max(0, Math.floor(maxBeyond));
+  const nearest = steps.slice(0, room).filter((step) => {
+    if (step.level <= levels) return true;
+    beyond -= 1;
+    return beyond >= 0;
+  });
+  if (nearest.length === trace.symbols.length) return { trace, omittedSymbols: 0 };
+  const kept = new Set(nearest.map((step) => step.symbol.id));
   return {
     trace: {
       ...trace,

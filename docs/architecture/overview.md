@@ -148,6 +148,15 @@ its nearest callers and callees in turn. Over MCP a trace returns that source
 within a budget, each caller around the line of its reference, and lists a
 bounded number of symbols, nearest first, with a count of the rest.
 
+A trace takes a given number of levels and can then follow the chain. A
+followed chain is walked level after level until it ends or has reached more
+symbols than it may list, and one level past that at most. Past the levels
+that were asked for it lists a symbol only with its source, so its length is
+set by the source budget and not by a depth the caller had to guess. The CLI
+follows the chain with `--follow` and the library with an option. The MCP
+tool takes the depth it is given and no more: in an agent test a followed
+chain saved no request and made every answer larger. See ADR 0039.
+
 A trace also answers where the graph has no edge to follow. A focus that is a
 class or a table lists its members, unless the returned source already shows
 them. A focus whose callers were asked for and that no resolved reference

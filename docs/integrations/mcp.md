@@ -111,6 +111,10 @@ and then read each file.
   its reference.
 - When the trace reached more symbols than `limit`, `omittedSymbols` says how
   many are not listed.
+- A trace takes `depth` levels and stops. The CLI can follow a chain to its
+  end with `--follow`; the tool does not, because in an agent test that saved
+  no request and made every answer larger. See
+  [ADR 0039](../adr/0039-a-trace-can-follow-the-chain.md).
 - The symbol may be written as an id, a qualified name, the end of one
   (`Session.Submit`), or a Lua method with its colon (`Proxy:Send`).
 - A name that several symbols carry traces all of them and sets `ambiguous`.
