@@ -94,6 +94,7 @@ strellis structure [repository]
 strellis grep <pattern> [repository] --in src --context-lines 2 --include-body
 strellis symbols <file> [repository] --include-body
 strellis trace <symbol> [repository] --direction incoming --depth 2 --include-body
+strellis trace <symbol> [repository] --direction both --follow --include-body
 strellis search-symbols <query> [repository]
 strellis ask <query> [repository] --in src
 strellis mcp [repository] [--mode query]

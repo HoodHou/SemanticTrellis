@@ -37,7 +37,7 @@ Usage:
   strellis structure [repository] [--json]
   strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--json]
   strellis symbols <file> [repository] [--include-body] [--json]
-  strellis trace <symbol> [repository] [--direction incoming|outgoing|both] [--depth N] [--include-body] [--json]
+  strellis trace <symbol> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--json]
   strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--json]
   strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--json]
   strellis mcp [repository] [--mode query]
@@ -365,6 +365,8 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         if (!new Set(["incoming", "outgoing", "both"]).has(direction)) {
           throw new Error("--direction must be incoming, outgoing, or both.");
         }
+        // Past the depth, the chain as far as it goes.
+        const follow = parsed.flags.has("--follow");
         const result = await traceProjectStructure(
           rootFrom(parsed.positionals[1]),
           query,
@@ -372,6 +374,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           positiveInteger(parsed.options.get("--depth"), 1, "--depth"),
           parsed.flags.has("--refresh"),
           {
+            followChain: follow,
             includeBody: parsed.flags.has("--include-body"),
             maxSourceCharacters: positiveInteger(
               parsed.options.get("--max-source-characters"),
@@ -386,7 +389,11 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         } else {
           io.out(
             `Trace ${JSON.stringify(query)}: ${result.trace.symbols.length} symbols, ` +
-              `${result.trace.edges.length} edges${result.trace.ambiguous ? " (ambiguous focus)" : ""}.`,
+              `${result.trace.edges.length} edges${result.trace.ambiguous ? " (ambiguous focus)" : ""}` +
+              `${follow ? `, levels followed: ${result.trace.depth}` : ""}` +
+              `${result.omittedSymbols > 0
+                ? `; reached and not listed: ${result.omittedSymbols}`
+                : ""}.`,
           );
           for (const edge of result.trace.edges) io.out(`${edge.from} -${edge.kind}-> ${edge.to}`);
           if (!result.trace.found) {

@@ -8,6 +8,7 @@ import type {
 import type { StructuralIndexReader } from "../ports/structural-index.js";
 import {
   declaredMembers,
+  followStructuralChain,
   holdsMembers,
   nearestOfTrace,
   symbolsForFile,
@@ -80,8 +81,13 @@ export interface TraceMentions {
 }
 
 export interface TraceResult {
+  /** For a followed chain, `depth` is the number of levels that are listed. */
   trace: StructuralTrace;
-  /** Symbols the trace reached and `maxSymbols` left out; 0 without that option. */
+  /**
+   * Symbols the trace reached and does not list: those farther than
+   * `maxSymbols` and, in a followed chain, those its source budget did not
+   * reach. Above 0 the chain goes on past what is listed.
+   */
   omittedSymbols: number;
   /**
    * The members of each class or table in the focus, unless the returned
@@ -197,6 +203,11 @@ interface SourceRequest {
   aroundLine?: number | undefined;
 }
 
+/** The characters of source one result may return. */
+function sourceBudget(maxSourceCharacters: number | undefined): number {
+  return Math.max(0, Math.min(200_000, Math.floor(maxSourceCharacters ?? 20_000)));
+}
+
 /** Source for each request in order, until the character budget is used up. */
 async function collectSourceContexts(
   root: string,
@@ -204,10 +215,7 @@ async function collectSourceContexts(
   maxSourceCharacters: number | undefined,
   hashes: ReadonlyMap<string, string>,
 ): Promise<StructuralSymbolSource[]> {
-  let remaining = Math.max(
-    0,
-    Math.min(200_000, Math.floor(maxSourceCharacters ?? 20_000)),
-  );
+  let remaining = sourceBudget(maxSourceCharacters);
   const sources = new Map<string, string>();
   const output: StructuralSymbolSource[] = [];
   for (const request of requests) {
@@ -261,10 +269,27 @@ export interface TraceSourceOptions {
   /** The most lines of any other symbol to return; the whole symbol when undefined. */
   neighborLines?: number | undefined;
   /**
-   * The most symbols to return, nearest to the focus first; every symbol the
-   * trace reached when undefined. The result says how many were left out.
+   * The most lines of a symbol reached downward, which is what the focus goes
+   * on to do; `neighborLines` when undefined.
+   */
+  calleeLines?: number | undefined;
+  /**
+   * The most symbols to return, nearest to the focus first. When undefined, a
+   * trace returns every symbol it reached and a followed chain returns 30.
+   * The result says how many were left out.
    */
   maxSymbols?: number | undefined;
+  /**
+   * Go on past `depth` along the chain, level after level, for as long as
+   * `maxSymbols`, `maxChainSymbols`, and the source budget reach. A depth of
+   * 0 asks for the focus alone and follows nothing.
+   */
+  followChain?: boolean;
+  /**
+   * The most symbols a followed chain returns from past `depth`; 12 when
+   * undefined.
+   */
+  maxChainSymbols?: number | undefined;
   /** The most members of the focus to list; 40 when undefined. */
   maxMembers?: number | undefined;
   /** The most lines that mention the focus to list; 12 when undefined. */
@@ -277,6 +302,12 @@ export interface TraceSourceOptions {
   repairStale?: boolean;
 }
 
+// The symbols a followed chain lists when its caller names no number.
+const FOLLOWED_SYMBOLS = 30;
+// Of them, those past the depth that was asked for. Each costs its entry, its
+// edge, and its source, and a chain of short functions would otherwise return
+// more names than text for one budget of source.
+const CHAIN_SYMBOLS = 12;
 const MEMBERS_LISTED = 40;
 // The members read for one trace. A search for mentions leaves their lines
 // out, so more are read than listed.
@@ -458,11 +489,52 @@ async function getTraceSourceContexts(
     if (step.importOnly) continue;
     requests.push({
       symbol: step.symbol,
-      maxLines: step.level === 0 ? options.focusLines : options.neighborLines,
+      maxLines: step.level === 0
+        ? options.focusLines
+        // A symbol reached downward has no line to be shown around.
+        : step.line === null
+          ? options.calleeLines ?? options.neighborLines
+          : options.neighborLines,
       aroundLine: step.line ?? undefined,
     });
   }
   return collectSourceContexts(root, requests, options.maxSourceCharacters, hashes);
+}
+
+/**
+ * The part of a followed chain that its source reached.
+ *
+ * A chain is followed to be read. A symbol past the levels that were asked
+ * for that comes after the last one whose source fitted the budget would be a
+ * name without its source, and a caller would ask for it again; the edge that
+ * leads to it is in the source of the symbol before it. The symbols within
+ * those levels stay listed as a trace of that depth lists them.
+ */
+function chainWithinSource(
+  trace: StructuralTrace,
+  sourceContexts: readonly StructuralSymbolSource[],
+  maxSourceCharacters: number | undefined,
+  levels: number,
+): { trace: StructuralTrace; dropped: number } {
+  const used = sourceContexts.reduce((total, source) => total + source.context.text.length, 0);
+  // The budget was not used up, so no symbol went without source for it.
+  if (used < sourceBudget(maxSourceCharacters)) return { trace, dropped: 0 };
+  const steps = traceReadingOrder(trace);
+  const withSource = new Set(sourceContexts.map((source) => source.symbolId));
+  let last = -1;
+  steps.forEach((step, index) => {
+    if (withSource.has(step.symbol.id)) last = index;
+  });
+  const listed = steps.filter((step, index) => step.level <= levels || index <= last);
+  const kept = new Set(listed.map((step) => step.symbol.id));
+  return {
+    trace: {
+      ...trace,
+      symbols: trace.symbols.filter((symbol) => kept.has(symbol.id)),
+      edges: trace.edges.filter((edge) => kept.has(edge.from) && kept.has(edge.to)),
+    },
+    dropped: trace.symbols.length - kept.size,
+  };
 }
 
 export async function getFileSymbols(
@@ -496,6 +568,11 @@ export async function getFileSymbols(
 /**
  * Follows the references of a symbol and returns the chain with its source.
  *
+ * The trace takes `depth` levels. With `followChain` it then goes on along the
+ * chain, level after level, nearest first, for as long as its room and the
+ * source budget reach. The caller then does not have to know how long the
+ * chain is, and does not ask again for the level after the one it guessed.
+ *
  * A focus that is a class or a table also answers with its members. A focus
  * whose callers were asked for and that no resolved reference leads to also
  * answers with the lines of text that name it.
@@ -512,11 +589,19 @@ export async function traceProjectStructure(
     root,
     { refresh, repairStale: options.repairStale !== false },
     async (index, build) => {
-      const { trace, omittedSymbols, hashes, held, unreferenced } = index.snapshot(() => {
-        const whole = traceStructuralGraph(index, query, direction, depth);
-        const nearest = options.maxSymbols === undefined
+      const levels = Math.max(0, Math.floor(depth));
+      const followed = options.followChain === true && levels > 0;
+      const room = options.maxSymbols ?? (followed ? FOLLOWED_SYMBOLS : undefined);
+      const chainRoom = options.maxChainSymbols ?? CHAIN_SYMBOLS;
+      const reached = index.snapshot(() => {
+        const whole = followed
+          ? followStructuralChain(index, query, direction, room ?? FOLLOWED_SYMBOLS, chainRoom, levels)
+          : traceStructuralGraph(index, query, direction, depth);
+        const nearest = room === undefined
           ? { trace: whole, omittedSymbols: 0 }
-          : nearestOfTrace(whole, options.maxSymbols);
+          : followed
+            ? nearestOfTrace(whole, room, chainRoom, levels)
+            : nearestOfTrace(whole, room);
         const focusIds = new Set(whole.focus.map((symbol) => symbol.id));
         return {
           ...nearest,
@@ -524,12 +609,32 @@ export async function traceProjectStructure(
           held: declaredMembers(index, whole.focus, MEMBERS_READ),
           // The callers were asked for and the whole trace found none.
           unreferenced: whole.found &&
-            whole.depth > 0 &&
+            levels > 0 &&
             direction !== "outgoing" &&
             !whole.edges.some((edge) => focusIds.has(edge.to)),
         };
       });
-      const sourceContexts = await getTraceSourceContexts(root, trace, options, hashes);
+      const { hashes, held, unreferenced } = reached;
+      const sourceContexts = await getTraceSourceContexts(root, reached.trace, options, hashes);
+      let trace = reached.trace;
+      let omittedSymbols = reached.omittedSymbols;
+      if (followed) {
+        if (options.includeBody === true) {
+          const within = chainWithinSource(
+            trace,
+            sourceContexts,
+            options.maxSourceCharacters,
+            levels,
+          );
+          trace = within.trace;
+          omittedSymbols += within.dropped;
+        }
+        // The levels that are listed, which may be fewer than were walked.
+        trace = {
+          ...trace,
+          depth: Math.max(0, ...traceReadingOrder(trace).map((step) => step.level)),
+        };
+      }
       let mentions: TraceMentions | null = null;
       if (unreferenced) {
         try {

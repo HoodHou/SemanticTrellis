@@ -15,6 +15,7 @@ import type { StructuralIndex, TraceDirection } from "../src/domain/structural.j
 import type { StructuralIndexReader } from "../src/ports/structural-index.js";
 import { createMemoryIndexReader } from "../src/structural/memory-index.js";
 import {
+  followStructuralChain,
   resolveSymbolQuery,
   searchStructuralSymbols,
   selectCalleeCruxSymbols,
@@ -204,6 +205,12 @@ describe("structural readers", () => {
               traceStructuralGraph(reader, query, direction, depth),
               `${query} | ${direction} | ${depth}`,
             ).toEqual(traceStructuralGraph(memory, query, direction, depth));
+          }
+          for (const room of [1, 30]) {
+            expect(
+              followStructuralChain(reader, query, direction, room, 2),
+              `${query} | ${direction} | followed ${room}`,
+            ).toEqual(followStructuralChain(memory, query, direction, room, 2));
           }
         }
       }

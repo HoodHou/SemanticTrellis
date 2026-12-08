@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.12.9 - 2026-12-08
+
+### Added
+
+- `strellis trace --follow`, and the library option `followChain`: a trace
+  takes `--depth` levels and then follows the chain, callers of callers
+  upward and callees of callees downward, until it ends, 8 levels are walked,
+  or it has reached more symbols than it lists. It lists 30 symbols, at most
+  12 of them from past the depth. With `--include-body` a followed chain is
+  as long as its source budget: past the depth, a symbol is listed only with
+  its source.
+- The first line of `strellis trace --follow` says how many levels were
+  followed and how many symbols were reached and are not listed.
+- The library option `calleeLines` gives the symbols a trace reaches downward
+  their own share of lines.
+
+### Notes
+
+- The MCP trace tool is unchanged and does not follow the chain. With
+  following as its behavior, an agent in a private repository stopped asking
+  for the next level of a chain the index holds, 5 such traces where there
+  had been 11, and made as many requests as before: 11.0 in a session against
+  9.8, where the sessions that do not call the tool went from 7.8 to 8.7.
+  The same traces returned 37% more characters. See ADR 0039.
+
 ## 0.12.8 - 2026-12-08
 
 ### Changed

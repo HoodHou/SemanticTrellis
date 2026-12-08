@@ -5,6 +5,8 @@ import {
   type StructuralSymbol,
 } from "../src/domain/structural.js";
 import {
+  followStructuralChain,
+  MAX_TRACE_DEPTH,
   nearestOfTrace,
   searchStructuralSymbols,
   traceReadingOrder,
@@ -197,6 +199,82 @@ describe("structural trace", () => {
     ]);
     // The focus is the answer to the name and is never left out.
     expect(ids(nearestOfTrace(whole, 0).trace.symbols)).toEqual(["focus"]);
+  });
+
+  it("follows a chain to its ends and says how many levels it walked", () => {
+    const names = Array.from({ length: 6 }, (_, index) => `step${index}`);
+    const line = indexOf(
+      names.map((name) => symbol(name)),
+      names.slice(1).map((name, index): [string, string] => [names[index] ?? "", name]),
+    );
+
+    const down = followStructuralChain(line, "step0", "outgoing", 30);
+    expect(ids(down.symbols)).toEqual(names);
+    expect(down.depth).toBe(5);
+    // From the middle, the longer side says how far the walk went.
+    const middle = followStructuralChain(line, "step2", "both", 30);
+    expect(ids(middle.symbols)).toEqual(names);
+    expect(middle.depth).toBe(3);
+    expect(followStructuralChain(line, "step2", "incoming", 30).depth).toBe(2);
+    // The same symbols and edges as a trace that was told the depth.
+    expect({ ...down, depth: 8 }).toEqual(traceStructuralGraph(line, "step0", "outgoing", 8));
+
+    // Nothing to follow, and nothing found.
+    expect(followStructuralChain(line, "step5", "outgoing", 30)).toMatchObject({ depth: 0, found: true });
+    expect(followStructuralChain(line, "missing", "both", 30)).toMatchObject({ depth: 0, found: false });
+
+    // A chain longer than a trace walks ends where a trace of the greatest depth ends.
+    const long = Array.from({ length: MAX_TRACE_DEPTH + 4 }, (_, index) => `long${String(index).padStart(2, "0")}`);
+    const longLine = indexOf(
+      long.map((name) => symbol(name)),
+      long.slice(1).map((name, index): [string, string] => [long[index] ?? "", name]),
+    );
+    const far = followStructuralChain(longLine, "long00", "outgoing", 30);
+    expect(far.depth).toBe(MAX_TRACE_DEPTH);
+    expect(ids(far.symbols)).toEqual(long.slice(0, MAX_TRACE_DEPTH + 1));
+  });
+
+  it("stops a followed chain after the level that passes its room", () => {
+    // `root` calls three branches, each branch calls two leaves, and each leaf calls one end.
+    const branches = ["a", "b", "c"];
+    const leaves = branches.flatMap((branch) => [`${branch}1`, `${branch}2`]);
+    const tree = indexOf(
+      ["root", ...branches, ...leaves, ...leaves.map((leaf) => `${leaf}end`)].map((name) => symbol(name)),
+      [
+        ...branches.map((branch): [string, string] => ["root", branch]),
+        ...leaves.map((leaf): [string, string] => [leaf.slice(0, 1), leaf]),
+        ...leaves.map((leaf): [string, string] => [leaf, `${leaf}end`]),
+      ],
+    );
+
+    // Four symbols fit a room of five, so the next level is walked; it passes
+    // the room and is the last.
+    const five = followStructuralChain(tree, "root", "outgoing", 5);
+    expect(five.depth).toBe(2);
+    expect(five.symbols).toHaveLength(1 + 3 + 6);
+    expect(nearestOfTrace(five, 5).omittedSymbols).toBe(5);
+    // A room that holds the whole tree is walked to the end.
+    expect(followStructuralChain(tree, "root", "outgoing", 16)).toMatchObject({ depth: 3 });
+    // The neighbors of the focus are walked whatever the room is, and so
+    // are as many levels as the caller asks for.
+    expect(followStructuralChain(tree, "root", "outgoing", 0)).toMatchObject({ depth: 1 });
+    expect(followStructuralChain(tree, "root", "outgoing", 0, 0, 2)).toMatchObject({ depth: 2 });
+
+    // The room past those levels is counted on its own.
+    expect(followStructuralChain(tree, "root", "outgoing", 30, 5).depth).toBe(2);
+    expect(followStructuralChain(tree, "root", "outgoing", 30, 6).depth).toBe(3);
+    const whole = followStructuralChain(tree, "root", "outgoing", 30);
+    const near = nearestOfTrace(whole, 30, 4);
+    expect(ids(near.trace.symbols)).toEqual(["a", "a1", "a2", "b", "b1", "b2", "c", "root"]);
+    expect(near.omittedSymbols).toBe(8);
+    expect(near.trace.edges.map((edge) => `${edge.from}>${edge.to}`).sort()).toEqual([
+      "a>a1", "a>a2", "b>b1", "b>b2", "root>a", "root>b", "root>c",
+    ]);
+    // It never leaves out a neighbor of the focus, or a symbol of the levels
+    // the caller asked for.
+    expect(ids(nearestOfTrace(whole, 30, 0).trace.symbols)).toEqual(["a", "b", "c", "root"]);
+    expect(nearestOfTrace(whole, 30, 0, 2).trace.symbols).toHaveLength(1 + 3 + 6);
+    expect(nearestOfTrace(whole, 30, 12)).toEqual({ trace: whole, omittedSymbols: 0 });
   });
 
   it("returns only edges traversed by the requested direction and depth", () => {
