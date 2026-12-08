@@ -53,7 +53,7 @@ exposed as conservative `invoke` edges.
 | `semantic_trellis_structure` | Incrementally refresh symbols, references, and edges |
 | `semantic_trellis_grep` | Search source with stale repair, columns, fair grouping, and optional bounded context/body |
 | `semantic_trellis_file_symbols` | Read every extracted symbol and optionally bounded bodies in one file |
-| `semantic_trellis_trace` | Follow callers upward and callees downward from one symbol, with bounded source and miss suggestions |
+| `semantic_trellis_trace` | Follow callers upward and callees downward from one symbol, with bounded source and miss suggestions; the members of a class, and the lines that mention a symbol without callers |
 | `semantic_trellis_symbol_search` | Rank symbols by natural-language terms, signatures, graph importance, and curated provenance |
 | `semantic_trellis_ask` | Return a ranked top-4 with query-aware eight-line cruxes; full bodies are opt-in |
 | `semantic_trellis_validate_patch` | Validate a patch without writing |
@@ -83,8 +83,8 @@ curation need full mode. See
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
 | Tools | 28 | 6 |
-| Tool list, characters | 70,265 | 4,345 |
-| Of which names, descriptions, and input schemas | 16,185 | 3,418 |
+| Tool list, characters | 72,090 | 4,455 |
+| Of which names, descriptions, and input schemas | 16,295 | 3,528 |
 | A result | text and structured content | text |
 
 ## Tracing a call chain
@@ -120,6 +120,31 @@ and then read each file.
 An edge exists where a reference was resolved. A call through a protocol
 number or a command value has none; search for the value with grep. See
 [ADR 0034](../adr/0034-trace-answers-a-call-chain-in-one-call.md).
+
+A trace still answers where there is no edge to follow:
+
+- A focus that is a class or a table lists its `members` by file, in the form
+  of a file outline: functions and methods first, up to 40, with
+  `omittedMembers` for the rest. A class whose returned source is whole
+  already shows its members and does not list them again.
+- A focus without a resolved caller lists its `mentions`: the lines of text
+  that name it outside its own declarations, grouped by the symbol they are
+  in. This finds a property that is only read, a method that is handed over by
+  its name in a string, and a class that a table of names or another language
+  refers to. Up to 12 lines are listed, at most 3 of one symbol; `total` counts
+  all of them, and `pattern` is the regular expression that was searched, which
+  grep accepts.
+- A name that is on more than 40 lines is searched again behind the class or
+  table that declares it, as in `Recorder.State`. When such lines exist they are
+  the ones listed, and `broader` gives the search for the name alone and its
+  count. When none exists, a member lists only the lines of its own file: a
+  line of another file mostly means another symbol of that name.
+
+Mentions are text, not edges: nothing says that a line means this symbol and
+not another of the same name. They are searched only when callers were asked
+for (`direction` is not `outgoing`, `depth` is at least 1) and the whole trace
+found none, and not in a repository of more than 20,000 indexed files. See
+[ADR 0038](../adr/0038-a-trace-without-callers-still-answers.md).
 
 ## Resources
 

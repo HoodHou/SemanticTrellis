@@ -219,11 +219,27 @@ class GroupBucket {
   }
 }
 
-async function grepIndex(
+/** First and last line of a part of a file. */
+export type LineSpan = readonly [number, number];
+
+/** What a use case that searches inside its own read of the index may ask for. */
+export interface IndexedGrepOptions extends StructuralGrepOptions {
+  /** Lines to leave out, by repository-relative path. */
+  skipSpans?: ReadonlyMap<string, readonly LineSpan[]> | undefined;
+  /** Count a line once however often it matches. */
+  oncePerLine?: boolean | undefined;
+}
+
+/**
+ * Searches the source of every indexed file through a reader the caller
+ * holds. The index is neither refreshed nor repaired: a file that changed
+ * after it was indexed fails with `SourceHashMismatchError`.
+ */
+export async function grepIndex(
   root: string,
   pattern: string,
   index: StructuralIndexReader,
-  options: StructuralGrepOptions,
+  options: IndexedGrepOptions,
 ): Promise<StructuralGrepResult> {
   const queryStarted = performance.now();
   const fixed = options.fixed ?? true;
@@ -270,12 +286,14 @@ async function grepIndex(
     const curatedNodeIds = [...new Set(curatedByPath.get(file.path) ?? [])].sort();
     const groups = new Map<string, RankedGroup>();
     const symbolOfLine = new Map<number, SymbolOutline>();
+    const skipped = options.skipSpans?.get(file.path);
     let symbols: SymbolOutline[] | null = null;
     for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
       const text = lines[lineIndex] ?? "";
       expression.lastIndex = 0;
       let match: RegExpExecArray | null;
       while ((match = expression.exec(text)) !== null) {
+        if (skipped?.some(([first, last]) => lineIndex + 1 >= first && lineIndex + 1 <= last)) break;
         if (symbols === null) {
           // The symbols are read only for a file that matches, together with
           // the hash they belong to.
@@ -328,6 +346,7 @@ async function grepIndex(
             text: text.trim(),
           });
         }
+        if (options.oncePerLine === true) break;
         if (match[0] === "") expression.lastIndex += 1;
       }
     }
@@ -427,7 +446,8 @@ async function grepIndex(
   };
 }
 
-function repairable(error: unknown): boolean {
+/** Whether a read failed because a file changed or went away after it was indexed. */
+export function isStaleSourceError(error: unknown): boolean {
   return error instanceof SourceHashMismatchError ||
     (error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT");
 }
@@ -445,7 +465,7 @@ export async function grepStructure(
       (index) => grepIndex(root, pattern, index, options),
     );
   } catch (error) {
-    if (options.repairStale === false || !repairable(error)) throw error;
+    if (options.repairStale === false || !isStaleSourceError(error)) throw error;
     await buildStructuralIndex(root);
     return withStructuralIndex(
       root,

@@ -394,6 +394,32 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
               io.out(`  Did you mean ${suggestion.symbol.qualifiedName}?`);
             }
           }
+          for (const group of result.members) {
+            io.out(
+              `Members of ${group.of}: ${group.members.length + group.omitted}` +
+                `${group.omitted > 0 ? ` (${group.omitted} not listed)` : ""}.`,
+            );
+            for (const member of group.members) {
+              io.out(
+                `  ${member.kind} ${member.qualifiedName} · ` +
+                  `${member.path}:L${member.span.startLine}-L${member.span.endLine}`,
+              );
+            }
+          }
+          if (result.mentions !== null) {
+            const { mentions } = result;
+            const listed = mentions.groups.reduce((total, group) => total + group.hits.length, 0);
+            io.out(
+              `No resolved reference leads to it. Lines that match ${mentions.pattern}: ` +
+                `${mentions.total}${listed < mentions.total ? ` (${listed} listed)` : ""}` +
+                `${mentions.broader === undefined
+                  ? ""
+                  : `; lines that match ${mentions.broader.pattern}: ${mentions.broader.total}`}.`,
+            );
+            for (const group of mentions.groups) {
+              for (const hit of group.hits) io.out(`  ${group.path}:L${hit.line} · ${hit.text}`);
+            }
+          }
           for (const source of result.sourceContexts) io.out(source.context.text);
         }
         return 0;

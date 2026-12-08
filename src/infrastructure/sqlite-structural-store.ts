@@ -25,6 +25,7 @@ import type {
   StructuralIndexHeaderUpdate,
   StructuralIndexTotals,
   StructuralIndexWriter,
+  SymbolMembers,
   SymbolOutline,
   SymbolSearchCandidate,
   TermFrequencies,
@@ -750,6 +751,45 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS} WHERE s.name = ?`,
       name,
     ));
+  }
+
+  membersOf(
+    declarations: readonly StructuralSymbol[],
+    first: readonly StructuralSymbolKind[],
+    limit: number,
+  ): SymbolMembers {
+    const qualifiedName = declarations[0]?.qualifiedName;
+    if (qualifiedName === undefined) return { symbols: [], total: 0 };
+    // The qualified name of a member starts with that of its parent and a dot,
+    // which the index on qualified names finds. The parent then tells a member
+    // from a symbol declared deeper, or under the same name somewhere else.
+    const members = `s.qualified_name >= ? AND s.qualified_name < ?
+      AND s.parent_key IN (
+        SELECT i.id FROM json_each(?) AS wanted
+         CROSS JOIN symbol_ids i ON i.value = wanted.value)`;
+    const where = [
+      `${qualifiedName}.`,
+      `${qualifiedName}/`,
+      JSON.stringify([...new Set(declarations.map((symbol) => symbol.id))]),
+    ];
+    const counted = this.get(`SELECT count(*) AS total FROM symbols s WHERE ${members}`, ...where);
+    const rows = this.all(
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS}
+        WHERE ${members}
+        ORDER BY (s.kind IN (SELECT value FROM json_each(?))) DESC, f.path, s.ordinal LIMIT ?`,
+      ...where,
+      JSON.stringify(first),
+      Math.max(0, Math.floor(limit)),
+    );
+    const leading = new Set<string>(first);
+    const symbols = orderedSymbols(rows);
+    return {
+      symbols: [
+        ...symbols.filter((symbol) => leading.has(symbol.kind)),
+        ...symbols.filter((symbol) => !leading.has(symbol.kind)),
+      ],
+      total: Number(counted?.total ?? 0),
+    };
   }
 
   // ------------------------------------------------------------------- edges
