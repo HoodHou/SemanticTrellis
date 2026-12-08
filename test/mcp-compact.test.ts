@@ -135,7 +135,7 @@ describe("compact views for agents", () => {
     expect(callbacks.find((symbol) => symbol.id !== undefined)?.id).toMatch(/~2$/);
   });
 
-  it("lists every caller of a symbol once and drops the repeated ids", async () => {
+  it("says each symbol of a trace once, with what references it", async () => {
     const root = await repository();
     const full = await traceProjectStructure(root, "sharedHelper", "incoming", 1, false, {
       repairStale: true,
@@ -143,15 +143,26 @@ describe("compact views for agents", () => {
     const compact = compactTrace(full);
 
     expect(structuralTraceOutputSchema.parse(compact)).toEqual(compact);
-    expect(compact.trace.focus).toEqual(["src/shared.ts#function:sharedHelper"]);
-    // Sixty functions call the helper twice each.
+    expect(compact).not.toHaveProperty("sourceContexts");
+    expect(compact.trace).not.toHaveProperty("edges");
+    expect(compact.trace).not.toHaveProperty("focus");
+    // The focus comes first and says so.
+    const [focus, ...others] = compact.trace.symbols;
+    expect(focus).toMatchObject({
+      id: "src/shared.ts#function:sharedHelper",
+      lines: [1, 3],
+      focus: true,
+      signature: expect.stringContaining("sharedHelper"),
+    });
+    expect(others.some((symbol) => symbol.focus)).toBe(false);
+    // Sixty functions call the helper twice each, and each is listed once.
     expect(full.trace.edges.filter((edge) => edge.kind === "call")).toHaveLength(CALLERS * 4);
-    const calls = compact.trace.edges.filter((edge) => edge.kind === "call");
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.to).toBe("src/shared.ts#function:sharedHelper");
-    expect(calls[0]?.from).toHaveLength(CALLERS * 2);
-    expect(new Set(calls[0]?.from).size).toBe(CALLERS * 2);
-    expect(calls[0]?.from).toContain("src/features/beta.ts#function:caller29");
+    const callers = focus?.referencedBy?.call ?? [];
+    expect(callers).toHaveLength(CALLERS * 2);
+    expect(new Set(callers).size).toBe(CALLERS * 2);
+    // Two files declare a `caller29`, so a name would not say which one.
+    expect(callers).toContain("src/features/beta.ts#function:caller29");
+    expect(callers).not.toContain("caller29");
 
     expect(compact.trace.symbols).toHaveLength(full.trace.symbols.length);
     expect(compact.trace.symbols).toContainEqual({
@@ -160,6 +171,28 @@ describe("compact views for agents", () => {
       signature: expect.stringContaining("caller0"),
     });
     expect(characters(compact)).toBeLessThan(characters(full) / 4);
+
+    // With source, a symbol holds its own: no second list, and no id twice
+    // where the names tell the symbols apart.
+    const withSource = compactTrace(
+      await traceProjectStructure(root, "caller7", "outgoing", 1, false, {
+        includeBody: true,
+        maxSymbols: 3,
+        repairStale: true,
+      }),
+    );
+    expect(structuralTraceOutputSchema.parse(withSource)).toEqual(withSource);
+    const helper = withSource.trace.symbols.find((symbol) => symbol.id.endsWith(":sharedHelper"));
+    // The whole symbol is returned, so its lines and its signature are not
+    // said a second time.
+    expect(helper).toEqual({
+      id: "src/shared.ts#function:sharedHelper",
+      lines: [1, 3],
+      referencedBy: {
+        call: ["src/features/alpha.ts#function:caller7", "src/features/beta.ts#function:caller7"],
+      },
+      source: { text: expect.stringContaining("return value + 1;") },
+    });
 
     const missing = compactTrace(
       await traceProjectStructure(root, "helper shared", "incoming", 1, false, { repairStale: true }),

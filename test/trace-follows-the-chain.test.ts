@@ -278,8 +278,11 @@ describe("a followed chain in the CLI and over MCP", () => {
   }
 
   interface Answer {
-    trace: { depth: number; symbols: Array<{ id: string }>; omittedSymbols?: number };
-    sourceContexts: Array<{ symbol: string; truncated?: true }>;
+    trace: {
+      depth: number;
+      symbols: Array<{ id: string; source?: { truncated?: true } }>;
+      omittedSymbols?: number;
+    };
   }
 
   it("is not followed by the MCP tool, which takes the depth it is given", async () => {
@@ -298,7 +301,7 @@ describe("a followed chain in the CLI and over MCP", () => {
     expect(two.trace.depth).toBe(2);
     // A callee stays a neighbor of thirty lines.
     const long = await call({ query: "handleLong" });
-    expect(long.sourceContexts.find((source) => source.symbol === id("long", "longStep")))
+    expect(long.trace.symbols.find((symbol) => symbol.id === id("long", "longStep"))?.source)
       .toMatchObject({ truncated: true });
   });
 

@@ -219,26 +219,56 @@ describe("MCP trace", () => {
     const result = answer.structuredContent as {
       trace: {
         direction: string;
-        symbols: Array<{ id: string }>;
+        symbols: Array<{
+          id: string;
+          lines: [number, number];
+          focus?: true;
+          signature?: string;
+          referencedBy?: Record<string, string[]>;
+          source?: { lines?: [number, number]; text: string; truncated?: true };
+        }>;
         omittedSymbols?: number;
-        edges: Array<{ to: string; kind: string; from: string[] }>;
       };
-      sourceContexts: Array<{ symbol: string; text: string }>;
     };
     expect(result.trace.direction).toBe("both");
-    // Callers and the callee, with their source, from one call.
-    expect(result.sourceContexts[0]).toMatchObject({
-      symbol: TARGET,
-      text: expect.stringContaining("return leaf(value) + 1;"),
+    expect(result).not.toHaveProperty("sourceContexts");
+    // Callers and the callee, with their source, from one call. The focus
+    // comes first; its source is whole, so it says neither its lines nor its
+    // signature a second time.
+    expect(result.trace.symbols[0]).toMatchObject({
+      id: TARGET,
+      lines: [3, 5],
+      focus: true,
+      source: { text: expect.stringContaining("return leaf(value) + 1;") },
     });
-    expect(result.sourceContexts.map((source) => source.symbol)).toEqual(
+    expect(result.trace.symbols[0]).not.toHaveProperty("signature");
+    expect(result.trace.symbols[0]?.source).not.toHaveProperty("lines");
+    const sourced = result.trace.symbols.filter((symbol) => symbol.source !== undefined);
+    expect(sourced.map((symbol) => symbol.id)).toEqual(
       expect.arrayContaining([LEAF, "src/many.ts#function:many0"]),
     );
+    // A caller that is longer than its share is shown around its call: its
+    // lines are given, and its signature, which the excerpt leaves out.
+    expect(result.trace.symbols.find((symbol) => symbol.id === "src/long.ts#function:longCaller")).toMatchObject({
+      lines: [3, 66],
+      signature: expect.stringContaining("longCaller"),
+      source: { lines: [29, 58], truncated: true },
+    });
     // Forty-two callers and a callee are more than one answer lists.
     expect(result.trace.symbols).toHaveLength(30);
     expect(result.trace.omittedSymbols).toBe(MANY + 4 - 30);
-    const listed = new Set(result.trace.symbols.map((symbol) => symbol.id));
-    expect(result.trace.edges.every((edge) => listed.has(edge.to) && edge.from.every((id) => listed.has(id)))).toBe(true);
+    // An id is written where its symbol is listed and nowhere else: what
+    // references a symbol is named by the end of its id.
+    const names = new Set(result.trace.symbols.map((symbol) => symbol.id.replace(/^.*#[a-z]+:/, "")));
+    const callers = result.trace.symbols[0]?.referencedBy?.call ?? [];
+    expect(callers).toContain("longCaller");
+    expect(callers.every((name) => names.has(name))).toBe(true);
+    expect(result.trace.symbols.find((symbol) => symbol.id === LEAF)?.referencedBy).toEqual({ call: ["target"] });
+    const text = JSON.stringify(result);
+    for (const symbol of result.trace.symbols) {
+      if (symbol.id.endsWith("#file")) continue;
+      expect(text.split(JSON.stringify(symbol.id)).length - 1, symbol.id).toBe(1);
+    }
 
     const everything = await client.callTool({
       name: "semantic_trellis_trace",
@@ -247,7 +277,11 @@ describe("MCP trace", () => {
     const complete = everything.structuredContent as typeof result;
     expect(complete.trace.symbols).toHaveLength(MANY + 3);
     expect(complete.trace.omittedSymbols).toBeUndefined();
-    expect(complete.sourceContexts).toEqual([]);
+    // Without source every symbol keeps its signature.
+    expect(complete.trace.symbols.some((symbol) => symbol.source !== undefined)).toBe(false);
+    expect(complete.trace.symbols[0]).toMatchObject({ id: TARGET, signature: expect.stringContaining("target") });
+    // A script calls the focus at module level; a file is named by its id.
+    expect(complete.trace.symbols[0]?.referencedBy?.call).toContain("src/script.ts#file");
   });
 
   it("says in both modes which question trace answers", async () => {

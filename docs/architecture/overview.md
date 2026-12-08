@@ -136,10 +136,12 @@ the files that contain one of the question's terms. This keeps MCP and CLI
 behavior consistent while preserving exact stale-source detection.
 
 The MCP server sends agents a compact view of every read result: a symbol is
-its id, its lines, and its signature, a trace lists the callers of each target
-once, and the text of a result is one line of JSON. A symbol id already holds
-the path, the kind, and the qualified name. The CLI and the library return the
-complete results.
+its id, its lines, and its signature, and the text of a result is one line of
+JSON. A symbol id already holds the path, the kind, and the qualified name. A
+trace says each symbol once, with its source and with the symbols that
+reference it, and names those by the end of their id, so that an id is written
+where its symbol is listed and nowhere else. The CLI and the library return
+the complete results.
 
 A trace follows callers upward and callees downward from its focus and does
 not turn around at a symbol it reached, so a shared helper does not pull in

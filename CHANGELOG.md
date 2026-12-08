@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.13.0 - 2026-12-08
+
+### Changed
+
+- Over MCP a trace says each symbol once. `trace.symbols` is in reading
+  order, the focus first, and an entry holds its `source` and the listed
+  symbols it is `referencedBy`, by kind of reference. The lists `focus`,
+  `edges`, and `sourceContexts` are gone; `focus` is set on the entries the
+  query named. A client that reads `structuredContent` by the old field names
+  has to follow.
+- A symbol in `referencedBy` is named by its qualified name, the end of its
+  id, which a trace accepts as a query. Two listed symbols with the same
+  qualified name are named by their id, and so is a file.
+- An entry gives its `signature` only where its source does not show the
+  declaration, and its source gives `lines` only when it is not the whole
+  symbol.
+- The 39 traces of an agent test in a private repository, asked again, say
+  the same symbols, references, and source in 162,119 characters instead of
+  228,337, 29% fewer. A symbol costs 240 characters outside its source where
+  it cost 583. In a repeat of the agent test the agent made as many requests
+  as before, 9.8 in a session, wrote every query as a name, and missed none.
+  See ADR 0040.
+- The CLI and the library return the complete result as before.
+
 ## 0.12.9 - 2026-12-08
 
 ### Added

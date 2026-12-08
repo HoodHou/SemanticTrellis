@@ -243,17 +243,24 @@ export const compactFileSymbolSchema = z.object({
   partial: z.literal(true).optional(),
 });
 
-/** Every symbol in `from` references `to`. */
-export const compactEdgesSchema = z.object({
-  to: z.string(),
-  kind: z.enum(STRUCTURAL_REFERENCE_KINDS),
-  from: z.array(z.string()),
-});
-
 const sourceSnippetSchema = z.object({
   lines: lineRangeSchema,
   text: z.string(),
   truncated: z.literal(true).optional(),
+});
+
+/**
+ * A symbol of a trace, said once: with its source, and with the listed
+ * symbols that reference it, by kind of reference and by qualified name.
+ */
+export const compactTraceSymbolSchema = compactSymbolSchema.extend({
+  focus: z.literal(true).optional(),
+  referencedBy: z.partialRecord(
+    z.enum(STRUCTURAL_REFERENCE_KINDS),
+    z.array(z.string()),
+  ).optional(),
+  // `lines` is given only when the text is not the whole symbol.
+  source: sourceSnippetSchema.partial({ lines: true }).optional(),
 });
 
 export const compactSourceSchema = sourceSnippetSchema.extend({
@@ -327,11 +334,10 @@ export const structuralTraceOutputSchema = z.object({
     depth: z.number().int().nonnegative(),
     found: z.boolean(),
     ambiguous: z.boolean(),
-    focus: z.array(z.string()),
-    symbols: z.array(compactSymbolSchema),
+    // In reading order: the focus first, then level by level.
+    symbols: z.array(compactTraceSymbolSchema),
     // Given only when the trace reached more symbols than `limit` lists.
     omittedSymbols: z.number().int().positive().optional(),
-    edges: z.array(compactEdgesSchema),
     // Given for a class or table in the focus, unless its source shows them.
     members: z.array(z.object({
       path: z.string(),
@@ -358,7 +364,6 @@ export const structuralTraceOutputSchema = z.object({
     }).optional(),
     suggestions: z.array(compactSymbolSchema.extend({ score: z.number() })),
   }),
-  sourceContexts: z.array(compactSourceSchema),
   refreshed: compactRefreshSchema.optional(),
 });
 
