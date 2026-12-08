@@ -143,6 +143,12 @@ reference it, and names those by the end of their id, so that an id is written
 where its symbol is listed and nowhere else. The CLI and the library return
 the complete results.
 
+The instructions of the MCP server say which read tool answers which question
+and how to ask: send together every call that can already be written, and
+answer once the returned source is enough. What an agent must read stands in
+their first 247 characters, because a host may show its model no more. See
+ADR 0041.
+
 A trace follows callers upward and callees downward from its focus and does
 not turn around at a symbol it reached, so a shared helper does not pull in
 everything that uses it. Its source comes in reading order: the focus, then

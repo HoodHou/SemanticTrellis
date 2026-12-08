@@ -19,8 +19,12 @@ node dist/mcp/stdio.js /absolute/path/to/repository
 The process waits for an MCP host on standard input. Standard output is reserved
 for protocol messages; diagnostics are written to standard error.
 
-Server instructions only keep the approval and projection rules. See
-[Artifact projections](../artifact-projections.md).
+The server instructions say which read tool answers which question and how to
+ask: send together every call that can already be written, and answer once the
+returned source is enough. In full mode the approval rule stands first and the
+projection rule last; see [Artifact projections](../artifact-projections.md).
+What an agent must read stands in the first 247 characters, because a host may
+show its model no more; see [Rules for the agent](#rules-for-the-agent).
 
 Structural tools support TypeScript, JavaScript, C#, Python, Python stubs, and
 Lua through the same fixed-repository index. Python and Lua dynamic calls are
@@ -166,6 +170,46 @@ not another of the same name. They are searched only when callers were asked
 for (`direction` is not `outgoing`, `depth` is at least 1) and the whole trace
 found none, and not in a repository of more than 20,000 indexed files. See
 [ADR 0038](../adr/0038-a-trace-without-callers-still-answers.md).
+
+## Rules for the agent
+
+What a session costs an agent grows with the requests it makes, far more than
+with the size of the results. In an agent test in a private repository a
+request cost about 25,400 tokens that no result changes, and a session made 8
+to 10 requests.
+
+The server says how to ask in its instructions:
+
+> Send together every call you can already write, not one at a time. Answer
+> once the returned source is enough.
+
+With these two sentences, six sessions that trace first made 8.0 requests
+where they had made 9.8, and cost 16% fewer tokens for the same answers.
+
+A host may show its model only the start of a server's instructions. Codex CLI
+0.173.0 shows 250 characters of them, the last three of them dots, and shows no
+tool description before the first call. The instructions of query mode are 242
+characters for that reason; in full mode the approval rule, the tools, and the
+first of the two sentences fit.
+
+A rule in the rule file of the host, such as `AGENTS.md` or `CLAUDE.md`, is
+read with every task. A rule of this content made 7.3 requests in the same
+test:
+
+```text
+When you search this repository, send every query you can already write in the
+same round, in one script or one message, not one call a round. With a function
+name, call semantic_trellis_trace first, one trace for each name. With only a
+description or a number, send the greps for every candidate keyword together,
+then trace the names they find together. A trace returns each symbol with its
+source: after reading it, send together whatever is still unexplained. Answer
+once the evidence is enough; do not spend a round confirming what you have
+already read.
+```
+
+The test gave the rule in the language of its questions. Write it in the
+language the agent is asked in. See
+[ADR 0041](../adr/0041-instructions-fit-what-a-host-shows.md).
 
 ## Resources
 

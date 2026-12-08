@@ -68,19 +68,33 @@ import {
   validationOutputSchema,
 } from "./schemas.js";
 
-// The same for both modes: which read tool answers which question. An agent
-// that has an ordinary search next to these tools otherwise uses them as one
-// more search and reads every file itself.
+// What a host shows its model of this text can be short: one that was measured
+// cuts a server's instructions to 250 characters, the last three of them dots,
+// and shows no tool description before the first call. So what an agent must
+// read comes first and fits in 247 characters, in both modes.
+
+// Which read tool answers which question. An agent that has an ordinary search
+// next to these tools otherwise uses them as one more search and reads every
+// file itself.
 const READING =
-  "To see how a named function, method, or class is reached and what it calls, use trace: it returns the chain with its source. Use ask to discover by meaning and grep to find text.";
+  "Use trace for a named symbol's callers, callees, and source, ask to find by meaning, grep for text.";
+
+// How to ask. What a session costs an agent grows with the requests it makes
+// far more than with the size of a result, and an agent that is not told sends
+// one call and waits for it.
+const ASKING = "Send together every call you can already write, not one at a time.";
+const ANSWERING = "Answer once the returned source is enough.";
 
 const INSTRUCTIONS = [
-  `One fixed repository. ${READING} Use review_context after sync.`,
-  "Never apply a patch without validation and user approval.",
+  "One fixed repository. Never apply a patch without validation and user approval.",
+  READING,
+  ASKING,
+  ANSWERING,
+  "Use review_context after sync.",
   "Unsupported artifact projection rule: Never ignore a relevant unsupported artifact or decode it as text. After approval, bind a .strellis.json or .strellis.md sidecar, call projection_validate, then projection_register. Never write a projection directly.",
 ].join(" ");
 
-const QUERY_INSTRUCTIONS = `One fixed repository, read-only. ${READING}`;
+const QUERY_INSTRUCTIONS = `One fixed repository, read-only. ${READING} ${ASKING} ${ANSWERING}`;
 
 // What a trace returns of the source unless the caller says otherwise: the
 // focus and its nearest callers and callees, in about the room of three
