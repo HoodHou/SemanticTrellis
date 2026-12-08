@@ -14,6 +14,7 @@ import type {
   StructuralSymbol,
   StructuralSymbolKind,
 } from "../domain/structural.js";
+import { traceReadingOrder } from "../structural/queries.js";
 
 /**
  * Compact views of the read results for agents.
@@ -138,42 +139,102 @@ function compactMembers(result: TraceResult): Array<{ path: string; symbols: Com
   return [...files].map(([path, symbols]) => ({ path, symbols }));
 }
 
-export interface CompactEdges {
-  to: string;
-  kind: StructuralReferenceKind;
-  /** Every symbol that references `to` this way, once each. */
-  from: string[];
+/** A symbol of a trace with everything the trace says about it. */
+export interface CompactTraceSymbol {
+  /** `<path>#<kind>:<qualified name>`; accepted as a trace query. */
+  id: string;
+  /** First and last line. */
+  lines: [number, number];
+  /** Set on the symbols the query named. */
+  focus?: true;
+  /** The declaration text; left out where `source` shows it. */
+  signature?: string;
+  partial?: true;
+  /**
+   * The listed symbols that reference this one, by the kind of reference,
+   * once each. A symbol is named by its qualified name, the end of its id; by
+   * its id where two listed symbols carry that name, and when it is a file.
+   */
+  referencedBy?: Partial<Record<StructuralReferenceKind, string[]>>;
+  /** `lines` is given only when the text is not the whole symbol. */
+  source?: { lines?: [number, number]; text: string; truncated?: true };
 }
 
+const spaces = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/**
+ * A trace that says each symbol once: the focus first, then level by level in
+ * reading order, each with its source and with the symbols that reference it.
+ * An id is written where its symbol is listed and nowhere else, because a
+ * path is most of an id and an agent pays for every repeat in every request
+ * that follows.
+ */
 export function compactTrace(result: TraceResult) {
-  const groups = new Map<string, CompactEdges>();
+  const trace = result.trace;
+  const byId = new Map(trace.symbols.map((symbol) => [symbol.id, symbol]));
+  const carriers = new Map<string, number>();
+  for (const symbol of trace.symbols) {
+    carriers.set(symbol.qualifiedName, (carriers.get(symbol.qualifiedName) ?? 0) + 1);
+  }
+  const named = (id: string): string => {
+    const symbol = byId.get(id);
+    return symbol !== undefined && symbol.kind !== "file" && carriers.get(symbol.qualifiedName) === 1
+      ? symbol.qualifiedName
+      : id;
+  };
+  const references = new Map<string, Partial<Record<StructuralReferenceKind, string[]>>>();
   const seen = new Set<string>();
-  for (const edge of result.trace.edges) {
-    const key = `${edge.kind}\n${edge.to}`;
+  for (const edge of trace.edges) {
     // Two call sites in one symbol are the same fact for a reader of the graph.
-    const pair = `${key}\n${edge.from}`;
+    const pair = `${edge.kind}\n${edge.to}\n${edge.from}`;
     if (seen.has(pair)) continue;
     seen.add(pair);
-    const group = groups.get(key) ?? { to: edge.to, kind: edge.kind, from: [] };
-    group.from.push(edge.from);
-    groups.set(key, group);
+    const kinds = references.get(edge.to) ?? {};
+    (kinds[edge.kind] ??= []).push(named(edge.from));
+    references.set(edge.to, kinds);
   }
+  const sources = new Map(result.sourceContexts.map((source) => [source.symbolId, source.context]));
+  const focus = new Set(trace.focus.map((symbol) => symbol.id));
+  const symbols = traceReadingOrder(trace).map(({ symbol }): CompactTraceSymbol => {
+    const context = sources.get(symbol.id);
+    const fromDeclaration = context !== undefined && context.startLine <= symbol.span.startLine;
+    const whole = fromDeclaration && context.endLine === symbol.span.endLine && !context.truncated;
+    // A source that starts at the declaration and holds all of it says the
+    // signature already.
+    const shown = fromDeclaration && spaces(context.text).includes(spaces(symbol.signature));
+    const referencedBy = references.get(symbol.id);
+    return {
+      id: symbol.id,
+      lines: lines(symbol),
+      ...(focus.has(symbol.id) ? { focus: true as const } : {}),
+      ...(shown ? {} : signature(symbol)),
+      ...(symbol.partial ? { partial: true as const } : {}),
+      ...(referencedBy === undefined ? {} : { referencedBy }),
+      ...(context === undefined
+        ? {}
+        : {
+          source: {
+            ...(whole ? {} : { lines: [context.startLine, context.endLine] as [number, number] }),
+            text: context.text,
+            ...(context.truncated ? { truncated: true as const } : {}),
+          },
+        }),
+    };
+  });
   const members = compactMembers(result);
   const omittedMembers = result.members.reduce((total, group) => total + group.omitted, 0);
   const mentions = result.mentions;
   return {
     trace: {
-      query: result.trace.query,
-      direction: result.trace.direction,
-      depth: result.trace.depth,
-      found: result.trace.found,
-      ambiguous: result.trace.ambiguous,
-      focus: result.trace.focus.map((symbol) => symbol.id),
-      symbols: result.trace.symbols.map(compactSymbol),
+      query: trace.query,
+      direction: trace.direction,
+      depth: trace.depth,
+      found: trace.found,
+      ambiguous: trace.ambiguous,
+      symbols,
       // Symbols the trace reached that are farther from the focus than the
       // ones listed; absent when every symbol is listed.
       ...(result.omittedSymbols > 0 ? { omittedSymbols: result.omittedSymbols } : {}),
-      edges: [...groups.values()],
       // What a class or table in the focus declares, as a file outline lists
       // it: the id of a member is `<path>#<kind>:<name>` unless `id` is given.
       ...(members.length > 0 ? { members } : {}),
@@ -195,12 +256,11 @@ export function compactTrace(result: TraceResult) {
             ...(mentions.broader === undefined ? {} : { broader: mentions.broader }),
           },
         }),
-      suggestions: result.trace.suggestions.map((suggestion) => ({
+      suggestions: trace.suggestions.map((suggestion) => ({
         ...compactSymbol(suggestion.symbol),
         score: suggestion.score,
       })),
     },
-    sourceContexts: result.sourceContexts.map(compactSource),
     ...refreshed(result.build),
   };
 }

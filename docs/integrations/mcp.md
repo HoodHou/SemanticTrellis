@@ -83,8 +83,8 @@ curation need full mode. See
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
 | Tools | 28 | 6 |
-| Tool list, characters | 72,090 | 4,455 |
-| Of which names, descriptions, and input schemas | 16,295 | 3,528 |
+| Tool list, characters | 71,892 | 4,470 |
+| Of which names, descriptions, and input schemas | 16,310 | 3,543 |
 | A result | text and structured content | text |
 
 ## Tracing a call chain
@@ -105,10 +105,10 @@ and then read each file.
 - Callers are followed upward and callees downward. A trace does not turn
   around at a symbol it reached, so a helper that the focus calls does not
   bring in the helper's other callers. Ask for the helper to see those.
-- Source comes in reading order: the focus, then its callers and callees in
-  turn, one level at a time. A focus symbol is given up to 120 lines and any
-  other symbol up to 30. A caller that is longer is shown around the line of
-  its reference.
+- Symbols come in reading order, each with its source: the focus, then its
+  callers and callees in turn, one level at a time. A focus symbol is given
+  up to 120 lines and any other symbol up to 30. A caller that is longer is
+  shown around the line of its reference.
 - When the trace reached more symbols than `limit`, `omittedSymbols` says how
   many are not listed.
 - A trace takes `depth` levels and stops. The CLI can follow a chain to its
@@ -120,6 +120,23 @@ and then read each file.
 - A name that several symbols carry traces all of them and sets `ambiguous`.
   Where two languages use the same name on both sides of a bridge, that one
   trace shows both sides.
+
+A trace says each symbol once, in `trace.symbols`:
+
+| Field | Meaning |
+|---|---|
+| `id`, `lines` | `<path>#<kind>:<qualified name>`, and the first and last line |
+| `focus` | Set on the symbols the query named; they come first |
+| `source` | The text. `lines` is given only when it is not the whole symbol, `truncated` only when it was cut |
+| `signature` | The declaration, where the source does not show it: a symbol without source, or a caller shown around its call |
+| `referencedBy` | The listed symbols that reference this one, by kind of reference: `{"call":["Session.Submit"]}` |
+
+A symbol in `referencedBy` is named by its qualified name, which is the end of
+its id and which trace accepts as a query. It is named by its id where two
+listed symbols carry the same qualified name, and when it is a file. An id is
+therefore written once, where its symbol is listed: a path is most of an id,
+and an agent is sent every character of a result again with each request that
+follows. See [ADR 0040](../adr/0040-a-trace-says-each-symbol-once.md).
 
 An edge exists where a reference was resolved. A call through a protocol
 number or a command value has none; search for the value with grep. See

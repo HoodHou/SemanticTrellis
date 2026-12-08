@@ -764,7 +764,7 @@ export function createSemanticTrellisMcpServer(
     {
       title: "Trace Structural References",
       description:
-        "Follow a call chain from one symbol name or id: its callers upward, what it calls downward, and their source. One call instead of a search and the reads after it. Each edge lists the `from` symbols that reference `to`. A class or table also lists its `members`; a symbol without resolved callers lists the lines that mention it.",
+        "Follow a call chain from one symbol name or id: its callers upward, what it calls downward, and their source. One call instead of a search and the reads after it. Each symbol comes once, with its source and what it is `referencedBy`. A class or table also lists its `members`; a symbol without resolved callers lists the lines that mention it.",
       inputSchema: z.object({
         query: z.string().min(1),
         direction: z.enum(["incoming", "outgoing", "both"]).default("both"),
