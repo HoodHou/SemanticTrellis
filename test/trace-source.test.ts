@@ -289,7 +289,30 @@ describe("MCP trace", () => {
     const full = await connect(root);
     const query = await connect(root, { mode: "query" });
     for (const client of [full, query]) {
-      expect(client.getInstructions()).toContain("use trace: it returns the chain with its source");
+      expect(client.getInstructions()).toContain("Use trace for a named symbol's callers, callees, and source");
     }
+  });
+
+  it("says how to ask within what a host shows of the instructions", async () => {
+    const root = await repository();
+    const full = await connect(root);
+    const query = await connect(root, { mode: "query" });
+    const asking = "Send together every call you can already write, not one at a time.";
+    // A host that was measured shows its model 247 characters of a server's
+    // instructions and then three dots.
+    const shown = 247;
+
+    // Query mode is read whole by a host that cuts the instructions.
+    const reader = query.getInstructions() ?? "";
+    expect(reader.length).toBeLessThanOrEqual(shown);
+    expect(reader).toContain(asking);
+    expect(reader).toContain("Answer once the returned source is enough.");
+
+    // Full mode is longer: the approval rule, the tools, and how to ask come
+    // first, and the cut falls behind them.
+    const head = (full.getInstructions() ?? "").slice(0, shown);
+    expect(head).toContain("Never apply a patch without validation and user approval.");
+    expect(head).toContain("Use trace for a named symbol's callers, callees, and source");
+    expect(head).toContain(asking);
   });
 });

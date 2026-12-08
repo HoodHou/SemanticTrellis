@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.13.1 - 2026-12-08
+
+### Changed
+
+- The instructions of the MCP server say how to ask: "Send together every
+  call you can already write, not one at a time." and "Answer once the
+  returned source is enough." In an agent test in a private repository, six
+  sessions that trace first made 8.0 requests where they had made 9.8 and
+  cost 228,716 tokens where they had cost 272,561, with the same answers by a
+  mechanical check. See ADR 0041.
+- What an agent must read stands in the first 247 characters of the
+  instructions. The host of that test shows its model 250 characters of a
+  server's instructions, the last three of them dots, and no tool description
+  before the first call. The instructions of query mode are 242 characters.
+- The sentence about reading is shorter: "Use trace for a named symbol's
+  callers, callees, and source, ask to find by meaning, grep for text."
+- The integration guide gives the sentence about asking as a rule for the
+  rule file of a host. With it in the rule the same test made 7.3 requests.
+
+### Fixed
+
+- In full mode the approval rule stands first in the instructions. Since
+  0.12.4 it stood behind the sentence about reading, and a host that cuts the
+  instructions showed its model "Never apply a p" of it.
+
+### Notes
+
+- The sentences were first appended to the instructions, where the host cut
+  them in the middle. Six sessions with that build made 10.0 requests: an
+  instruction behind the cut does nothing.
+- What hosts other than the one of the test show of the instructions was not
+  measured.
+
 ## 0.13.0 - 2026-12-08
 
 ### Changed
