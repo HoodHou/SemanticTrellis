@@ -10,10 +10,12 @@ import {
   declaredMembers,
   followStructuralChain,
   holdsMembers,
+  isCallableKind,
   nearestOfTrace,
   symbolsForFile,
   traceReadingOrder,
   traceStructuralGraph,
+  traceStructuralSymbols,
   type DeclaredMembers,
 } from "../structural/queries.js";
 import { cjkBigrams } from "../structural/source-evidence.js";
@@ -80,6 +82,30 @@ export interface TraceMentions {
   broader?: { pattern: string; total: number };
 }
 
+/**
+ * How a trace whose query names no symbol found its focus: in the text of the
+ * source. The focus is the first symbols that hold the text. They are not
+ * found by a reference, and nothing says that the text means the same thing
+ * in each of them.
+ *
+ * A text that many symbols hold is a common word, not a place. The trace then
+ * starts only from the symbols that are named after it; with none, it stays a
+ * miss and still lists the first lines.
+ */
+export interface TraceTextAnchor {
+  /** The regular expression that was searched; a grep accepts it as it is. */
+  pattern: string;
+  /** Lines that match, in the focus and outside it. */
+  total: number;
+  /** Symbols that hold a matching line. The focus is the first of them. */
+  symbols: number;
+  /**
+   * The symbols that come next after the focus, each with its first matching
+   * line. The rest are counted in `symbols` and not listed.
+   */
+  groups: TraceMentionGroup[];
+}
+
 export interface TraceResult {
   /** For a followed chain, `depth` is the number of levels that are listed. */
   trace: StructuralTrace;
@@ -100,6 +126,14 @@ export interface TraceResult {
    * file changed while it ran.
    */
   mentions: TraceMentions | null;
+  /**
+   * Set when the query names no symbol and the source holds it as text. The
+   * trace then starts from the symbols that hold it, unless too many do and
+   * none is named after it: such a trace is a miss with this set. Null when
+   * the query named a symbol, when the text was not searched, and when no
+   * line holds it.
+   */
+  anchor: TraceTextAnchor | null;
   sourceContexts: StructuralSymbolSource[];
   build: StructuralBuildMetrics;
 }
@@ -296,9 +330,27 @@ export interface TraceSourceOptions {
   maxMentions?: number | undefined;
   /**
    * A repository with more indexed files than this is not searched for
-   * mentions: the search reads every file. 20,000 when undefined.
+   * mentions or for a text to start from: the search reads every file. 20,000
+   * when undefined.
    */
   maxMentionFiles?: number | undefined;
+  /**
+   * The most symbols to start from when the query names no symbol and the
+   * source holds it as text; 6 when undefined. With 0 the text is not
+   * searched and such a query is a miss.
+   */
+  maxAnchors?: number | undefined;
+  /**
+   * The most lines to list of the symbols that hold the text and are not
+   * started from; 12 when undefined.
+   */
+  maxAnchorLines?: number | undefined;
+  /**
+   * A text that more symbols than this hold says little about any of them:
+   * the trace then starts only from the symbols that are named after it, and
+   * lists the lines of the others. 12 when undefined.
+   */
+  maxAnchorHolders?: number | undefined;
   repairStale?: boolean;
 }
 
@@ -327,6 +379,21 @@ const MENTION_SEARCH_FILES = 20_000;
 const MENTION_TEXT_CHARACTERS = 200;
 const MENTION_PATTERN_CHARACTERS = 256;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// The symbols a trace starts from when its query is found as text. Each is
+// shown with its source, and a text that many symbols hold is not told apart
+// by listing more of them.
+const ANCHORS = 6;
+const ANCHOR_LINES_LISTED = 12;
+// A text in more symbols than this is a common word, not a place: only a
+// symbol named after it is started from.
+const ANCHOR_HOLDERS = 12;
+// Symbols kept from one search so that they can be put in order.
+const ANCHOR_SEARCH_SYMBOLS = 2_000;
+// The lines of a symbol that holds the text, around its first matching line,
+// when the caller sets no number for a neighbor.
+const ANCHOR_LINES = 30;
+const ANCHOR_TEXT_CHARACTERS = 200;
+const DIGIT = /[0-9]/;
 
 /**
  * The members to list for a trace. A class whose returned source is whole
@@ -468,6 +535,109 @@ async function mentionsOfFocus(
   };
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** A symbol to start a trace from, found by the text it holds. */
+interface TextAnchor {
+  symbolId: string;
+  /** The first line of the symbol that holds the text. */
+  line: number;
+  /** Whether the name of the symbol holds the text. */
+  named: boolean;
+}
+
+/**
+ * The symbols to start from for a query that names no symbol, found by its
+ * text in the indexed source.
+ *
+ * A protocol number, a command value, or a label is how one side of a
+ * dispatch refers to the other. No reference connects them, and the text is
+ * in both. The symbols that hold it are put in an order a chain is likely to
+ * start in: one whose own name holds the text, as a handler named after its
+ * number does; then one that is called, because a trace follows calls; then
+ * the one more symbols reference; then the one that holds more of the lines.
+ *
+ * A number that is part of a longer number is another number and does not
+ * match. Other text matches wherever it is written.
+ *
+ * A text in more symbols than `maxHolders` is started from only where a
+ * symbol is named after it. The focus may then be empty.
+ */
+async function anchorsInText(
+  root: string,
+  index: StructuralIndexReader,
+  query: string,
+  maxAnchors: number,
+  maxLines: number,
+  maxHolders: number,
+  maxFiles: number,
+): Promise<{ anchor: TraceTextAnchor; focus: TextAnchor[] } | null> {
+  const text = query.trim();
+  // An id that matches no symbol is a miss, not a text.
+  if (text.length === 0 || text.length > ANCHOR_TEXT_CHARACTERS || /[\r\n#]/.test(text)) return null;
+  if (index.fileCount() > maxFiles) return null;
+  const leading = DIGIT.test(text.charAt(0));
+  const trailing = DIGIT.test(text.charAt(text.length - 1));
+  const found = await grepIndex(root, text, index, {
+    fixed: true,
+    limit: ANCHOR_SEARCH_SYMBOLS,
+    maxHitsPerGroup: 1,
+    oncePerLine: true,
+    ...(leading || trailing
+      ? {
+        accept: (line: string, start: number, length: number) =>
+          !(leading && DIGIT.test(line.charAt(start - 1))) &&
+          !(trailing && DIGIT.test(line.charAt(start + length))),
+      }
+      : {}),
+  });
+  if (found.groups.length === 0) return null;
+  const ranked = found.groups
+    .map((group, order) => ({
+      group,
+      order,
+      named: group.symbolName.includes(text),
+      callable: isCallableKind(group.symbolKind),
+    }))
+    .sort((left, right) =>
+      Number(right.named) - Number(left.named) ||
+      Number(right.callable) - Number(left.callable) ||
+      right.group.inDegree - left.group.inDegree ||
+      right.group.totalHits - left.group.totalHits ||
+      left.order - right.order);
+  // A text that many symbols hold is started from only where it is a name.
+  const specific = found.totalGroups <= maxHolders;
+  const first = ranked
+    .filter((item) => specific || item.named)
+    .slice(0, Math.max(1, Math.floor(maxAnchors)));
+  const groups: TraceMentionGroup[] = ranked
+    .slice(first.length, first.length + Math.max(0, Math.floor(maxLines)))
+    .map(({ group }) => ({
+      symbolId: group.symbolId,
+      path: group.path,
+      totalHits: group.totalHits,
+      hits: group.hits.slice(0, 1).map((hit) => ({
+        line: hit.line,
+        text: hit.text.slice(0, MENTION_TEXT_CHARACTERS),
+      })),
+    }));
+  return {
+    anchor: {
+      pattern: `${leading ? "(?<![0-9])" : ""}${escapeRegExp(text)}${trailing ? "(?![0-9])" : ""}`,
+      total: found.totalHits,
+      symbols: found.totalGroups,
+      groups,
+    },
+    focus: first.map(({ group, named }) => ({
+      symbolId: group.symbolId,
+      line: group.hits[0]?.line ?? 1,
+      named,
+    })),
+  };
+}
+
 /**
  * Source for a trace in its reading order, so that a small budget is spent on
  * the focus and its nearest callers and callees first.
@@ -476,26 +646,36 @@ async function mentionsOfFocus(
  * reference to the symbol it reaches; that is the line the trace is about. A
  * symbol that only imports its neighbor, or is only imported by it, is
  * skipped: the edge already says all that its source would.
+ *
+ * A focus symbol that was found by a text it holds is shown around the first
+ * line that holds it, in the room of a neighbor: the line is what the trace
+ * is about, and the symbol may be a whole file. One whose own name holds the
+ * text is shown as a focus is.
  */
 async function getTraceSourceContexts(
   root: string,
   trace: StructuralTrace,
   options: TraceSourceOptions,
   hashes: ReadonlyMap<string, string>,
+  anchors: readonly TextAnchor[] = [],
 ): Promise<StructuralSymbolSource[]> {
   if (options.includeBody !== true) return [];
+  const anchored = new Map(anchors.map((anchor) => [anchor.symbolId, anchor]));
   const requests: SourceRequest[] = [];
   for (const step of traceReadingOrder(trace)) {
     if (step.importOnly) continue;
+    const anchor = step.level === 0 ? anchored.get(step.symbol.id) : undefined;
     requests.push({
       symbol: step.symbol,
       maxLines: step.level === 0
-        ? options.focusLines
+        ? anchor === undefined || anchor.named
+          ? options.focusLines
+          : options.neighborLines ?? ANCHOR_LINES
         // A symbol reached downward has no line to be shown around.
         : step.line === null
           ? options.calleeLines ?? options.neighborLines
           : options.neighborLines,
-      aroundLine: step.line ?? undefined,
+      aroundLine: anchor?.line ?? step.line ?? undefined,
     });
   }
   return collectSourceContexts(root, requests, options.maxSourceCharacters, hashes);
@@ -576,6 +756,9 @@ export async function getFileSymbols(
  * A focus that is a class or a table also answers with its members. A focus
  * whose callers were asked for and that no resolved reference leads to also
  * answers with the lines of text that name it.
+ *
+ * A query that names no symbol is searched as text. When the source holds it,
+ * the trace starts from the first symbols that do, and says so in `anchor`.
  */
 export async function traceProjectStructure(
   root: string,
@@ -593,32 +776,72 @@ export async function traceProjectStructure(
       const followed = options.followChain === true && levels > 0;
       const room = options.maxSymbols ?? (followed ? FOLLOWED_SYMBOLS : undefined);
       const chainRoom = options.maxChainSymbols ?? CHAIN_SYMBOLS;
-      const reached = index.snapshot(() => {
-        const whole = followed
-          ? followStructuralChain(index, query, direction, room ?? FOLLOWED_SYMBOLS, chainRoom, levels)
-          : traceStructuralGraph(index, query, direction, depth);
+      const reach = (given: readonly string[] | null) => index.snapshot(() => {
+        const whole = given !== null
+          // A trace that starts from a text takes its levels and is not
+          // followed past them.
+          ? traceStructuralSymbols(index, query, given, direction, depth)
+          : followed
+            ? followStructuralChain(index, query, direction, room ?? FOLLOWED_SYMBOLS, chainRoom, levels)
+            : traceStructuralGraph(index, query, direction, depth);
         const nearest = room === undefined
           ? { trace: whole, omittedSymbols: 0 }
-          : followed
+          : followed && given === null
             ? nearestOfTrace(whole, room, chainRoom, levels)
             : nearestOfTrace(whole, room);
         const focusIds = new Set(whole.focus.map((symbol) => symbol.id));
         return {
           ...nearest,
+          found: whole.found,
           hashes: symbolSourceHashes(index, nearest.trace.symbols),
-          held: declaredMembers(index, whole.focus, MEMBERS_READ),
+          // What a symbol that was found by a text declares was not asked for.
+          held: given === null ? declaredMembers(index, whole.focus, MEMBERS_READ) : [],
           // The callers were asked for and the whole trace found none.
-          unreferenced: whole.found &&
+          unreferenced: given === null &&
+            whole.found &&
             levels > 0 &&
             direction !== "outgoing" &&
             !whole.edges.some((edge) => focusIds.has(edge.to)),
         };
       });
+      let reached = reach(null);
+      // The query names no symbol. The source may still hold it as text.
+      let anchored: Awaited<ReturnType<typeof anchorsInText>> = null;
+      const maxAnchors = Math.floor(options.maxAnchors ?? ANCHORS);
+      if (!reached.found && maxAnchors > 0) {
+        try {
+          anchored = await anchorsInText(
+            root,
+            index,
+            query,
+            maxAnchors,
+            options.maxAnchorLines ?? ANCHOR_LINES_LISTED,
+            options.maxAnchorHolders ?? ANCHOR_HOLDERS,
+            options.maxMentionFiles ?? MENTION_SEARCH_FILES,
+          );
+        } catch (error) {
+          // A file changed while its text was searched. The trace is the miss
+          // it was; the next one searches again.
+          if (!isStaleSourceError(error)) throw error;
+        }
+        if (anchored !== null && anchored.focus.length > 0) {
+          const started = reach(anchored.focus.map((anchor) => anchor.symbolId));
+          if (started.found) reached = started;
+          else anchored = null;
+        }
+      }
+      const chain = followed && anchored === null;
       const { hashes, held, unreferenced } = reached;
-      const sourceContexts = await getTraceSourceContexts(root, reached.trace, options, hashes);
+      const sourceContexts = await getTraceSourceContexts(
+        root,
+        reached.trace,
+        options,
+        hashes,
+        anchored?.focus ?? [],
+      );
       let trace = reached.trace;
       let omittedSymbols = reached.omittedSymbols;
-      if (followed) {
+      if (chain) {
         if (options.includeBody === true) {
           const within = chainWithinSource(
             trace,
@@ -662,6 +885,7 @@ export async function traceProjectStructure(
           options.maxMembers ?? MEMBERS_LISTED,
         ),
         mentions,
+        anchor: anchored?.anchor ?? null,
         sourceContexts,
         build,
       };

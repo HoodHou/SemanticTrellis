@@ -229,6 +229,8 @@ export interface StructuralGrepResult {
   pattern: string;
   filesSearched: number;
   totalHits: number;
+  /** Symbols that hold a hit, whether their group is returned or not. */
+  totalGroups: number;
   groups: StructuralGrepGroup[];
   truncatedHits: number;
   symbolAttributionRate: number;

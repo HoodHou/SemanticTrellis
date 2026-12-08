@@ -37,7 +37,7 @@ Usage:
   strellis structure [repository] [--json]
   strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--json]
   strellis symbols <file> [repository] [--include-body] [--json]
-  strellis trace <symbol> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--json]
+  strellis trace <symbol or text> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--json]
   strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--json]
   strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--json]
   strellis mcp [repository] [--mode query]
@@ -57,7 +57,7 @@ Lifecycle:
   structure  Build or incrementally refresh disposable structural contributions.
   grep       Search indexed source, group hits by symbol, and deprioritize tests.
   symbols    List symbols extracted from one source file.
-  trace      Walk resolved structural references around a symbol.
+  trace      Walk resolved structural references around a symbol, or around the symbols that hold a text.
   search-symbols  Rank structural symbols by natural-language terms and graph importance.
   ask        Return ranked symbols, callee cruxes, curated nodes, and bounded source.
   mcp        Serve SemanticTrellis tools and resources over stdio.
@@ -360,7 +360,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           new Set(["--direction", "--depth", "--max-source-characters"]),
         );
         const query = parsed.positionals[0];
-        if (query === undefined) throw new Error("trace requires a symbol ID or name.");
+        if (query === undefined) throw new Error("trace requires a symbol ID, a name, or a text.");
         const direction = parsed.options.get("--direction") ?? "incoming";
         if (!new Set(["incoming", "outgoing", "both"]).has(direction)) {
           throw new Error("--direction must be incoming, outgoing, or both.");
@@ -395,6 +395,23 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
                 ? `; reached and not listed: ${result.omittedSymbols}`
                 : ""}.`,
           );
+          if (result.anchor !== null) {
+            const { anchor } = result;
+            io.out(
+              "No symbol carries that name. " +
+                (result.trace.found
+                  ? `Started from ${result.trace.focus.length} of the ${anchor.symbols} symbols whose source holds it`
+                  : `${anchor.symbols} symbols hold it in their source and none is named after it, too many to start from`) +
+                `: ${anchor.total} lines match ${anchor.pattern}.`,
+            );
+            for (const symbol of result.trace.focus) {
+              io.out(`  ${symbol.kind} ${symbol.qualifiedName} · ${symbol.path}:L${symbol.span.startLine}`);
+            }
+            const also = result.trace.found ? "also " : "";
+            for (const group of anchor.groups) {
+              for (const hit of group.hits) io.out(`  ${also}${group.symbolId} L${hit.line}: ${hit.text}`);
+            }
+          }
           for (const edge of result.trace.edges) io.out(`${edge.from} -${edge.kind}-> ${edge.to}`);
           if (!result.trace.found) {
             for (const suggestion of result.trace.suggestions) {

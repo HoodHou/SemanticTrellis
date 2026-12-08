@@ -172,6 +172,18 @@ leads to lists the lines of text that name it, outside its own declarations.
 Those lines come from a search of the indexed source at query time; they are
 not edges and are not stored.
 
+A trace whose query names no symbol can start from a text. The query is
+searched in the indexed source at query time, and the trace starts from the
+first symbols that hold it: one that is named after the text first, then a
+callable one, then the one more symbols reference. This is how a protocol
+number or a label leads to both sides of a dispatch that no reference
+connects. A text that many symbols hold starts a trace only from the symbols
+named after it, and is otherwise a miss that lists the first lines. The focus
+of such a trace is text and not a resolved name, and the result says so. The
+CLI and the library do this. The MCP tool keeps such a query a miss: in an
+agent test, sessions that traced a number or a label made no fewer requests
+and cost more. See ADR 0042.
+
 ### Curator proposals
 
 An AI curator never writes the graph directly. It emits a patch containing

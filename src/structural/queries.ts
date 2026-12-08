@@ -18,6 +18,11 @@ const CALLABLE_SEARCH_KINDS = new Set<StructuralSymbol["kind"]>([
   "constructor",
   "operator",
 ]);
+/** Whether a symbol of this kind is called: a function, a method, a constructor, an operator. */
+export function isCallableKind(kind: StructuralSymbolKind): boolean {
+  return CALLABLE_SEARCH_KINDS.has(kind);
+}
+
 const TYPE_SEARCH_KINDS = new Set<StructuralSymbol["kind"]>([
   "class",
   "interface",
@@ -460,6 +465,9 @@ interface ChainRoom {
  * for as long as it has reached no more symbols than its room, and the trace
  * says how many levels it walked. Without it, the walk takes `depth` levels
  * and the trace says so.
+ *
+ * With `given`, those symbols are the focus and the query is not resolved:
+ * the caller found them another way than by their name.
  */
 function walkTrace(
   source: StructuralIndexSource,
@@ -467,11 +475,12 @@ function walkTrace(
   direction: TraceDirection,
   depth: number,
   room: ChainRoom | null,
+  given?: readonly StructuralSymbol[],
 ): StructuralTrace {
   const reader = structuralReader(source);
   const safeDepth = Math.max(0, Math.floor(depth));
   return reader.snapshot(() => {
-    const focus = resolveSymbolQuery(reader, query);
+    const focus = given ?? resolveSymbolQuery(reader, query);
     if (focus.length === 0) {
       return {
         query,
@@ -538,13 +547,18 @@ function walkTrace(
       direction,
       depth: room === null ? safeDepth : walked,
       found: true,
-      focus: [...focus].sort((left, right) => left.id.localeCompare(right.id)),
+      // A given focus keeps the order its caller chose.
+      focus: given === undefined
+        ? [...focus].sort((left, right) => left.id.localeCompare(right.id))
+        : [...focus],
       symbols: [...selected]
         .map((id) => byId.get(id))
         .filter((symbol): symbol is StructuralSymbol => symbol !== undefined)
         .sort((left, right) => left.id.localeCompare(right.id)),
       edges: [...traversed.values()].sort((left, right) => left.id.localeCompare(right.id)),
-      ambiguous: focus.length > 1,
+      // Several symbols of one name are an ambiguous answer; a given focus
+      // was never a name.
+      ambiguous: given === undefined && focus.length > 1,
       suggestions: [],
     };
   });
@@ -558,6 +572,31 @@ export function traceStructuralGraph(
   depth = 1,
 ): StructuralTrace {
   return walkTrace(source, query, direction, depth, null);
+}
+
+/**
+ * The symbols within `depth` references of the symbols with the given ids, as
+ * the trace of a query that names none of them. The focus is those symbols in
+ * the order of their ids here; an id the index does not hold is left out. With
+ * no symbol left the trace is the miss that `traceStructuralGraph` returns.
+ */
+export function traceStructuralSymbols(
+  source: StructuralIndexSource,
+  query: string,
+  focusIds: readonly string[],
+  direction: TraceDirection = "incoming",
+  depth = 1,
+): StructuralTrace {
+  const reader = structuralReader(source);
+  return reader.snapshot(() => {
+    const byId = reader.symbolsById([...new Set(focusIds)]);
+    const focus = [...new Set(focusIds)]
+      .map((id) => byId.get(id))
+      .filter((symbol): symbol is StructuralSymbol => symbol !== undefined);
+    return focus.length === 0
+      ? walkTrace(reader, query, direction, depth, null)
+      : walkTrace(reader, query, direction, depth, null, focus);
+  });
 }
 
 /**

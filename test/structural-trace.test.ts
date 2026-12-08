@@ -11,6 +11,7 @@ import {
   searchStructuralSymbols,
   traceReadingOrder,
   traceStructuralGraph,
+  traceStructuralSymbols,
 } from "../src/structural/queries.js";
 
 function symbol(
@@ -314,6 +315,27 @@ describe("structural trace", () => {
 
     expect(trace.symbols.map((item) => item.id)).toEqual(["callerA", "callerB", "target"]);
     expect(trace.edges.map((edge) => edge.id)).toEqual(["a-target", "b-target"]);
+  });
+
+  it("walks from given symbols in the order they are given, for a query that names none", () => {
+    const index = chain();
+    // `helper` and `entry` were found another way than by the query.
+    const trace = traceStructuralSymbols(index, "a text", ["helper", "entry", "helper", "gone"], "both", 1);
+    expect(trace).toMatchObject({ query: "a text", found: true, ambiguous: false, depth: 1, suggestions: [] });
+    // In the order given, each once, without the id the index does not hold.
+    expect(ids(trace.focus)).toEqual(["helper", "entry"]);
+    // One level around each: the callers and the callee of `helper`, the
+    // caller and the callees of `entry`.
+    expect(ids(trace.symbols)).toEqual(["deep", "entry", "focus", "helper", "logger", "otherA", "otherB", "top"]);
+    // The focus comes first in reading order, as it was given.
+    expect(traceReadingOrder(trace).slice(0, 2).map((step) => step.symbol.id)).toEqual(["helper", "entry"]);
+    expect(ids(traceStructuralSymbols(index, "a text", ["helper"], "incoming", 1).symbols))
+      .toEqual(["focus", "helper", "otherA", "otherB"]);
+
+    // With no symbol left it is the miss that a query alone returns.
+    expect(traceStructuralSymbols(index, "help", ["gone"], "both", 1))
+      .toEqual(traceStructuralGraph(index, "help", "both", 1));
+    expect(traceStructuralSymbols(index, "help", [], "both", 1).found).toBe(false);
   });
 
   it("returns ranked suggestions instead of throwing when a trace query misses", () => {

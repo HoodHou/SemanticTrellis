@@ -22,6 +22,7 @@ import {
   suggestStructuralSymbols,
   symbolsForFile,
   traceStructuralGraph,
+  traceStructuralSymbols,
 } from "../src/structural/queries.js";
 import { collectReviewStructure } from "../src/structural/review-structure.js";
 
@@ -212,6 +213,13 @@ describe("structural readers", () => {
               `${query} | ${direction} | followed ${room}`,
             ).toEqual(followStructuralChain(memory, query, direction, room, 2));
           }
+          // A walk from given symbols, as a trace that starts from a text makes.
+          const given = [...resolveSymbolQuery(memory, "checkout"), ...resolveSymbolQuery(memory, "sumTotals")]
+            .map((symbol) => symbol.id);
+          expect(
+            traceStructuralSymbols(reader, query, [...given, "absent"], direction, 1),
+            `${query} | ${direction} | given`,
+          ).toEqual(traceStructuralSymbols(memory, query, [...given, "absent"], direction, 1));
         }
       }
     });
