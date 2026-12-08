@@ -802,6 +802,11 @@ export function createSemanticTrellisMcpServer(
           focusLines: TRACE_FOCUS_LINES,
           neighborLines: TRACE_NEIGHBOR_LINES,
           maxSymbols: limit,
+          // A query that names no symbol stays a miss here. The CLI and the
+          // library start such a trace from the symbols that hold the query
+          // as text; agents that were told to do so made no fewer requests
+          // and read more. See ADR 0042.
+          maxAnchors: 0,
           repairStale: true,
         }),
       )),

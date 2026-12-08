@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.13.2 - 2026-12-08
+
+### Added
+
+- `strellis trace <text>` and the library start a trace from a text. A query
+  that names no symbol, as a protocol number, a command value, or a label, is
+  searched as fixed text in the indexed source, and the trace starts from the
+  first 6 symbols that hold it: one that is named after the text first, then
+  a function or a method, then the one more symbols reference. Each is shown
+  around its first line that holds the text. See ADR 0042.
+- The result of such a trace carries `anchor`: the pattern that was searched,
+  the count of matching lines, the count of symbols that hold one, and the up
+  to 12 symbols that come after the focus, each with its first matching line.
+  The CLI prints it. `anchor` is null for a query that names a symbol.
+- A number inside a longer number does not match. A text that more than 12
+  symbols hold starts a trace only from the symbols that are named after it;
+  where none is, the trace stays a miss and lists the first lines.
+- A search result reports `totalGroups`, the symbols that hold a hit whether
+  their group is returned or not.
+
+### Notes
+
+- The MCP tool does not start a trace from a text; a query that names no
+  symbol is a miss with suggestions, as before. It was built and tested: in
+  an agent test in a private repository, six sessions that were told to trace
+  a number or a text reached their first trace 1.2 requests sooner, made 9.3
+  requests where sessions that search first made 8.5, and cost 16% more
+  tokens for the same answers. Under the rule that says to search first, no
+  session gave a trace a text.
+- The instructions of the MCP server, its tool list, and its results are
+  those of 0.13.1.
+
 ## 0.13.1 - 2026-12-08
 
 ### Changed

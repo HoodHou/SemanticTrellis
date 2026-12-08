@@ -146,6 +146,14 @@ An edge exists where a reference was resolved. A call through a protocol
 number or a command value has none; search for the value with grep. See
 [ADR 0034](../adr/0034-trace-answers-a-call-chain-in-one-call.md).
 
+The CLI and the library can start a trace from such a value: a query that
+names no symbol is searched as text, and the trace starts from the symbols
+that hold it. The tool does not, and a query that names no symbol is a miss
+with suggestions. In an agent test, sessions that were told to trace a number
+or a label reached their first trace one request sooner, made as many
+requests in all, and cost more tokens. See
+[ADR 0042](../adr/0042-a-trace-can-start-from-a-text.md).
+
 A trace still answers where there is no edge to follow:
 
 - A focus that is a class or a table lists its `members` by file, in the form

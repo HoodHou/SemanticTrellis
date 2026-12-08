@@ -228,6 +228,11 @@ export interface IndexedGrepOptions extends StructuralGrepOptions {
   skipSpans?: ReadonlyMap<string, readonly LineSpan[]> | undefined;
   /** Count a line once however often it matches. */
   oncePerLine?: boolean | undefined;
+  /**
+   * Leaves out a match the caller does not accept, given its line, where the
+   * match starts in it, and its length.
+   */
+  accept?: ((line: string, start: number, length: number) => boolean) | undefined;
 }
 
 /**
@@ -294,6 +299,10 @@ export async function grepIndex(
       let match: RegExpExecArray | null;
       while ((match = expression.exec(text)) !== null) {
         if (skipped?.some(([first, last]) => lineIndex + 1 >= first && lineIndex + 1 <= last)) break;
+        if (options.accept !== undefined && !options.accept(text, match.index, match[0].length)) {
+          if (match[0] === "") expression.lastIndex += 1;
+          continue;
+        }
         if (symbols === null) {
           // The symbols are read only for a file that matches, together with
           // the hash they belong to.
@@ -438,6 +447,7 @@ export async function grepIndex(
     pattern,
     filesSearched,
     totalHits,
+    totalGroups: selected.groups,
     groups: selectedGroups,
     truncatedHits: Math.max(0, totalHits - storedHits),
     symbolAttributionRate: totalHits === 0 ? 0 : selected.symbolAttributed / totalHits,
