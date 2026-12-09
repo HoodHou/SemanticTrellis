@@ -165,6 +165,11 @@ class MemoryIndexReader implements StructuralIndexReader {
     return this.filePage(afterPath, limit, pathPrefix);
   }
 
+  sourceWordsHolding(): string[] | null {
+    // Nor does it keep a vocabulary.
+    return null;
+  }
+
   fileCount(pathPrefix?: string | null): number {
     return this.contributions()
       .filter((contribution) => underPrefix(contribution.path, pathPrefix)).length;

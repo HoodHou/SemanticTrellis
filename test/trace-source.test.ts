@@ -208,6 +208,7 @@ describe("MCP trace", () => {
     );
     expect(tool?.description).toContain("call chain");
     expect(tool?.inputSchema.properties).toMatchObject({
+      depth: { default: 2 },
       direction: { default: "both" },
       includeBody: { default: true },
       limit: { default: 30 },
@@ -254,9 +255,10 @@ describe("MCP trace", () => {
       signature: expect.stringContaining("longCaller"),
       source: { lines: [29, 58], truncated: true },
     });
-    // Forty-two callers and a callee are more than one answer lists.
+    // Forty-two callers and a callee are more than one answer lists, and
+    // the second level that a trace takes by default reaches one symbol more.
     expect(result.trace.symbols).toHaveLength(30);
-    expect(result.trace.omittedSymbols).toBe(MANY + 4 - 30);
+    expect(result.trace.omittedSymbols).toBe(MANY + 5 - 30);
     // An id is written where its symbol is listed and nowhere else: what
     // references a symbol is named by the end of its id.
     const names = new Set(result.trace.symbols.map((symbol) => symbol.id.replace(/^.*#[a-z]+:/, "")));
@@ -273,7 +275,7 @@ describe("MCP trace", () => {
 
     const everything = await client.callTool({
       name: "semantic_trellis_trace",
-      arguments: { query: "target", limit: 200, includeBody: false, direction: "incoming" },
+      arguments: { query: "target", limit: 200, includeBody: false, direction: "incoming", depth: 1 },
     });
     const complete = everything.structuredContent as typeof result;
     expect(complete.trace.symbols).toHaveLength(MANY + 3);

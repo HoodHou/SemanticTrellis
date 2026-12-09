@@ -198,6 +198,39 @@ CREATE VIRTUAL TABLE source_terms USING fts5(
 );
 `;
 
+/**
+ * Every word that `source_terms` has ever been given, and a trigram index
+ * over them that finds the words holding a text of three characters or more.
+ * A search for a part of a word asks it for those words, and then asks
+ * `source_terms` for their files. Words are only added: one that no file
+ * holds any more finds no file, and a rebuild starts the list again.
+ *
+ * The index is declared first, so that a SQLite build without the trigram
+ * tokenizer creates none of the three.
+ */
+const SOURCE_WORDS_SCHEMA = `
+CREATE VIRTUAL TABLE source_word_text USING fts5(
+  word,
+  content='source_words',
+  content_rowid='id',
+  detail=none,
+  tokenize='trigram'
+);
+CREATE TABLE source_words (
+  id INTEGER PRIMARY KEY,
+  word TEXT NOT NULL UNIQUE
+);
+CREATE TRIGGER source_words_text AFTER INSERT ON source_words BEGIN
+  INSERT INTO source_word_text(rowid, word) VALUES (new.id, new.word);
+END;
+`;
+
+/** A term that is a word: the vocabulary holds these and no CJK term. */
+const SOURCE_WORD_TERM = /^[A-Za-z0-9_]+$/;
+
+/** The trigram index over the vocabulary cannot answer for a shorter text. */
+const SOURCE_WORD_MIN_CHARACTERS = 3;
+
 function sourceTermToken(term: string): string {
   const points: string[] = [];
   for (const character of term) points.push((character.codePointAt(0) ?? 0).toString(16));
@@ -326,6 +359,7 @@ function emptyResolution(): StructuralResolutionMetrics {
  */
 function definitionNames(
   symbols: Iterable<{ name: string; kind: string; id: string; valueType?: string | undefined }>,
+  luaBases: ReadonlyMap<string, string> = new Map(),
 ): Map<string, string[]> {
   const values = new Map<string, string[]>();
   for (const symbol of symbols) {
@@ -337,9 +371,20 @@ function definitionNames(
         : `${symbol.kind}:${symbol.id}:${symbol.valueType}`,
     );
     values.set(symbol.name, definitions);
+    if (symbol.kind === "class" && /\.lua#class:/i.test(symbol.id)) {
+      const key = luaClassKey(symbol.name);
+      const classes = values.get(key) ?? [];
+      classes.push(`${symbol.id}:${luaBases.get(symbol.id) ?? ""}`);
+      values.set(key, classes);
+    }
   }
   for (const definitions of values.values()) definitions.sort();
   return values;
+}
+
+/** A class declaration or base changed; only files whose lookup visited it depend on this key. */
+function luaClassKey(name: string): string {
+  return `lua-base:${name}`;
 }
 
 function changedDefinitionNames(
@@ -391,6 +436,16 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'source_terms'",
     ) !== undefined;
     return this.termsIndexed;
+  }
+
+  private wordsIndexed: boolean | undefined;
+
+  /** False when this SQLite build cannot hold the vocabulary of source words. */
+  private hasSourceWords(): boolean {
+    this.wordsIndexed ??= this.get(
+      "SELECT 1 AS found FROM sqlite_master WHERE type = 'trigger' AND name = 'source_words_text'",
+    ) !== undefined;
+    return this.wordsIndexed;
   }
 
   /** False when this SQLite build has no trigram index; search then scans. */
@@ -596,6 +651,28 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       terms.map((term) => `"${sourceTermToken(term)}"`).join(" OR "),
       limit,
     ).map(fileFromRow);
+  }
+
+  sourceWordsHolding(text: string, limit: number): string[] | null {
+    if (text.length < SOURCE_WORD_MIN_CHARACTERS || !this.hasSourceWords()) return null;
+    // The index stores no positions, so it is asked for the words that hold
+    // every three characters of the text, and the words are then compared.
+    const grams: string[] = [];
+    for (let index = 0; index + SOURCE_WORD_MIN_CHARACTERS <= text.length; index += 1) {
+      grams.push(`"${text.slice(index, index + SOURCE_WORD_MIN_CHARACTERS).replace(/"/g, '""')}"`);
+    }
+    const rows = this.all(
+      `SELECT word FROM source_words
+        WHERE id IN (SELECT rowid FROM source_word_text WHERE source_word_text MATCH ?)
+        LIMIT ?`,
+      grams.join(" AND "),
+      limit + 1,
+    );
+    if (rows.length > limit) return null;
+    const lower = text.toLowerCase();
+    return rows
+      .map((row) => row.word as string)
+      .filter((word) => word.toLowerCase().includes(lower));
   }
 
   fileCount(pathPrefix?: string | null): number {
@@ -1076,6 +1153,10 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
   }
 
   private storedDefinitions(fileId: number): Map<string, string[]> {
+    const bases = new Map(this.all(
+      `SELECT o.value AS owner, r.target_qualifier AS base FROM refs r JOIN symbol_ids o ON o.id = r.owner_key
+       WHERE r.file_id = ? AND r.kind = 'extends' AND r.target_qualifier GLOB 'lua::*'`, fileId,
+    ).map((row) => [row.owner as string, row.base as string]));
     return definitionNames(this.all(
       `SELECT s.name AS name, s.kind AS kind, i.value AS id, s.value_type AS value_type
          FROM symbols s JOIN symbol_ids i ON i.id = s.key
@@ -1086,7 +1167,15 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       kind: row.kind as string,
       id: row.id as string,
       valueType: (row.value_type ?? undefined) as string | undefined,
-    })));
+    })), bases);
+  }
+
+  luaBaseName(path: string, id: string): string | null {
+    const row = this.get(
+      `SELECT target_qualifier FROM refs WHERE file_id = (SELECT id FROM files WHERE path = ?)
+         AND owner_key = (SELECT id FROM symbol_ids WHERE value = ?) AND kind = 'extends'`, path, id,
+    );
+    return row ? (row.target_qualifier as string).slice(5) : null;
   }
 
   private recordPendingNames(names: Iterable<string>): void {
@@ -1233,6 +1322,15 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
           (options.sourceTerms ?? []).map(sourceTermToken).join(" "),
         );
       }
+      if (termsIndexed === 1 && this.hasSourceWords()) {
+        const words = (options.sourceTerms ?? []).filter((term) => SOURCE_WORD_TERM.test(term));
+        if (words.length > 0) {
+          this.run(
+            "INSERT OR IGNORE INTO source_words(word) SELECT value FROM json_each(?)",
+            JSON.stringify(words),
+          );
+        }
+      }
 
       const keys = new Map<string, number>();
       const indexText = this.hasSymbolText();
@@ -1291,8 +1389,12 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       });
 
       if (options.trackDefinitions) {
+        const bases = new Map<string, string>();
+        for (const r of contribution.references) {
+          if (r.kind === "extends" && r.targetQualifier?.startsWith("lua::")) bases.set(r.ownerSymbolId, r.targetQualifier);
+        }
         this.recordPendingNames(
-          changedDefinitionNames(before, definitionNames(contribution.symbols)),
+          changedDefinitionNames(before, definitionNames(contribution.symbols, bases)),
         );
         if (prior === null) this.setMeta("imports_pending", true);
       }
@@ -1488,6 +1590,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     path: string,
     targets: readonly (string | null)[],
     metrics: StructuralResolutionMetrics,
+    luaClassDependencies: readonly string[] = [],
   ): boolean {
     return this.transaction(() => {
       const fileId = this.fileId(path);
@@ -1498,6 +1601,12 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       );
       // The file was replaced after its references were read; it stays marked.
       if (rows.length !== targets.length) return false;
+      if (path.toLowerCase().endsWith(".lua")) {
+        this.run("DELETE FROM ref_links WHERE file_id = ? AND name GLOB 'lua-base:*'", fileId);
+        for (const name of luaClassDependencies) {
+          this.run("INSERT INTO ref_links(name, file_id) VALUES (?, ?)", luaClassKey(name), fileId);
+        }
+      }
       const keys = new Map<string, number>();
       rows.forEach((row, index) => {
         const target = targets[index] ?? null;
@@ -1764,7 +1873,7 @@ function initialize(database: SqliteDatabase): void {
         }
       }
       database.exec(SCHEMA);
-      for (const optional of [SYMBOL_TEXT_SCHEMA, SOURCE_TERMS_SCHEMA]) {
+      for (const optional of [SYMBOL_TEXT_SCHEMA, SOURCE_TERMS_SCHEMA, SOURCE_WORDS_SCHEMA]) {
         try {
           database.exec(optional);
         } catch {

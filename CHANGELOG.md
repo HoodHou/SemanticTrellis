@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.17.0 - 2026-12-09
+
+### Fixed
+
+- A text search read every indexed file for every pattern: 440 to 490 ms for
+  one name on a tree of 13,994 files. It now reads only the files that can
+  match. The pattern, a fixed text or a regular expression, is read for a
+  text that every match holds: a whole word, a part of a word of three
+  characters or more, or two adjacent CJK characters. A vocabulary of the
+  words of every file names the words that hold a part, and the term index
+  names their files. The same searches take 13 to 25 ms there and return
+  what they returned. A pattern with no such text reads every file as
+  before. See ADR 0051.
+- The outline of a file listed every symbol, so one call for a generated
+  file could return hundreds of thousands of characters. An outline now has
+  a budget of 40,000 characters. A symbol costs its name, its signature, and
+  60 characters for the rest of its entry. An outline that does not fit is
+  cut where the budget ends and says `omittedSymbols`, `omittedKinds`, and
+  `nextOffset` before its symbols; `offset` goes on from there. See
+  ADR 0050.
+- The refusal of a file name that several files have listed every one of
+  them. It lists eight and counts the rest.
+- A Lua call on the receiver of a method, `self:name()`, was resolved by
+  name alone and had no target when two tables declared a method of that
+  name. The Lua adapter now reads a class from the call that makes a table:
+  a call that is given the table's own name, as in
+  `Shape = class("Shape", Figure)`, or a call that is given one other table
+  when the file declares methods on the result. It knows no function by
+  name. A call on `self` in a method of a class is looked up in the class
+  and then in its bases, and a method that none of them declares is resolved
+  as before. On a tree with 5,119 Lua files, 25,497 such calls gained a
+  target, 775 lead to the method of the base where they led to a method of
+  that name elsewhere, and none lost its target. On three call-chain
+  questions an agent made 8.11 requests a session where it made 9.11, and
+  5.3 text searches where it made 7.1. See ADR 0052.
+
+### Added
+
+- `strellis symbols` takes `--offset` and `--max-symbol-characters`, and
+  says how many symbols of which kinds are left and where to go on.
+- The library result of `getFileSymbols` carries `path`, `totalSymbols`,
+  `offset`, `omittedSymbols`, and `omittedKinds`, and takes
+  `maxSymbolCharacters`, at most 400,000.
+- A reader of the index answers `sourceWordsHolding`: the stored words that
+  hold a text.
+
+### Changed
+
+- An outline lists modules, types, functions, methods, and headings first
+  and fields, properties, events, and variables after them, each part in
+  file order. It was in file order throughout. A cut outline therefore
+  leaves out data first.
+- The words of a file include numbers and runs that start with a digit.
+- A search answers for a file it does not read as that file was indexed, as
+  a trace does. It no longer compares the hash of every file on every call.
+- A Lua table that is a class is a symbol of kind `class` where it was a
+  `variable`, and its id changes with its kind. A class with a base has an
+  `extends` reference to it.
+- The structural cache schema is version 14, the Lua adapter version v5, and
+  the resolver version 6. Every index is rebuilt once. On that tree the
+  index grows from 509 MB to 537 MB and a full build takes 109 seconds where
+  it took 102.
+- `semantic_trellis_trace` takes two levels when no `depth` is given, where
+  it took one, and its description says so and says to use returned source
+  before tracing a symbol again. An agent that got one level asked for the
+  next in a request of its own: on three call-chain questions, nine sessions
+  a build, a session made 8.11 requests where it made 9.89 and cost 260,573
+  tokens where it cost 331,081, with the same answers. A trace is larger by
+  an eighth and a session makes a fifth fewer of them. The CLI and the
+  library keep a default of one level. See ADR 0053.
+- The tool list is 75,003 characters in full mode and 4,801 in query mode,
+  494 and 173 more than before: one sentence of the description, one input,
+  and three output fields of the outline tool.
+
 ## 0.16.0 - 2026-12-09
 
 ### Fixed

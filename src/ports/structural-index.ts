@@ -87,9 +87,9 @@ export interface StructuralIndexReader {
   filePage(afterPath: string | null, limit: number, pathPrefix?: string | null): IndexedFile[];
   /**
    * Like `filePage`, without the files whose text is known to contain none of
-   * the terms: two-character CJK terms, or words that a name can be. A file
-   * whose terms are unknown is returned, so the page never leaves out a file
-   * that could match.
+   * the terms: two-character CJK terms, or whole words. A file whose terms
+   * are unknown is returned, so the page never leaves out a file that could
+   * match.
    */
   sourceTermFilePage(
     terms: readonly string[],
@@ -97,6 +97,13 @@ export interface StructuralIndexReader {
     limit: number,
     pathPrefix?: string | null,
   ): IndexedFile[];
+  /**
+   * The stored words that hold `text`, whatever the letter case of either,
+   * or null when the index cannot tell: it keeps no vocabulary, the text is
+   * shorter than three characters, or more than `limit` words may hold it.
+   * A word that no file holds any more may still be listed.
+   */
+  sourceWordsHolding(text: string, limit: number): string[] | null;
   fileCount(pathPrefix?: string | null): number;
   /** Distinct repository-relative directories of indexed files, in order. */
   directoryPage(afterDirectory: string | null, limit: number): string[];
@@ -179,6 +186,11 @@ export interface StructuralIndexReader {
  * return file symbols.
  */
 export interface SymbolLookup {
+  /**
+   * The table that a Lua class takes its methods from, as its declaration
+   * names it, or null when it names none.
+   */
+  luaBaseName(symbol: StructuralSymbol): string | null;
   symbolById(id: string): StructuralSymbol | undefined;
   symbolsByName(name: string): readonly StructuralSymbol[];
   symbolsByQualifiedName(qualifiedName: string): readonly StructuralSymbol[];
@@ -208,9 +220,10 @@ export interface FileWriteOptions {
   document: boolean;
   /**
    * Every two-character CJK term of the source text, from `sourceTermsOf`,
-   * and every word of it that a name can be, from `sourceWordsOf`. Left out
-   * when the text is not at hand; the file then counts as one that may
-   * contain any term.
+   * and every word of it, from `sourceWordsOf`. The terms made of ASCII
+   * letters, digits, and underscores alone are words, and the index keeps
+   * them in a vocabulary too. Left out when the text is not at hand; the
+   * file then counts as one that may contain any term.
    */
   sourceTerms?: readonly string[] | undefined;
   /** The cross-layer catalog generation its literal references were built from. */
@@ -290,12 +303,15 @@ export interface StructuralIndexWriter extends StructuralIndexReader {
   /**
    * Stores one resolved target id, or null, for each reference of the file.
    * Returns false when the file changed after its references were read; the
-   * file then stays marked.
+   * file then stays marked. `luaClassDependencies` names the Lua classes that
+   * the calls of the file were looked up in: the file is resolved again when
+   * one of them changes its base, disappears, or appears.
    */
   writeResolution(
     path: string,
     targets: readonly (string | null)[],
     metrics: StructuralResolutionMetrics,
+    luaClassDependencies?: readonly string[],
   ): boolean;
   symbolLookup(): PrimableSymbolLookup;
 

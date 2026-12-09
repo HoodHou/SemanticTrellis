@@ -55,8 +55,8 @@ exposed as conservative `invoke` edges.
 | `semantic_trellis_audit` | Read integrity, provenance, and coverage findings |
 | `semantic_trellis_sync` | Update disposable snapshot state and review queue |
 | `semantic_trellis_structure` | Incrementally refresh symbols, references, and edges |
-| `semantic_trellis_grep` | Search source with stale repair, columns, fair grouping, and optional bounded context/body |
-| `semantic_trellis_file_symbols` | Read every extracted symbol and optionally bounded bodies in one file |
+| `semantic_trellis_grep` | Search source with stale repair, columns, fair grouping, and optional bounded context/body, reading only the files that can match |
+| `semantic_trellis_file_symbols` | Read the extracted symbols of one file, functions and types before fields, within a budget, and optionally bounded bodies |
 | `semantic_trellis_trace` | Follow callers upward and callees downward from one symbol, with bounded source and miss suggestions; the line of each reference, the members a call goes through, the members of a class, and for a symbol without callers the lines that mention it and how its owner is used |
 | `semantic_trellis_symbol_search` | Rank symbols by natural-language terms, signatures, graph importance, and curated provenance |
 | `semantic_trellis_ask` | Return a ranked top-4 with query-aware eight-line cruxes; full bodies are opt-in |
@@ -87,8 +87,8 @@ curation need full mode. See
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
 | Tools | 28 | 6 |
-| Tool list, characters | 74,509 | 4,628 |
-| Of which names, descriptions, and input schemas | 17,589 | 3,942 |
+| Tool list, characters | 75,003 | 4,801 |
+| Of which names, descriptions, and input schemas | 17,762 | 4,115 |
 | A result | text and structured content | text |
 
 ## Tracing a call chain
@@ -101,7 +101,7 @@ and then read each file.
 | Input | Default | Meaning |
 |---|---|---|
 | `direction` | `both` | `incoming` for callers, `outgoing` for callees. Words such as `in`, `callers`, and `upstream`, or `out`, `callees`, and `downstream`, are taken for them |
-| `depth` | 1 | Edges to follow from the focus on each side |
+| `depth` | 2 | Levels to follow from the focus on each side |
 | `limit` | 30 | Symbols to list, nearest to the focus first |
 | `includeBody` | true | Return source |
 | `maxSourceCharacters` | 8,000 | Budget for all returned source |
@@ -119,6 +119,12 @@ and then read each file.
   end with `--follow`; the tool does not, because in an agent test that saved
   no request and made every answer larger. See
   [ADR 0039](../adr/0039-a-trace-can-follow-the-chain.md).
+- A trace that names no depth takes two levels. With one level an agent
+  walked a chain a level at a time and paid a request for each: in an agent
+  test, two levels took 1.8 requests out of a session of 9.9. A symbol whose
+  source a trace returned does not have to be traced again. The CLI and the
+  library keep a default of one level. See
+  [ADR 0053](../adr/0053-an-mcp-trace-takes-two-levels.md).
 - The symbol may be written as an id, a qualified name, the end of one
   (`Session.Submit`), or a Lua method with its colon (`Proxy:Send`).
 - A name that several symbols carry traces all of them and sets `ambiguous`.
@@ -378,6 +384,46 @@ or generated file has, is cut to a window around the match, and the hit says
 `truncated: true`; `column` and `matchLength` still refer to the whole line.
 The hits that do not fit a budget are counted in `truncatedHits`. See
 [ADR 0045](../adr/0045-a-search-result-has-a-bound.md).
+
+A search reads only the files that can match, where the index can name them.
+A pattern that holds a run of three letters, digits, or underscores, a whole
+word, or two adjacent CJK characters is answered from the words of each
+file: a name, a number, names joined by `|`, a name between `\b`, a call
+with its punctuation. A pattern with no such text, or with a part that more
+than 1,024 words hold, reads every file as before. The result is the same
+either way, and `filesSearched` counts every indexed file under the prefix.
+See [ADR 0051](../adr/0051-a-search-reads-the-files-that-can-match.md).
+
+## The outline of a file
+
+`semantic_trellis_file_symbols` lists the symbols of one file, each with its
+kind, its name, its lines, and its signature. What the file is made of and
+what can be called comes first: modules, types, functions, methods, and
+headings in file order, and after them fields, properties, events, and
+variables in file order.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `file` | | A path, or a file name that only one indexed file has |
+| `offset` | 0 | Symbols to skip, to go on where an outline was cut |
+| `includeBody` | `false` | Return the source of the listed symbols |
+| `maxSourceCharacters` | 20,000 | Budget for that source |
+
+An outline has a budget of 40,000 characters. A symbol costs its name, its
+signature, and 60 characters for the rest of its entry. An outline that does
+not fit is cut where the budget ends, so what is left out is data first, and
+it says so before its symbols:
+
+| Field | Meaning |
+|---|---|
+| `omittedSymbols` | How many symbols come after the listed ones |
+| `omittedKinds` | How many of each kind |
+| `nextOffset` | The `offset` that lists them |
+
+An outline that fits has none of these fields. The budget is not an input of
+the tool; `strellis symbols` takes it as `--max-symbol-characters`. A file
+name that several files have is refused with up to eight of their paths. See
+[ADR 0050](../adr/0050-an-outline-has-a-bound.md).
 
 ## Codex project configuration
 

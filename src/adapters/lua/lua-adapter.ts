@@ -31,7 +31,7 @@ import {
   type HostTypes,
 } from "./host-types.js";
 
-const VERSION = "ast-grep-napi-0.45.1-lua-0.0.7-v3";
+const VERSION = "ast-grep-napi-0.45.1-lua-0.0.7-v5";
 const EXTENSIONS = new Set([".lua"]);
 
 const FUNCTION_DECLARATION_KIND = "function_declaration";
@@ -49,6 +49,7 @@ const IGNORED_EMPTY_KINDS = new Set(["chunk", "comment_content"]);
 type NodesByKind = ReadonlyMap<string, LocatedNode[]>;
 
 interface DeclarationCandidate {
+  base?: { name: string; range: Range };
   located: LocatedNode;
   name: string;
   qualifiedParts: string[] | null;
@@ -185,15 +186,61 @@ function firstAssignedValue(node: SgNode): SgNode | null {
     .find((child) => child.isNamed()) ?? null;
 }
 
+/**
+ * The class that the value of a table says it is, or null when the value
+ * says none.
+ *
+ * A project names the function that makes its classes as it likes, so no
+ * function name is known here. Two shapes of a call say a class without one:
+ *
+ * - The call is given the name of the table it is assigned to, as in
+ *   `Shape = class("Shape", Figure)`. The name after it, when there is one,
+ *   is the table the class takes its methods from.
+ * - The call is given one other table and nothing else, as in
+ *   `Shape = extend(Figure)`, and the file gives the new table methods of its
+ *   own.
+ *
+ * The value may stand behind the guard `Shape = Shape or ...`. A `require`
+ * is an import and not a class, and a base that is computed names no table.
+ */
+function classDeclaration(
+  value: SgNode | null,
+  name: string,
+  hasMethods: boolean,
+): { base?: { name: string; range: Range } } | null {
+  if (value?.kind() === "binary_expression") {
+    if (safeField(value, "operator")?.kind() !== "or" || safeField(value, "left")?.text() !== name) return null;
+    value = safeField(value, "right");
+  }
+  if (value?.kind() !== CALL_KIND) return null;
+  const callee = callTarget(value);
+  if (callee === null || callee.qualifier === null && callee.name === "require") return null;
+  const [first, second] = argumentValues(value);
+  if (first === undefined) return null;
+  const named = stringValue(first) === name;
+  // Without its own name, the call says a class only when it is given one
+  // table and the file declares methods on what it returns.
+  if (!named && (second !== undefined || !hasMethods)) return null;
+  const given = named ? second : first;
+  if (given === undefined) return {};
+  const base = indexParts(given)?.join(".");
+  if (base === undefined) return null;
+  return base === name ? (named ? {} : null) : { base: { name: base, range: given.range() } };
+}
+
 function collectDeclarations(
   nodes: readonly LocatedNode[],
   byKind: NodesByKind,
 ): DeclarationCandidate[] {
   const candidates: DeclarationCandidate[] = [];
+  // The tables that the file gives a method with a receiver: `function T:m()`.
+  const withMethods = new Set<string>();
   for (const located of byKind.get(FUNCTION_DECLARATION_KIND) ?? []) {
     const node = located.node;
-    const parts = indexParts(safeField(node, "name"));
+    const named = safeField(node, "name");
+    const parts = indexParts(named);
     if (parts === null || parts.length === 0) continue;
+    if (parts.length === 2 && named?.kind() === "method_index_expression") withMethods.add(parts[0] ?? "");
     candidates.push({
       located,
       name: parts.at(-1) ?? "function",
@@ -238,11 +285,14 @@ function collectDeclarations(
     const value = firstAssignedValue(node);
     if (value?.kind() === "function_definition") continue;
     const module = value?.kind() === "table_constructor" && parts.length === 1;
+    const own = parts[0] ?? "";
+    const declaration = parts.length === 1 ? classDeclaration(value, own, withMethods.has(own)) : null;
     candidates.push({
       located,
       name: parts.at(-1) ?? "value",
       qualifiedParts: parts.length > 1 ? parts : null,
-      kind: module ? "module" : parts.length > 1 ? "field" : "variable",
+      kind: declaration ? "class" : module ? "module" : parts.length > 1 ? "field" : "variable",
+      ...declaration,
       opensScope: false,
       startOffset: located.range.start.index,
       endOffset: located.range.end.index,
@@ -269,7 +319,8 @@ function buildSymbols(
   source: string,
   fileSymbol: StructuralSymbol,
   candidates: DeclarationCandidate[],
-): { symbols: StructuralSymbol[]; scopes: ScopeRecord[] } {
+): { symbols: StructuralSymbol[]; scopes: ScopeRecord[]; bases: StructuralReference[] } {
+  const bases: StructuralReference[] = [];
   const symbols: StructuralSymbol[] = [fileSymbol];
   const scopes: ScopeRecord[] = [];
   const active: ScopeRecord[] = [];
@@ -312,6 +363,14 @@ function buildSymbols(
       partial: false,
     };
     symbols.push(symbol);
+    if (candidate.base) {
+      const { name, range } = candidate.base;
+      bases.push({
+        id: `${symbol.id}#ref:extends:${name}:0`, path, ownerSymbolId: symbol.id,
+        kind: "extends", targetName: name.split(".").at(-1)!, targetQualifier: `lua::${name}`,
+        argumentCount: null, line: range.start.line + 1, column: range.start.column + 1,
+      });
+    }
     if (!byQualifiedName.has(qualifiedName)) byQualifiedName.set(qualifiedName, symbol);
     if (candidate.opensScope) {
       const scope = {
@@ -324,7 +383,7 @@ function buildSymbols(
       active.push(scope);
     }
   }
-  return { symbols, scopes };
+  return { symbols, scopes, bases };
 }
 
 function argumentValues(node: SgNode): SgNode[] {
@@ -339,8 +398,10 @@ function argumentValues(node: SgNode): SgNode[] {
 function collectReferences(
   byKind: NodesByKind,
   hostTypes: HostTypes | null,
+  classNames: ReadonlySet<string>,
 ): ReferenceCandidate[] {
   const references: ReferenceCandidate[] = [];
+  const selfTypes = new Map<number, string | null>();
   for (const located of byKind.get(CALL_KIND) ?? []) {
     const { node, range } = located;
     const target = callTarget(node);
@@ -363,12 +424,15 @@ function collectReferences(
     // type and with the host's language, so it resolves to the C# declaration
     // and never to a Lua table that carries the same name.
     const hostTarget = hostTypes === null ? null : hostTypes.hostTarget(located, target.parts);
+    const selfType = hostTarget === null && classNames.size > 0 && target.parts.length === 2 &&
+      target.parts[0] === "self" && safeField(node, "name")?.kind() === "method_index_expression"
+      ? declaredSelfType(node, classNames, selfTypes) : null;
     references.push({
       range,
       kind: "invoke",
       targetName: target.name,
       targetQualifier: hostTarget === null
-        ? target.qualifier
+        ? selfType === null ? target.qualifier : `lua::${selfType}.${target.name}`
         : `${HOST_LANGUAGE}::${hostTarget}`,
       // The binding layer returns `out` parameters instead of taking them, so
       // the arguments of a call into the host do not count its parameters.
@@ -378,6 +442,46 @@ function collectReferences(
     });
   }
   return references.sort((left, right) => left.range.start.index - right.range.start.index);
+}
+
+/** The function around a node, or null at file level. */
+function enclosingFunction(node: SgNode): SgNode | null {
+  let fn = node.parent();
+  while (fn && !FUNCTION_KINDS.has(String(fn.kind()))) fn = fn.parent();
+  return fn;
+}
+
+/**
+ * The class that `self` is an object of at a node: the table of the method
+ * around it, when the file declares that table as a class. A closure keeps
+ * the receiver of its method; a function that binds `self` itself has none.
+ */
+function declaredSelfType(call: SgNode, classes: ReadonlySet<string>, memo: Map<number, string | null>): string | null {
+  const fn = enclosingFunction(call);
+  if (!fn) return null;
+  const key = fn.id();
+  if (memo.has(key)) return memo.get(key) ?? null;
+  const name = safeField(fn, "name");
+  let receiver = name?.kind() === "method_index_expression"
+    ? safeField(name, "table")?.text() ?? null
+    : declaredSelfType(fn, classes, memo);
+  if (receiver && classes.has(receiver)) {
+    // A binding in this function may hide self; bindings in other closures do not.
+    const rebound = fn.findAll({ rule: { kind: "identifier", regex: "^self$" } }).some((id) => {
+      const parent = id.parent();
+      if (!parent) return false;
+      if (parent.kind() === FUNCTION_DECLARATION_KIND && safeField(parent, "name")?.id() === id.id()) {
+        return enclosingFunction(parent)?.id() === key;
+      }
+      return ["parameters", "variable_list", "for_numeric_clause"].includes(String(parent.kind())) &&
+        enclosingFunction(id)?.id() === key;
+    });
+    if (rebound) receiver = null;
+  } else {
+    receiver = null;
+  }
+  memo.set(key, receiver);
+  return receiver;
 }
 
 function ownerFor(
@@ -490,12 +594,12 @@ export class LuaLanguageAdapter implements LanguageAdapter {
       language: this.id,
       extractorVersion: this.version,
       symbols: built.symbols,
-      references: buildReferences(
+      references: [...built.bases, ...buildReferences(
         input.path,
         fileSymbol,
         built.scopes,
-        collectReferences(byKind, hostTypes),
-      ),
+        collectReferences(byKind, hostTypes, new Set(declarations.filter((d) => d.kind === "class").map((d) => d.name))),
+      )],
       diagnostics: parseDiagnostics(input.path, input.source, nodes),
     };
   }

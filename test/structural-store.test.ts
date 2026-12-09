@@ -443,6 +443,67 @@ describe("structural index store", () => {
     }
   });
 
+  it("keeps the words of every file and names the ones that hold a text", async () => {
+    const root = await temporaryRoot();
+    const options = { document: false, catalogEpoch: 0, trackDefinitions: false };
+    const file = (path: string): FileContribution =>
+      contribution(path, [symbol(path, "file", "")], []);
+    const store = createStructuralStore(root);
+    const holding = (text: string, limit = 10): string[] | null =>
+      store.sourceWordsHolding(text, limit)?.sort() ?? null;
+    try {
+      // CJK terms and the term of a long run are no words.
+      store.replaceFile(file("lib/a.lua"), {
+        ...options,
+        sourceTerms: ["SaveScore", "OnSaveScoreDone", "40404", "缓存", "*"],
+      });
+      store.replaceFile(file("lib/b.lua"), { ...options, sourceTerms: ["savescore", "940404", "SaveScore"] });
+      // Stored without its text: it adds no word.
+      store.replaceFile(file("lib/c.lua"), options);
+
+      // Whatever the letter case of the text or of the word.
+      expect(holding("aveSco")).toEqual(["OnSaveScoreDone", "SaveScore", "savescore"]);
+      expect(holding("SAVESCORE")).toEqual(["OnSaveScoreDone", "SaveScore", "savescore"]);
+      expect(holding("40404")).toEqual(["40404", "940404"]);
+      expect(holding("Done")).toEqual(["OnSaveScoreDone"]);
+      expect(holding("缓存x")).toEqual([]);
+      expect(holding("NoSuchWord")).toEqual([]);
+      // Three characters in a word are not yet the text in that order.
+      expect(holding("SaveDone")).toEqual([]);
+      // Shorter than the index can answer for, and more words than asked for.
+      expect(holding("Pi")).toBeNull();
+      expect(holding("ave", 2)).toBeNull();
+      expect(holding("ave", 3)).toEqual(["OnSaveScoreDone", "SaveScore", "savescore"]);
+
+      // Words are only added: one whose file is gone still stands, and finds no file.
+      expect(store.removeFile("lib/b.lua", false)).toBe(true);
+      store.replaceFile(file("lib/a.lua"), { ...options, sourceTerms: ["Other"] });
+      expect(holding("aveSco")).toEqual(["OnSaveScoreDone", "SaveScore", "savescore"]);
+      expect(store.sourceTermFilePage(["savescore"], null, 10).map((indexed) => indexed.path))
+        .toEqual(["lib/c.lua"]);
+      expect(holding("Other")).toEqual(["Other"]);
+    } finally {
+      store.close();
+    }
+
+    // A SQLite build without the trigram tokenizer keeps no vocabulary: it cannot tell.
+    const database = openSqliteDatabase(projectLayout(root).structuralIndexFile);
+    database.exec("DROP TRIGGER source_words_text");
+    database.exec("DROP TABLE source_word_text");
+    database.exec("DROP TABLE source_words");
+    database.close();
+    const plain = createStructuralStore(root);
+    try {
+      plain.replaceFile(file("lib/d.lua"), { ...options, sourceTerms: ["SaveScore"] });
+      expect(plain.sourceWordsHolding("aveSco", 10)).toBeNull();
+      // The term index still names the files of a whole word.
+      expect(plain.sourceTermFilePage(["SaveScore"], null, 10).map((indexed) => indexed.path))
+        .toEqual(["lib/c.lua", "lib/d.lua"]);
+    } finally {
+      plain.close();
+    }
+  });
+
   it("leaves one database file and no connection behind", async () => {
     const root = await temporaryRoot();
     const store = createStructuralStore(root);

@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import {
   isLowerCaseTestPath,
+  regularSymbolId,
   type StructuralEdge,
   type StructuralSymbol,
   type StructuralSymbolKind,
@@ -1031,6 +1032,9 @@ export function ownerUse(
   });
 }
 
+/** How many of the files that share a name the refusal of that name lists. */
+const AMBIGUOUS_FILES_LISTED = 8;
+
 export function symbolsForFile(source: StructuralIndexSource, fileQuery: string): StructuralSymbol[] {
   const reader = structuralReader(source);
   const normalized = fileQuery.replace(/\\/g, "/");
@@ -1039,9 +1043,93 @@ export function symbolsForFile(source: StructuralIndexSource, fileQuery: string)
   const matches = reader.filesByBasename(basename(normalized));
   if (matches.length === 0) throw new Error(`No indexed file matches ${fileQuery}.`);
   if (matches.length > 1) {
+    // A name such as `index.ts` is the name of hundreds of files, and the
+    // answer to it is a path: a few of them say what to write.
+    const paths = matches.map((match) => match.path).sort();
+    const more = paths.length - AMBIGUOUS_FILES_LISTED;
     throw new Error(
-      `File name is ambiguous: ${matches.map((match) => match.path).sort().join(", ")}`,
+      `File name is ambiguous: ${paths.slice(0, AMBIGUOUS_FILES_LISTED).join(", ")}` +
+        (more > 0 ? `, and ${more} more. Give a path.` : ""),
     );
   }
   return reader.symbolsInFile(matches[0]?.path ?? "");
+}
+
+/**
+ * What a symbol costs beside its name and its signature in the outline of a
+ * file: its kind, its lines, and the punctuation of its entry. Measured over
+ * the 305,386 symbols of one repository, the rest of an entry is 59
+ * characters.
+ */
+const OUTLINE_ENTRY_CHARACTERS = 60;
+
+/**
+ * What one symbol costs in the outline of its file, in characters: its name,
+ * its signature, and the rest of its entry. An overload carries an id that
+ * its kind and name do not give, and an outline has to list that id too.
+ */
+export function outlineCharacters(symbol: StructuralSymbol): number {
+  return symbol.qualifiedName.length +
+    symbol.signature.length +
+    OUTLINE_ENTRY_CHARACTERS +
+    (symbol.id === regularSymbolId(symbol) ? 0 : symbol.id.length);
+}
+
+/** The kinds of symbol that hold data. An outline lists them last. */
+const OUTLINE_DATA_KINDS = new Set<StructuralSymbolKind>(["field", "property", "event", "variable"]);
+
+/**
+ * The symbols of one file in the order of its outline: first what the file
+ * is made of and what can be called, its modules, types, functions, methods,
+ * and headings, then its fields, properties, events, and variables. Each of
+ * the two parts is in file order, and symbols that start on one line keep
+ * the order they were given in.
+ *
+ * A class declares its fields before its methods, and a reader of an outline
+ * looks for what a file does before it looks for what the file holds. An
+ * outline that is cut is cut at its end, so what is left out is data first.
+ * The order does not depend on how much of the outline is listed, so a
+ * position in it means the same symbol in every call.
+ */
+export function outlineOrder(symbols: readonly StructuralSymbol[]): StructuralSymbol[] {
+  const byLine = (left: StructuralSymbol, right: StructuralSymbol) => left.span.startLine - right.span.startLine;
+  const lead = symbols.filter((symbol) => !OUTLINE_DATA_KINDS.has(symbol.kind)).sort(byLine);
+  const data = symbols.filter((symbol) => OUTLINE_DATA_KINDS.has(symbol.kind)).sort(byLine);
+  return [...lead, ...data];
+}
+
+/** A part of the outline of one file. */
+export interface OutlinePage {
+  /** The listed symbols, in the order they were given. */
+  symbols: StructuralSymbol[];
+  /** How many symbols were skipped before the first listed one. */
+  offset: number;
+  /** How many symbols come after the last listed one. */
+  omitted: number;
+}
+
+/**
+ * The symbols of an outline from `offset` on, for as long as their cost fits
+ * `maxCharacters`. The first of them is listed whatever it costs, so a part
+ * that is asked for is never empty while symbols are left, and asking again
+ * from where a part ended always gets further.
+ *
+ * A generated file holds thousands of symbols, and whoever asks for an outline
+ * pays for every one of them.
+ */
+export function outlinePage(
+  symbols: readonly StructuralSymbol[],
+  offset: number,
+  maxCharacters: number,
+): OutlinePage {
+  const from = Math.min(symbols.length, Math.max(0, Math.floor(offset)));
+  let remaining = maxCharacters;
+  let end = from;
+  while (end < symbols.length) {
+    const cost = outlineCharacters(symbols[end] as StructuralSymbol);
+    if (end > from && cost > remaining) break;
+    remaining -= cost;
+    end += 1;
+  }
+  return { symbols: symbols.slice(from, end), offset: from, omitted: symbols.length - end };
 }

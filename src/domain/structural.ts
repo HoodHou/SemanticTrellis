@@ -1,4 +1,4 @@
-export const STRUCTURAL_SCHEMA_VERSION = 13 as const;
+export const STRUCTURAL_SCHEMA_VERSION = 14 as const;
 
 export const STRUCTURAL_SYMBOL_KINDS = [
   "file",
@@ -78,6 +78,18 @@ export interface StructuralSymbol {
    * followed to this type. Absent for every other symbol.
    */
   valueType?: string;
+}
+
+/**
+ * The id of a symbol that is the only one of its kind and qualified name in
+ * its file: `<path>#<kind>:<qualified name>`, and `<path>#file` for the file
+ * itself. An overload or a second declaration of that name carries a longer
+ * id, which has to be given with it.
+ */
+export function regularSymbolId(symbol: Pick<StructuralSymbol, "path" | "kind" | "qualifiedName">): string {
+  return symbol.kind === "file"
+    ? `${symbol.path}#file`
+    : `${symbol.path}#${symbol.kind}:${symbol.qualifiedName}`;
 }
 
 export interface StructuralCallArity {

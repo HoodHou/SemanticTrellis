@@ -110,6 +110,12 @@ function qualifierName(qualifier: string | null): string | null {
   return mark > 0 ? qualifier.slice(mark + LANGUAGE_MARK.length) : qualifier;
 }
 
+/** Whether the reference is written with something before its name. */
+function namesReceiver(reference: StructuralReference): boolean {
+  const qualifier = qualifierName(reference.targetQualifier);
+  return qualifier !== null && qualifier !== reference.targetName;
+}
+
 function validTarget(reference: StructuralReference, symbol: StructuralSymbol): boolean {
   const language = qualifierLanguage(reference.targetQualifier);
   if (
@@ -123,7 +129,10 @@ function validTarget(reference: StructuralReference, symbol: StructuralSymbol): 
     case "call":
       return CALL_TARGET_KINDS.has(symbol.kind);
     case "invoke":
-      return INVOKE_TARGET_KINDS.has(symbol.kind);
+      // A Lua class is a table. A call written with a receiver, `view:Scale()`,
+      // calls a method of that receiver and never a class named `Scale`.
+      return INVOKE_TARGET_KINDS.has(symbol.kind) &&
+        !(symbol.kind === "class" && languageFamily(symbol.path) === "lua" && namesReceiver(reference));
     case "construct":
       return CONSTRUCT_TARGET_KINDS.has(symbol.kind);
     case "extends":
@@ -630,6 +639,7 @@ interface ReferenceResolution {
 function resolveReference(
   reference: StructuralReference,
   lookup: SymbolLookup,
+  luaClassDependencies: Set<string>,
 ): ReferenceResolution {
   let target: StructuralSymbol | null = null;
   let ambiguous = false;
@@ -639,6 +649,16 @@ function resolveReference(
     ambiguous = selected.ambiguous;
   } else if (reference.kind === "import") {
     target = resolveImport(reference, lookup);
+  }
+  const receiver = luaReceiverClass(reference);
+  if (receiver !== null) {
+    const found = luaMethodTarget(reference, receiver, lookup, luaClassDependencies);
+    if (found.target !== null || found.ambiguous) return { ...found, unknownReceiver: false };
+    // No table of the chain declares the method. A class can be given methods
+    // from outside it: by a table that extends it in place, by the function
+    // that made it, by a class below it. The call is then resolved as a call
+    // on `self` was before its class was read.
+    return resolveReference(asCallOnSelf(reference), lookup, luaClassDependencies);
   }
   const qualifier = qualifierName(reference.targetQualifier);
   if (reference.kind !== "references" && target === null && qualifier !== null) {
@@ -695,6 +715,76 @@ export interface FileResolution {
   /** The resolved target of each reference, in order; null when unresolved. */
   targets: Array<StructuralSymbol | null>;
   metrics: StructuralResolutionMetrics;
+  luaClassDependencies: string[];
+}
+
+/**
+ * The class of the receiver of a Lua call that the adapter read: `Shape` for
+ * `self:draw()` in a method of the class `Shape`, written `lua::Shape.draw`.
+ */
+function luaReceiverClass(reference: StructuralReference): string | null {
+  if (reference.kind !== "invoke" || qualifierLanguage(reference.targetQualifier) !== "lua") return null;
+  const qualifier = qualifierName(reference.targetQualifier);
+  const end = `.${reference.targetName}`;
+  return qualifier !== null && qualifier.endsWith(end) ? qualifier.slice(0, -end.length) : null;
+}
+
+/** The same call as it reads when the class of its receiver is not known. */
+function asCallOnSelf(reference: StructuralReference): StructuralReference {
+  return { ...reference, targetQualifier: `self.${reference.targetName}` };
+}
+
+/**
+ * The declarations without the ones that their own file declares again
+ * further down: a Lua table keeps the function that was assigned last.
+ */
+function lastDeclarations(symbols: StructuralSymbol[]): StructuralSymbol[] {
+  if (symbols.length < 2) return symbols;
+  const last = new Map<string, StructuralSymbol>();
+  for (const symbol of symbols) {
+    const known = last.get(symbol.path);
+    if (known === undefined || symbol.span.startLine > known.span.startLine) last.set(symbol.path, symbol);
+  }
+  return [...last.values()];
+}
+
+/**
+ * The method that a call on the receiver of a Lua class leads to: the one the
+ * class declares, and otherwise the one of the nearest class above it.
+ */
+function luaMethodTarget(
+  reference: StructuralReference,
+  receiver: string,
+  lookup: SymbolLookup,
+  dependencies: Set<string>,
+): Selection {
+  const lua = (symbol: StructuralSymbol): boolean => languageFamily(symbol.path) === "lua";
+  // A table of the name in the file of the call is the one the call means:
+  // two files may each keep a class in a local of the same name.
+  const here = (symbols: StructuralSymbol[]): StructuralSymbol[] => {
+    const own = symbols.filter((symbol) => symbol.path === reference.path);
+    return own.length > 0 ? own : symbols;
+  };
+  const seen = new Set<string>();
+  let name: string | null = receiver;
+  while (name !== null && !seen.has(name)) {
+    seen.add(name);
+    dependencies.add(name.split(".").at(-1) ?? name);
+    const members = here(lastDeclarations(
+      lookup.symbolsByQualifiedName(`${name}.${reference.targetName}`)
+        .filter((symbol) => lua(symbol) && symbol.kind === "method"),
+    ));
+    // A Lua method takes any number of arguments, so once its table is known
+    // the arguments of the call do not choose another declaration.
+    if (members.length > 0) return selectUnique({ ...reference, argumentCount: null }, members);
+    const classes = withoutFartherCopies(reference, here(
+      lookup.symbolsByQualifiedName(name).filter((symbol) => lua(symbol) && symbol.kind === "class"),
+    ));
+    if (classes.length !== 1) return { target: null, ambiguous: classes.length > 1 };
+    const [found] = classes;
+    name = found === undefined ? null : lookup.luaBaseName(found);
+  }
+  return { target: null, ambiguous: false };
 }
 
 /** Resolves the references of one file against a symbol lookup. */
@@ -709,8 +799,9 @@ export function resolveFileReferences(
     unknownReceiverReferences: 0,
   };
   const targets: Array<StructuralSymbol | null> = [];
+  const luaClassDependencies = new Set<string>();
   for (const reference of references) {
-    const resolved = resolveReference(reference, lookup);
+    const resolved = resolveReference(reference, lookup, luaClassDependencies);
     targets.push(resolved.target);
     if (resolved.target !== null) {
       metrics.resolvedReferences += 1;
@@ -720,7 +811,7 @@ export function resolveFileReferences(
     else metrics.unresolvedReferences += 1;
     if (resolved.unknownReceiver) metrics.unknownReceiverReferences += 1;
   }
-  return { targets, metrics };
+  return { targets, metrics, luaClassDependencies: [...luaClassDependencies] };
 }
 
 /**
@@ -736,13 +827,18 @@ export function resolutionLookupKeys(
   const names = new Set<string>();
   const qualifiedNames = new Set<string>();
   const qualifiedSuffixes = new Set<string>();
-  for (const reference of references) {
-    if (reference.kind === "references") {
-      const raw = crossLayerTargetName(reference);
+  for (const written of references) {
+    if (written.kind === "references") {
+      const raw = crossLayerTargetName(written);
       names.add(raw);
       qualifiedNames.add(raw);
       continue;
     }
+    // A call on the receiver of a Lua class asks for the method in the class,
+    // and where no class of the chain has it, for what a call on `self` asks.
+    const ofClass = luaReceiverClass(written) !== null;
+    const reference = ofClass ? asCallOnSelf(written) : written;
+    if (ofClass) qualifiedNames.add(qualifierName(written.targetQualifier) ?? "");
     const qualifier = qualifierName(reference.targetQualifier);
     if (qualifier !== null) {
       qualifiedNames.add(qualifier);
@@ -775,7 +871,13 @@ export function createContributionLookup(
   const byQualifiedName = new Map<string, StructuralSymbol[]>();
   const byQualifiedSuffix = new Map<string, StructuralSymbol[]>();
   const byId = new Map<string, StructuralSymbol>();
+  const luaBases = new Map<string, string>();
   for (const contribution of Object.values(contributions)) {
+    for (const r of contribution.references) {
+      if (r.kind === "extends" && r.targetQualifier?.startsWith("lua::")) {
+        luaBases.set(r.ownerSymbolId, r.targetQualifier.slice(5));
+      }
+    }
     for (const symbol of contribution.symbols) {
       byId.set(symbol.id, symbol);
       if (symbol.kind === "file") continue;
@@ -788,6 +890,7 @@ export function createContributionLookup(
   }
   return {
     symbolById: (id) => byId.get(id),
+    luaBaseName: (symbol) => luaBases.get(symbol.id) ?? null,
     symbolsByName: (name) => byName.get(name) ?? [],
     symbolsByQualifiedName: (qualifiedName) => byQualifiedName.get(qualifiedName) ?? [],
     symbolsByQualifiedSuffix: (suffix) => byQualifiedSuffix.get(suffix) ?? [],
