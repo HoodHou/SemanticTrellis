@@ -57,7 +57,7 @@ exposed as conservative `invoke` edges.
 | `semantic_trellis_structure` | Incrementally refresh symbols, references, and edges |
 | `semantic_trellis_grep` | Search source with stale repair, columns, fair grouping, and optional bounded context/body |
 | `semantic_trellis_file_symbols` | Read every extracted symbol and optionally bounded bodies in one file |
-| `semantic_trellis_trace` | Follow callers upward and callees downward from one symbol, with bounded source and miss suggestions; the members of a class, and the lines that mention a symbol without callers |
+| `semantic_trellis_trace` | Follow callers upward and callees downward from one symbol, with bounded source and miss suggestions; the line of each reference, the members a call goes through, the members of a class, and for a symbol without callers the lines that mention it and how its owner is used |
 | `semantic_trellis_symbol_search` | Rank symbols by natural-language terms, signatures, graph importance, and curated provenance |
 | `semantic_trellis_ask` | Return a ranked top-4 with query-aware eight-line cruxes; full bodies are opt-in |
 | `semantic_trellis_validate_patch` | Validate a patch without writing |
@@ -87,8 +87,8 @@ curation need full mode. See
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
 | Tools | 28 | 6 |
-| Tool list, characters | 71,892 | 4,470 |
-| Of which names, descriptions, and input schemas | 16,310 | 3,543 |
+| Tool list, characters | 74,382 | 4,545 |
+| Of which names, descriptions, and input schemas | 16,385 | 3,618 |
 | A result | text and structured content | text |
 
 ## Tracing a call chain
@@ -133,7 +133,8 @@ A trace says each symbol once, in `trace.symbols`:
 | `focus` | Set on the symbols the query named; they come first |
 | `source` | The text. `lines` is given only when it is not the whole symbol, `truncated` only when it was cut |
 | `signature` | The declaration, where the source does not show it: a symbol without source, or a caller shown around its call |
-| `referencedBy` | The listed symbols that reference this one, by kind of reference: `{"call":["Session.Submit"]}` |
+| `referencedBy` | The listed symbols that reference this one, by kind of reference, each with the line of the reference: `{"call":["Session.Submit:42"]}` |
+| `through` | The fields, properties, and events that listed calls of this symbol are made through; `omittedThrough` counts the rest |
 
 A symbol in `referencedBy` is named by its qualified name, which is the end of
 its id and which trace accepts as a query. It is named by its id where two
@@ -141,6 +142,19 @@ listed symbols carry the same qualified name, and when it is a file. An id is
 therefore written once, where its symbol is listed: a path is most of an id,
 and an agent is sent every character of a result again with each request that
 follows. See [ADR 0040](../adr/0040-a-trace-says-each-symbol-once.md).
+
+The number behind the name is the line of the reference, in the file of the
+symbol that makes it. A symbol that references this one on several lines is
+one entry with all of them, `Session.Submit:42,57`; past four lines the entry
+says how many more there are, `:42,57,60,71+3`. The name without its lines is
+what trace accepts.
+
+A C# call made through members, as in `session.Player.Bag.Clear()`, is an edge
+because of the types those members are declared with. `through` lists them on
+the symbol the call reaches, each with its id, its line, and its declaration,
+in the order the call writes them, up to 6. A receiver that the calling file
+declares is not listed: that file says its type. See
+[ADR 0044](../adr/0044-a-trace-shows-what-it-rests-on.md).
 
 An edge exists where a reference was resolved. A call through a protocol
 number or a command value has none; search for the value with grep. See
@@ -168,16 +182,37 @@ A trace still answers where there is no edge to follow:
   all of them, and `pattern` is the regular expression that was searched, which
   grep accepts.
 - A name that is on more than 40 lines is searched again behind the class or
-  table that declares it, as in `Recorder.State`. When such lines exist they are
-  the ones listed, and `broader` gives the search for the name alone and its
-  count. When none exists, a member lists only the lines of its own file: a
-  line of another file mostly means another symbol of that name.
+  table that declares it, as in `Recorder.State`, and behind the fields,
+  properties, and events that are declared with that class as their type, as
+  in `recorder?.State`. When such lines exist they are the ones listed, and
+  `broader` gives the search for the name alone and its count. When none
+  exists, `narrower` gives the search that found none, and a member lists only
+  the lines of its own file: a line of another file mostly means another
+  symbol of that name.
+- A function or method in that last case, with a name too common to tell
+  apart and no line that writes it behind its class or a holder, also answers
+  with its `owner`, the class or table that declares it:
+
+  | Field | Meaning |
+  |---|---|
+  | `of` | The qualified name of the owner |
+  | `mentions` | The lines that name the owner outside its declarations, up to 4, in the form of `mentions` above |
+  | `referenced` | Its other functions and methods that a resolved reference leads to, the most referenced first, up to 4: `member`, the symbol `by` which it is referenced, the `line`, and its `text`; `references` when there is more than that one |
+  | `unreferenced` | The names of its other functions and methods that no resolved reference leads to, up to 12 |
+  | `omittedReferenced`, `omittedUnreferenced` | How many of each are not listed |
+
+  A method that nothing is seen to call may still be called through a
+  receiver the index cannot type. A type that is held in one place, whose
+  holder is used on one line, leaves little room for that; a type that is
+  held everywhere leaves a lot. The owner is what a reader would look up
+  next to tell the two apart.
 
 Mentions are text, not edges: nothing says that a line means this symbol and
 not another of the same name. They are searched only when callers were asked
 for (`direction` is not `outgoing`, `depth` is at least 1) and the whole trace
 found none, and not in a repository of more than 20,000 indexed files. See
-[ADR 0038](../adr/0038-a-trace-without-callers-still-answers.md).
+[ADR 0038](../adr/0038-a-trace-without-callers-still-answers.md) and
+[ADR 0044](../adr/0044-a-trace-shows-what-it-rests-on.md).
 
 ## Rules for the agent
 

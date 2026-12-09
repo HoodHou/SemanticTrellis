@@ -813,6 +813,24 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     };
   }
 
+  symbolsOfValueType(name: string, limit: number): SymbolMembers {
+    // A value type is stored as its declaration writes it, with or without the
+    // names in front of it. Few symbols carry one, and no index serves the end
+    // of a text, so the rows are read once.
+    const typed = `s.value_type IS NOT NULL
+      AND (s.value_type = ? OR substr(s.value_type, -(length(?) + 1)) = '.' || ?)`;
+    const counted = this.get(`SELECT count(*) AS total FROM symbols s WHERE ${typed}`, name, name, name);
+    const rows = this.all(
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS}
+        WHERE ${typed} ORDER BY f.path, s.ordinal LIMIT ?`,
+      name,
+      name,
+      name,
+      Math.max(0, Math.floor(limit)),
+    );
+    return { symbols: orderedSymbols(rows), total: Number(counted?.total ?? 0) };
+  }
+
   // ------------------------------------------------------------------- edges
 
   private edges(symbolIds: readonly string[], column: "owner_key" | "target_key"): StructuralEdge[] {
@@ -841,6 +859,49 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       }
     }
     return [...found.values()];
+  }
+
+  referencesOfEdges(edges: readonly StructuralEdge[]): Map<string, StructuralReference> {
+    const found = new Map<string, StructuralReference>();
+    const wanted = new Map<string, string>();
+    for (const edge of edges) wanted.set(`${edge.from}\n${edge.referenceId}`, edge.id);
+    // The id of a reference is not indexed; the symbol it resolved to is. The
+    // symbols the edges start from keep a much-referenced target from being
+    // read whole.
+    const owners = JSON.stringify([...new Set(edges.map((edge) => edge.from))]);
+    for (const batch of batches([...new Set(edges.map((edge) => edge.to))], ID_BATCH)) {
+      const rows = this.all(
+        `SELECT r.ref_id, r.owner_prefixed, o.value AS owner_id, f.path, r.kind, r.target_name,
+                r.target_qualifier, r.argument_count, r.line_number, r.column_number
+           FROM json_each(?) AS target
+          CROSS JOIN symbol_ids w ON w.value = target.value
+          CROSS JOIN refs r ON r.target_key = w.id
+           JOIN symbol_ids o ON o.id = r.owner_key
+           JOIN files f ON f.id = r.file_id
+          WHERE r.target_key IS NOT NULL
+            AND o.value IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(batch),
+        owners,
+      );
+      for (const row of rows) {
+        const owner = row.owner_id as string;
+        const id = row.owner_prefixed === 1 ? `${owner}${row.ref_id as string}` : row.ref_id as string;
+        const edge = wanted.get(`${owner}\n${id}`);
+        if (edge === undefined) continue;
+        found.set(edge, {
+          id,
+          path: row.path as string,
+          ownerSymbolId: owner,
+          kind: row.kind as StructuralReferenceKind,
+          targetName: row.target_name as string,
+          targetQualifier: (row.target_qualifier ?? null) as string | null,
+          argumentCount: (row.argument_count ?? null) as number | null,
+          line: row.line_number as number,
+          column: row.column_number as number,
+        });
+      }
+    }
+    return found;
   }
 
   edgesFrom(symbolIds: readonly string[]): StructuralEdge[] {

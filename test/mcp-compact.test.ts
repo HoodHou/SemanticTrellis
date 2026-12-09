@@ -155,14 +155,15 @@ describe("compact views for agents", () => {
       signature: expect.stringContaining("sharedHelper"),
     });
     expect(others.some((symbol) => symbol.focus)).toBe(false);
-    // Sixty functions call the helper twice each, and each is listed once.
+    // Sixty functions call the helper twice each, and each is listed once,
+    // with both lines.
     expect(full.trace.edges.filter((edge) => edge.kind === "call")).toHaveLength(CALLERS * 4);
     const callers = focus?.referencedBy?.call ?? [];
     expect(callers).toHaveLength(CALLERS * 2);
     expect(new Set(callers).size).toBe(CALLERS * 2);
     // Two files declare a `caller29`, so a name would not say which one.
-    expect(callers).toContain("src/features/beta.ts#function:caller29");
-    expect(callers).not.toContain("caller29");
+    expect(callers).toContain("src/features/beta.ts#function:caller29:208,209");
+    expect(callers.some((name) => name.startsWith("caller29:"))).toBe(false);
 
     expect(compact.trace.symbols).toHaveLength(full.trace.symbols.length);
     expect(compact.trace.symbols).toContainEqual({
@@ -189,7 +190,7 @@ describe("compact views for agents", () => {
       id: "src/shared.ts#function:sharedHelper",
       lines: [1, 3],
       referencedBy: {
-        call: ["src/features/alpha.ts#function:caller7", "src/features/beta.ts#function:caller7"],
+        call: ["src/features/alpha.ts#function:caller7:54,55", "src/features/beta.ts#function:caller7:54,55"],
       },
       source: { text: expect.stringContaining("return value + 1;") },
     });

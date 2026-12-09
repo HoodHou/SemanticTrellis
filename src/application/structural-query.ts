@@ -7,16 +7,20 @@ import type {
 } from "../domain/structural.js";
 import type { StructuralIndexReader } from "../ports/structural-index.js";
 import {
+  callPathMembers,
   declaredMembers,
   followStructuralChain,
   holdsMembers,
   isCallableKind,
   nearestOfTrace,
+  ownerUse,
   symbolsForFile,
   traceReadingOrder,
   traceStructuralGraph,
   traceStructuralSymbols,
+  type CallPathMembers,
   type DeclaredMembers,
+  type OwnerUse,
 } from "../structural/queries.js";
 import { cjkBigrams } from "../structural/source-evidence.js";
 import { readVerifiedSource } from "../infrastructure/source-cache.js";
@@ -80,6 +84,46 @@ export interface TraceMentions {
    * search for the name alone and its lines.
    */
   broader?: { pattern: string; total: number };
+  /**
+   * Given when the name alone is on too many lines to be told apart and no
+   * line writes it behind its class or table, or behind a member that holds
+   * a value of that type: the search that found none. A call through such a
+   * member would be on one of those lines.
+   */
+  narrower?: { pattern: string; total: number };
+}
+
+/** One other function or method of the owner of the focus, and one place that references it. */
+export interface TraceMemberUse {
+  member: StructuralSymbol;
+  /** Resolved references to the member. */
+  total: number;
+  /** The symbol one of them is in, from outside the owner when there is one. */
+  symbolId: string;
+  path: string;
+  line: number;
+  /** The text of that line; null when the file could not be read as indexed. */
+  text: string | null;
+}
+
+/**
+ * How the class or table that declares the focus is used. Given for a
+ * function or method that no resolved reference leads to and whose name is on
+ * too many lines to be told apart: the lines that name it then answer
+ * nothing, and whether something may call it without an edge shows in what
+ * holds its owner and in which of the owner's other members are called.
+ */
+export interface TraceOwner {
+  /** The qualified name of the owner. */
+  of: string;
+  /** Lines of text that name the owner; null when they were not searched. */
+  mentions: TraceMentions | null;
+  /** Its other functions and methods that a resolved reference leads to, the most referenced first. */
+  referenced: TraceMemberUse[];
+  omittedReferenced: number;
+  /** Its other functions and methods that no resolved reference leads to. */
+  unreferenced: StructuralSymbol[];
+  omittedUnreferenced: number;
 }
 
 /**
@@ -126,6 +170,19 @@ export interface TraceResult {
    * file changed while it ran.
    */
   mentions: TraceMentions | null;
+  /**
+   * How the owner of the focus is used, for a function or method that no
+   * resolved reference leads to and that `mentions` cannot tell apart from
+   * others of its name. Null otherwise, and when a file changed while it was
+   * read.
+   */
+  owner: TraceOwner | null;
+  /**
+   * For each listed symbol that a listed call reaches through members, as in
+   * `session.Player.Bag.Clear()`: those members. The edge is read from their
+   * declared types.
+   */
+  through: CallPathMembers[];
   /**
    * Set when the query names no symbol and the source holds it as text. The
    * trace then starts from the symbols that hold it, unless too many do and
@@ -378,6 +435,14 @@ const MENTION_QUALIFIERS = 8;
 const MENTION_SEARCH_FILES = 20_000;
 const MENTION_TEXT_CHARACTERS = 200;
 const MENTION_PATTERN_CHARACTERS = 256;
+// The members listed for one symbol that calls reach through them.
+const THROUGH_LISTED = 6;
+// What is listed of the owner of a focus without callers: its other methods
+// with one place each, the names of those nothing calls, and the lines that
+// name it.
+const OWNER_REFERENCED = 4;
+const OWNER_UNREFERENCED = 12;
+const OWNER_MENTIONS = 4;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // The symbols a trace starts from when its query is found as text. Each is
 // shown with its source, and a text that many symbols hold is not told apart
@@ -443,8 +508,10 @@ function qualifierOf(symbol: StructuralSymbol): string | null {
  * its members are left out: they name it without using it.
  *
  * A name alone can be on hundreds of lines that mean something else. It is
- * then searched behind the class or table that declares it, and those lines
- * are listed when there are any.
+ * then searched behind the class or table that declares it, and behind the
+ * names in `via`: the members that hold a value of that type, through which
+ * an instance method is called. Those lines are listed when there are any,
+ * and the search is reported when there are none.
  */
 async function mentionsOfFocus(
   root: string,
@@ -453,6 +520,7 @@ async function mentionsOfFocus(
   held: readonly DeclaredMembers[],
   limit: number,
   maxFiles: number,
+  via: readonly string[] = [],
 ): Promise<TraceMentions | null> {
   const name = focus[0]?.name;
   if (name === undefined || !IDENTIFIER.test(name)) return null;
@@ -480,12 +548,18 @@ async function mentionsOfFocus(
   let pattern = named;
   let found = await search(named);
   let broader: TraceMentions["broader"];
+  let narrower: TraceMentions["narrower"];
   if (found.totalHits > COMMON_NAME_LINES) {
-    const qualifiers = [...new Set(
+    const owners = [...new Set(
       focus.map(qualifierOf).filter((value): value is string => value !== null),
     )];
+    const holders = owners.length > MENTION_QUALIFIERS
+      ? []
+      : via.filter((value) => IDENTIFIER.test(value) && !owners.includes(value));
+    const qualifiers = [...owners, ...new Set(holders)].slice(0, Math.max(owners.length, MENTION_QUALIFIERS));
     const owner = qualifiers.length === 1 ? qualifiers[0] ?? "" : `(?:${qualifiers.join("|")})`;
-    const qualified = `\\b${owner}[.:]${name}\\b`;
+    // A member that may hold nothing is called as `member?.Name()`.
+    const qualified = `\\b${owner}${holders.length > 0 ? "\\??" : ""}[.:]${name}\\b`;
     if (
       qualifiers.length > 0 &&
       qualifiers.length <= MENTION_QUALIFIERS &&
@@ -496,6 +570,8 @@ async function mentionsOfFocus(
         broader = { pattern: named, total: found.totalHits };
         pattern = qualified;
         found = narrowed;
+      } else {
+        narrower = { pattern: qualified, total: 0 };
       }
     }
   }
@@ -532,6 +608,53 @@ async function mentionsOfFocus(
     total: found.totalHits,
     groups,
     ...(broader === undefined ? {} : { broader }),
+    ...(narrower === undefined ? {} : { narrower }),
+  };
+}
+
+/**
+ * How the owner of a focus without callers is used, with the text that the
+ * index does not hold: the lines that name the owner, and the line of each
+ * reference that is listed for one of its other members.
+ */
+async function ownerOfFocus(
+  root: string,
+  index: StructuralIndexReader,
+  use: OwnerUse,
+  hashes: ReadonlyMap<string, string>,
+  maxFiles: number,
+): Promise<TraceOwner | null> {
+  const of = use.owners[0]?.qualifiedName;
+  if (of === undefined) return null;
+  const mentions = await mentionsOfFocus(root, index, use.owners, use.held, OWNER_MENTIONS, maxFiles);
+  const sources = new Map<string, string[]>();
+  const referenced: TraceMemberUse[] = [];
+  for (const { member, total, edge, from } of use.referenced) {
+    let lines = sources.get(from.path);
+    if (lines === undefined) {
+      const hash = hashes.get(from.path);
+      lines = hash === undefined
+        ? []
+        : (await readVerifiedSource(root, from.path, hash)).split(/\r?\n/);
+      sources.set(from.path, lines);
+    }
+    const text = lines[edge.line - 1]?.trim().slice(0, MENTION_TEXT_CHARACTERS);
+    referenced.push({
+      member,
+      total,
+      symbolId: from.id,
+      path: from.path,
+      line: edge.line,
+      text: text === undefined || text.length === 0 ? null : text,
+    });
+  }
+  return {
+    of,
+    mentions,
+    referenced,
+    omittedReferenced: use.omittedReferenced,
+    unreferenced: use.unreferenced,
+    omittedUnreferenced: use.omittedUnreferenced,
   };
 }
 
@@ -755,7 +878,9 @@ export async function getFileSymbols(
  *
  * A focus that is a class or a table also answers with its members. A focus
  * whose callers were asked for and that no resolved reference leads to also
- * answers with the lines of text that name it.
+ * answers with the lines of text that name it; a function or method whose
+ * name is on too many lines for that answers with how its owner is used. A
+ * symbol that a call reaches through members answers with those members.
  *
  * A query that names no symbol is searched as text. When the source holds it,
  * the trace starts from the first symbols that do, and says so in `anchor`.
@@ -790,18 +915,25 @@ export async function traceProjectStructure(
             ? nearestOfTrace(whole, room, chainRoom, levels)
             : nearestOfTrace(whole, room);
         const focusIds = new Set(whole.focus.map((symbol) => symbol.id));
+        // The callers were asked for and the whole trace found none.
+        const unreferenced = given === null &&
+          whole.found &&
+          levels > 0 &&
+          direction !== "outgoing" &&
+          !whole.edges.some((edge) => focusIds.has(edge.to));
+        const used = unreferenced
+          ? ownerUse(index, whole.focus, OWNER_REFERENCED, OWNER_UNREFERENCED)
+          : null;
         return {
           ...nearest,
           found: whole.found,
           hashes: symbolSourceHashes(index, nearest.trace.symbols),
           // What a symbol that was found by a text declares was not asked for.
           held: given === null ? declaredMembers(index, whole.focus, MEMBERS_READ) : [],
-          // The callers were asked for and the whole trace found none.
-          unreferenced: given === null &&
-            whole.found &&
-            levels > 0 &&
-            direction !== "outgoing" &&
-            !whole.edges.some((edge) => focusIds.has(edge.to)),
+          unreferenced,
+          used,
+          usedHashes: symbolSourceHashes(index, used?.referenced.map((item) => item.from) ?? []),
+          through: callPathMembers(index, nearest.trace, THROUGH_LISTED),
         };
       });
       let reached = reach(null);
@@ -831,7 +963,7 @@ export async function traceProjectStructure(
         }
       }
       const chain = followed && anchored === null;
-      const { hashes, held, unreferenced } = reached;
+      const { hashes, held, unreferenced, used, usedHashes } = reached;
       const sourceContexts = await getTraceSourceContexts(
         root,
         reached.trace,
@@ -859,7 +991,9 @@ export async function traceProjectStructure(
         };
       }
       let mentions: TraceMentions | null = null;
+      let owner: TraceOwner | null = null;
       if (unreferenced) {
+        const maxFiles = options.maxMentionFiles ?? MENTION_SEARCH_FILES;
         try {
           mentions = await mentionsOfFocus(
             root,
@@ -867,14 +1001,27 @@ export async function traceProjectStructure(
             trace.focus,
             held,
             options.maxMentions ?? MENTIONS_LISTED,
-            options.maxMentionFiles ?? MENTION_SEARCH_FILES,
+            maxFiles,
+            used?.holders ?? [],
           );
+          // Lines that name the focus are the answer where they can be read:
+          // few of them, or some behind its class or a member that holds it.
+          // A name on more lines than that leaves only its owner to ask.
+          if (
+            used !== null &&
+            mentions !== null &&
+            mentions.broader === undefined &&
+            mentions.total > COMMON_NAME_LINES
+          ) {
+            owner = await ownerOfFocus(root, index, used, usedHashes, maxFiles);
+          }
         } catch (error) {
           // A file changed while its text was searched. The trace itself is
           // read from the index and still answers; the next one searches again.
           if (!isStaleSourceError(error)) throw error;
         }
       }
+      const listed = new Set(trace.symbols.map((symbol) => symbol.id));
       return {
         trace,
         omittedSymbols,
@@ -885,6 +1032,8 @@ export async function traceProjectStructure(
           options.maxMembers ?? MEMBERS_LISTED,
         ),
         mentions,
+        owner,
+        through: reached.through.filter((path) => listed.has(path.symbolId)),
         anchor: anchored?.anchor ?? null,
         sourceContexts,
         build,

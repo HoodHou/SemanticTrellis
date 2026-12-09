@@ -9,8 +9,10 @@ import {
   type StructuralTrace,
   type TraceDirection,
 } from "../domain/structural.js";
+import type { StructuralIndexReader } from "../ports/structural-index.js";
 import { BoundedBest } from "./bounded-best.js";
 import { structuralReader, type StructuralIndexSource } from "./memory-index.js";
+import { membersOnCallPath, type MemberPathLookup } from "./resolver.js";
 
 const CALLABLE_SEARCH_KINDS = new Set<StructuralSymbol["kind"]>([
   "function",
@@ -827,6 +829,205 @@ export function declaredMembers(
       output.push({ of, members: found.symbols, total: found.total });
     }
     return output;
+  });
+}
+
+/** The members that the listed calls of a trace reach one symbol through. */
+export interface CallPathMembers {
+  /** The symbol the calls reach. */
+  symbolId: string;
+  /** Each member once, in the order of the calls that go through it. */
+  members: StructuralSymbol[];
+  /** Further members that listed calls go through. */
+  omitted: number;
+}
+
+// The calls of one trace whose path is read again. Each costs a few lookups.
+const CALL_PATH_EDGES = 60;
+
+/** The lookups of a call path over a reader; one trace asks for the same names again and again. */
+function memberPathLookup(reader: StructuralIndexReader): MemberPathLookup {
+  const once = <Value>(read: (key: string) => Value): ((key: string) => Value) => {
+    const known = new Map<string, Value>();
+    return (key) => {
+      if (!known.has(key)) known.set(key, read(key));
+      return known.get(key) as Value;
+    };
+  };
+  return {
+    symbolById: once((id) => reader.symbolsById([id]).get(id)),
+    symbolsByName: once((name) => reader.symbolsByName(name)),
+    symbolsByQualifiedName: once((name) => reader.symbolsByQualifiedName(name)),
+    symbolsByQualifiedSuffix: once((suffix) => reader.symbolsByQualifiedSuffix(suffix)),
+  };
+}
+
+/**
+ * The fields, properties, and events that the calls of a trace are made
+ * through, for each symbol that such a call reaches: `Bag` for a method that
+ * is called as `session.Player.Bag.Clear()`, and `Player` before it. The
+ * receiver is not listed where the file of the call declares it.
+ *
+ * An edge of such a call says that the method is called and not why the
+ * index reads the call so. The members are the reason, and their
+ * declarations are what a reader would otherwise look up to check the edge.
+ * The calls into the focus are read first, at most `CALL_PATH_EDGES` in all,
+ * and at most `limit` members are listed for one symbol.
+ */
+export function callPathMembers(
+  source: StructuralIndexSource,
+  trace: StructuralTrace,
+  limit: number,
+): CallPathMembers[] {
+  const reader = structuralReader(source);
+  const listed = new Map(trace.symbols.map((symbol) => [symbol.id, symbol]));
+  const focus = new Set(trace.focus.map((symbol) => symbol.id));
+  const calls = trace.edges
+    .filter((edge) => edge.kind === "call" && listed.has(edge.from) && listed.has(edge.to))
+    .sort((left, right) =>
+      Number(focus.has(right.to)) - Number(focus.has(left.to)) ||
+      left.from.localeCompare(right.from) ||
+      left.line - right.line)
+    .slice(0, CALL_PATH_EDGES);
+  if (calls.length === 0) return [];
+  const room = Math.max(0, Math.floor(limit));
+  return reader.snapshot(() => {
+    const references = reader.referencesOfEdges(calls);
+    const lookup = memberPathLookup(reader);
+    const found = new Map<string, Map<string, StructuralSymbol>>();
+    for (const edge of calls) {
+      const reference = references.get(edge.id);
+      const target = listed.get(edge.to);
+      if (reference === undefined || target === undefined) continue;
+      for (const member of membersOnCallPath(reference, target, lookup)) {
+        const members = found.get(edge.to) ?? new Map<string, StructuralSymbol>();
+        members.set(`${member.path}\n${member.id}`, member);
+        found.set(edge.to, members);
+      }
+    }
+    return [...found].map(([symbolId, members]) => ({
+      symbolId,
+      members: [...members.values()].slice(0, room),
+      omitted: Math.max(0, members.size - room),
+    }));
+  });
+}
+
+/** A function or method of the declaration that owns a symbol, and one place that references it. */
+export interface MemberUse {
+  member: StructuralSymbol;
+  /** Resolved references to the member from other symbols. */
+  total: number;
+  /**
+   * One of them: from outside the owner when there is one, since that is how
+   * the owner is reached, and then the first in the order of the index.
+   */
+  edge: StructuralEdge;
+  from: StructuralSymbol;
+}
+
+/** How the declaration that owns a symbol is used, as far as the index knows. */
+export interface OwnerUse {
+  /** The declarations of the owner; the parts of a partial class are several. */
+  owners: StructuralSymbol[];
+  /** What the owner declares, as `declaredMembers` reads it. */
+  held: DeclaredMembers[];
+  /** Its other functions and methods that a resolved reference leads to, the most referenced first. */
+  referenced: MemberUse[];
+  omittedReferenced: number;
+  /** Its other functions and methods that no resolved reference leads to. */
+  unreferenced: StructuralSymbol[];
+  omittedUnreferenced: number;
+  /** The names of the fields, properties, and events that are declared with the owner as their type. */
+  holders: string[];
+}
+
+// The members read for one owner, and the holders read for one type.
+const OWNER_MEMBERS_READ = 2_000;
+const HOLDERS_READ = 40;
+
+function extensionOf(path: string): string {
+  return path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+}
+
+/**
+ * How the class or table that declares the symbols is used: which of its
+ * other functions and methods are referenced and from where, which are not,
+ * and which members of other declarations hold a value of its type.
+ *
+ * A method that no resolved reference leads to may still be called through a
+ * receiver the index cannot type. Whether that is likely shows in how its
+ * owner is used: a type that nothing holds and whose other methods nothing
+ * calls is not called through anything. Null when the symbols are not the
+ * functions or methods of one such owner.
+ */
+export function ownerUse(
+  source: StructuralIndexSource,
+  symbols: readonly StructuralSymbol[],
+  maxReferenced: number,
+  maxUnreferenced: number,
+): OwnerUse | null {
+  const first = symbols[0];
+  if (first === undefined) return null;
+  if (!symbols.every((symbol) => isCallableKind(symbol.kind) && symbol.parentId !== null)) return null;
+  const reader = structuralReader(source);
+  return reader.snapshot(() => {
+    const parents = reader.symbolsById([...new Set(symbols.map((symbol) => symbol.parentId ?? ""))]);
+    const parent = parents.get(first.parentId ?? "");
+    if (parent === undefined || !holdsMembers(parent)) return null;
+    if ([...parents.values()].some((other) => other.qualifiedName !== parent.qualifiedName)) return null;
+    if (parents.size !== new Set(symbols.map((symbol) => symbol.parentId)).size) return null;
+    const language = extensionOf(first.path);
+    const owners = reader.symbolsByQualifiedName(parent.qualifiedName).filter((symbol) =>
+      holdsMembers(symbol) && extensionOf(symbol.path) === language);
+    const held = declaredMembers(reader, owners, OWNER_MEMBERS_READ);
+    const asked = new Set(symbols.map((symbol) => symbol.id));
+    const members = held.flatMap((group) => group.members);
+    const inside = new Set([...owners, ...members].map((symbol) => symbol.id));
+    const siblings = members.filter((member) => isCallableKind(member.kind) && !asked.has(member.id));
+
+    const incoming = new Map<string, StructuralEdge[]>();
+    for (const edge of reader.edgesTo([...new Set(siblings.map((member) => member.id))])) {
+      if (edge.from === edge.to) continue;
+      const edges = incoming.get(edge.to) ?? [];
+      edges.push(edge);
+      incoming.set(edge.to, edges);
+    }
+    const chosen = (edges: readonly StructuralEdge[]): StructuralEdge | undefined =>
+      [...edges].sort((left, right) =>
+        Number(inside.has(left.from)) - Number(inside.has(right.from)) ||
+        left.from.localeCompare(right.from) ||
+        left.line - right.line)[0];
+    const used = siblings
+      .map((member, order) => ({ member, order, edges: incoming.get(member.id) ?? [] }))
+      .filter((item) => item.edges.length > 0)
+      .sort((left, right) => right.edges.length - left.edges.length || left.order - right.order);
+    const shown = used.slice(0, Math.max(0, Math.floor(maxReferenced)));
+    const callers = reader.symbolsById(shown.map((item) => chosen(item.edges)?.from ?? ""));
+    const referenced: MemberUse[] = [];
+    for (const item of shown) {
+      const edge = chosen(item.edges);
+      const from = edge === undefined ? undefined : callers.get(edge.from);
+      if (edge === undefined || from === undefined) continue;
+      referenced.push({ member: item.member, total: item.edges.length, edge, from });
+    }
+    const unused = siblings.filter((member) => !incoming.has(member.id));
+    const unreferenced = unused.slice(0, Math.max(0, Math.floor(maxUnreferenced)));
+
+    // A value type is written with or without the names in front of it.
+    const typed = reader.symbolsOfValueType(parent.name, HOLDERS_READ).symbols.filter((symbol) =>
+      symbol.valueType === parent.name ||
+      symbol.valueType === parent.qualifiedName ||
+      parent.qualifiedName.endsWith(`.${symbol.valueType ?? ""}`));
+    return {
+      owners,
+      held,
+      referenced,
+      omittedReferenced: used.length - referenced.length,
+      unreferenced,
+      omittedUnreferenced: unused.length - unreferenced.length,
+      holders: [...new Set(typed.map((symbol) => symbol.name))],
+    };
   });
 }
 

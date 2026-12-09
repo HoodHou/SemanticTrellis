@@ -349,6 +349,12 @@ const MEMBER_HOLDER_KINDS = new Set<StructuralSymbol["kind"]>([
 /** A step of a call path that could mean more types than this is not followed. */
 const PATH_FANOUT = 8;
 
+/** The lookups a call path is followed with. */
+export type MemberPathLookup = Pick<
+  SymbolLookup,
+  "symbolById" | "symbolsByName" | "symbolsByQualifiedName" | "symbolsByQualifiedSuffix"
+>;
+
 function inLanguageOf(reference: StructuralReference, symbol: StructuralSymbol): boolean {
   return languageFamily(symbol.path) === languageFamily(reference.path);
 }
@@ -357,7 +363,7 @@ function inLanguageOf(reference: StructuralReference, symbol: StructuralSymbol):
 function typesNamed(
   reference: StructuralReference,
   name: string,
-  lookup: SymbolLookup,
+  lookup: MemberPathLookup,
 ): Set<string> {
   const candidates = name.includes(".")
     ? lookup.symbolsByQualifiedSuffix(name)
@@ -371,6 +377,15 @@ function typesNamed(
   return types;
 }
 
+/** How one name of a call path led from a type to the next: through a member, or to a nested type. */
+interface PathLink {
+  from: string;
+  member: StructuralSymbol | null;
+}
+
+/** The types one name of a call path leads to, each with the ways it was reached. */
+type PathStep = Map<string, PathLink[]>;
+
 /**
  * The types that one name leads to from each of the types: the declared type
  * of the member of that name, or the type of that name nested in it.
@@ -379,32 +394,46 @@ function typesThrough(
   reference: StructuralReference,
   types: ReadonlySet<string>,
   name: string,
-  lookup: SymbolLookup,
-): Set<string> {
-  const next = new Set<string>();
+  lookup: MemberPathLookup,
+): PathStep {
+  const next: PathStep = new Map();
+  const reach = (type: string, link: PathLink): void => {
+    const links = next.get(type) ?? [];
+    links.push(link);
+    next.set(type, links);
+  };
   for (const type of types) {
     for (const symbol of lookup.symbolsByQualifiedName(`${type}.${name}`)) {
       if (!inLanguageOf(reference, symbol)) continue;
       if (MEMBER_HOLDER_KINDS.has(symbol.kind)) {
-        next.add(symbol.qualifiedName);
+        reach(symbol.qualifiedName, { from: type, member: null });
       } else if (VALUE_MEMBER_KINDS.has(symbol.kind) && symbol.valueType !== undefined) {
-        for (const value of typesNamed(reference, symbol.valueType, lookup)) next.add(value);
+        for (const value of typesNamed(reference, symbol.valueType, lookup)) {
+          reach(value, { from: type, member: symbol });
+        }
       }
     }
   }
   return next;
 }
 
-/** The declaration of the called name in the type that the names lead to from the given types. */
+/**
+ * The declaration of the called name in the type that the names lead to from
+ * the given types. With `trail`, the steps of the walk are left in it.
+ */
 function targetThrough(
   reference: StructuralReference,
   start: ReadonlySet<string>,
   names: readonly string[],
-  lookup: SymbolLookup,
+  lookup: MemberPathLookup,
+  trail?: PathStep[],
 ): Selection {
+  if (trail !== undefined) trail.length = 0;
   let types = start;
   for (const name of names) {
-    types = typesThrough(reference, types, name, lookup);
+    const step = typesThrough(reference, types, name, lookup);
+    trail?.push(step);
+    types = new Set(step.keys());
     if (types.size === 0) return { target: null, ambiguous: false };
     if (types.size > PATH_FANOUT) return { target: null, ambiguous: true };
   }
@@ -416,7 +445,7 @@ function targetThrough(
 }
 
 /** The qualified names of the types around the owner of a reference, innermost first. */
-function enclosingTypes(reference: StructuralReference, lookup: SymbolLookup): string[] {
+function enclosingTypes(reference: StructuralReference, lookup: MemberPathLookup): string[] {
   const types: string[] = [];
   let scope = lookup.symbolById(reference.ownerSymbolId);
   while (scope !== undefined) {
@@ -438,14 +467,15 @@ function enclosingTypes(reference: StructuralReference, lookup: SymbolLookup): s
 function memberPathTarget(
   reference: StructuralReference,
   path: ReceiverPath,
-  lookup: SymbolLookup,
+  lookup: MemberPathLookup,
+  trail?: PathStep[],
 ): Selection {
   const enclosing = enclosingTypes(reference, lookup);
   if (path.fromSelf) {
     const own = enclosing[0];
     return own === undefined
       ? { target: null, ambiguous: false }
-      : targetThrough(reference, new Set([own]), path.names, lookup);
+      : targetThrough(reference, new Set([own]), path.names, lookup, trail);
   }
   let ambiguous = false;
   const first = path.names[0] ?? "";
@@ -455,7 +485,7 @@ function memberPathTarget(
       (VALUE_MEMBER_KINDS.has(symbol.kind) || MEMBER_HOLDER_KINDS.has(symbol.kind))
     );
     if (!declared) continue;
-    const found = targetThrough(reference, new Set([type]), path.names, lookup);
+    const found = targetThrough(reference, new Set([type]), path.names, lookup, trail);
     if (found.target !== null) return found;
     ambiguous = found.ambiguous;
     break;
@@ -464,10 +494,50 @@ function memberPathTarget(
   for (let length = 1; length < path.names.length; length += 1) {
     const types = typesNamed(reference, path.names.slice(0, length).join("."), lookup);
     if (types.size === 0) continue;
-    const found = targetThrough(reference, types, path.names.slice(length), lookup);
+    const found = targetThrough(reference, types, path.names.slice(length), lookup, trail);
     return { target: found.target, ambiguous: ambiguous || found.ambiguous };
   }
   return { target: null, ambiguous };
+}
+
+/**
+ * The fields, properties, and events a call is made through on its way to the
+ * symbol it resolved to, in the order the call writes them: `Player` and
+ * `Bag` for `session.Player.Bag.Clear()`. A receiver that the file of the call
+ * declares is not one of them: the adapter read its type there, and the path
+ * starts at that type. Empty when the call names its target another way, and
+ * when the path no longer leads to that symbol.
+ *
+ * The path is walked again by the rules that resolved it. Where a name could
+ * mean several types, only the members on a way that ends at the symbol are
+ * returned.
+ */
+export function membersOnCallPath(
+  reference: StructuralReference,
+  target: Pick<StructuralSymbol, "id" | "name" | "qualifiedName">,
+  lookup: MemberPathLookup,
+): StructuralSymbol[] {
+  const path = receiverPath(reference);
+  if (path === null) return [];
+  const trail: PathStep[] = [];
+  if (memberPathTarget(reference, path, lookup, trail).target?.id !== target.id) return [];
+  const end = `.${target.name}`;
+  if (!target.qualifiedName.endsWith(end)) return [];
+  let wanted = new Set([target.qualifiedName.slice(0, -end.length)]);
+  const members: StructuralSymbol[][] = [];
+  for (const step of [...trail].reverse()) {
+    const through: StructuralSymbol[] = [];
+    const before = new Set<string>();
+    for (const type of wanted) {
+      for (const link of step.get(type) ?? []) {
+        before.add(link.from);
+        if (link.member !== null && !through.includes(link.member)) through.push(link.member);
+      }
+    }
+    members.unshift(through);
+    wanted = before;
+  }
+  return members.flat();
 }
 
 const SELF_CHAIN = /^(?:this|base|self|cls)\.[^.]+\./;
