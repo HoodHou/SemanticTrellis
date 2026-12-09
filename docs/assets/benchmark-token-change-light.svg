@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 436" width="940" height="436" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">Change in total tokens with the SemanticTrellis index</title>
+<desc id="d">Paired change per agent and model. Project A · shared tools: −30.8% over all combinations; Project A · agent's own tools: −29.0% over all combinations; Project B · shared tools: −0.4% over all combinations.</desc>
+<text x="0" y="20" font-size="16" font-weight="600" fill="#1f2328">Change in total tokens with the SemanticTrellis index</text>
+<text x="0" y="42" font-size="12.5" fill="#59636e">Each agent and model against itself without the index, on the same question and repeat; summed over pairs. Tokens include cached input.</text>
+<rect x="0" y="58" width="12" height="12" rx="3" fill="#257de0"/><text x="18" y="68.5" font-size="12.5" fill="#59636e">fewer tokens</text><rect x="112" y="58" width="12" height="12" rx="3" fill="#ec4647"/><text x="130" y="68.5" font-size="12.5" fill="#59636e">more tokens</text>
+<text x="206" y="100" font-size="13.5" font-weight="600" fill="#1f2328">Project A · shared tools</text>
+<text x="206" y="118" font-size="11.5" fill="#59636e">C# + Lua, 4,279 files · 14 pairs each</text>
+<text x="224.8" y="140" font-size="11" text-anchor="middle" fill="#59636e">−60%</text>
+<line x1="224.8" y1="146" x2="224.8" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="262.5" y="140" font-size="11" text-anchor="middle" fill="#59636e">−40%</text>
+<line x1="262.5" y1="146" x2="262.5" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="300.2" y="140" font-size="11" text-anchor="middle" fill="#59636e">−20%</text>
+<line x1="300.2" y1="146" x2="300.2" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="337.8" y="140" font-size="11" text-anchor="middle" fill="#59636e">0</text>
+<text x="375.5" y="140" font-size="11" text-anchor="middle" fill="#59636e">+20%</text>
+<line x1="375.5" y1="146" x2="375.5" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="413.2" y="140" font-size="11" text-anchor="middle" fill="#59636e">+40%</text>
+<line x1="413.2" y1="146" x2="413.2" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<path d="M337.8 156.0H281.6A4 4 0 0 0 277.6 160.0V166.0A4 4 0 0 0 281.6 170.0H337.8Z" fill="#257de0"/>
+<text x="272.6" y="167.0" font-size="11.5" text-anchor="end" fill="#1f2328">−32%</text>
+<path d="M337.8 182.0H244.6A4 4 0 0 0 240.6 186.0V192.0A4 4 0 0 0 244.6 196.0H337.8Z" fill="#257de0"/>
+<text x="235.6" y="193.0" font-size="11.5" text-anchor="end" fill="#1f2328">−52%</text>
+<path d="M337.8 208.0H256.3A4 4 0 0 0 252.3 212.0V218.0A4 4 0 0 0 256.3 222.0H337.8Z" fill="#257de0"/>
+<text x="247.3" y="219.0" font-size="11.5" text-anchor="end" fill="#1f2328">−45%</text>
+<path d="M337.8 234.0H273.2A4 4 0 0 0 269.2 238.0V244.0A4 4 0 0 0 273.2 248.0H337.8Z" fill="#257de0"/>
+<text x="264.2" y="245.0" font-size="11.5" text-anchor="end" fill="#1f2328">−36%</text>
+<path d="M337.8 260.0H256.5A4 4 0 0 0 252.5 264.0V270.0A4 4 0 0 0 256.5 274.0H337.8Z" fill="#257de0"/>
+<text x="247.5" y="271.0" font-size="11.5" text-anchor="end" fill="#1f2328">−45%</text>
+<path d="M337.8 286.0H296.0A4 4 0 0 0 292.0 290.0V296.0A4 4 0 0 0 296.0 300.0H337.8Z" fill="#257de0"/>
+<text x="287.0" y="297.0" font-size="11.5" text-anchor="end" fill="#1f2328">−24%</text>
+<path d="M337.8 312.0H325.5A4 4 0 0 0 321.5 316.0V322.0A4 4 0 0 0 325.5 326.0H337.8Z" fill="#257de0"/>
+<text x="316.5" y="323.0" font-size="11.5" text-anchor="end" fill="#1f2328">−9%</text>
+<path d="M337.8 338.0H299.7A4 4 0 0 0 295.7 342.0V348.0A4 4 0 0 0 299.7 352.0H337.8Z" fill="#257de0"/>
+<text x="290.7" y="349.0" font-size="11.5" text-anchor="end" fill="#1f2328">−22%</text>
+<path d="M337.8 376.0H283.8A4 4 0 0 0 279.8 380.0V386.0A4 4 0 0 0 283.8 390.0H337.8Z" fill="#257de0"/>
+<text x="274.8" y="387.0" font-size="11.5" font-weight="600" text-anchor="end" fill="#1f2328">−30.8%</text>
+<line x1="337.8" y1="146" x2="337.8" y2="396" stroke="#818b98" stroke-width="1"/>
+<text x="456" y="100" font-size="13.5" font-weight="600" fill="#1f2328">Project A · agent's own tools</text>
+<text x="456" y="118" font-size="11.5" fill="#59636e">Read/Grep/Glob or shell · 8 pairs each</text>
+<text x="474.8" y="140" font-size="11" text-anchor="middle" fill="#59636e">−60%</text>
+<line x1="474.8" y1="146" x2="474.8" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="512.5" y="140" font-size="11" text-anchor="middle" fill="#59636e">−40%</text>
+<line x1="512.5" y1="146" x2="512.5" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="550.2" y="140" font-size="11" text-anchor="middle" fill="#59636e">−20%</text>
+<line x1="550.2" y1="146" x2="550.2" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="587.8" y="140" font-size="11" text-anchor="middle" fill="#59636e">0</text>
+<text x="625.5" y="140" font-size="11" text-anchor="middle" fill="#59636e">+20%</text>
+<line x1="625.5" y1="146" x2="625.5" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="663.2" y="140" font-size="11" text-anchor="middle" fill="#59636e">+40%</text>
+<line x1="663.2" y1="146" x2="663.2" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<path d="M587.8 156.0H527.8A4 4 0 0 0 523.8 160.0V166.0A4 4 0 0 0 527.8 170.0H587.8Z" fill="#257de0"/>
+<text x="518.8" y="167.0" font-size="11.5" text-anchor="end" fill="#1f2328">−34%</text>
+<path d="M587.8 182.0H531.9A4 4 0 0 0 527.9 186.0V192.0A4 4 0 0 0 531.9 196.0H587.8Z" fill="#257de0"/>
+<text x="522.9" y="193.0" font-size="11.5" text-anchor="end" fill="#1f2328">−32%</text>
+<path d="M587.8 208.0H491.2A4 4 0 0 0 487.2 212.0V218.0A4 4 0 0 0 491.2 222.0H587.8Z" fill="#257de0"/>
+<text x="482.2" y="219.0" font-size="11.5" text-anchor="end" fill="#1f2328">−53%</text>
+<text x="593.8" y="245.0" font-size="11.5" font-style="italic" fill="#59636e">not run</text>
+<text x="593.8" y="271.0" font-size="11.5" font-style="italic" fill="#59636e">not run</text>
+<text x="593.8" y="297.0" font-size="11.5" font-style="italic" fill="#59636e">not run</text>
+<path d="M587.8 312.0H566.9A4 4 0 0 0 562.9 316.0V322.0A4 4 0 0 0 566.9 326.0H587.8Z" fill="#257de0"/>
+<text x="557.9" y="323.0" font-size="11.5" text-anchor="end" fill="#1f2328">−13%</text>
+<path d="M587.8 338.0H537.1A4 4 0 0 0 533.1 342.0V348.0A4 4 0 0 0 537.1 352.0H587.8Z" fill="#257de0"/>
+<text x="528.1" y="349.0" font-size="11.5" text-anchor="end" fill="#1f2328">−29%</text>
+<path d="M587.8 376.0H537.3A4 4 0 0 0 533.3 380.0V386.0A4 4 0 0 0 537.3 390.0H587.8Z" fill="#257de0"/>
+<text x="528.3" y="387.0" font-size="11.5" font-weight="600" text-anchor="end" fill="#1f2328">−29.0%</text>
+<line x1="587.8" y1="146" x2="587.8" y2="396" stroke="#818b98" stroke-width="1"/>
+<text x="706" y="100" font-size="13.5" font-weight="600" fill="#1f2328">Project B · shared tools</text>
+<text x="706" y="118" font-size="11.5" fill="#59636e">Python, 962 files · 8 pairs each</text>
+<text x="724.8" y="140" font-size="11" text-anchor="middle" fill="#59636e">−60%</text>
+<line x1="724.8" y1="146" x2="724.8" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="762.5" y="140" font-size="11" text-anchor="middle" fill="#59636e">−40%</text>
+<line x1="762.5" y1="146" x2="762.5" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="800.2" y="140" font-size="11" text-anchor="middle" fill="#59636e">−20%</text>
+<line x1="800.2" y1="146" x2="800.2" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="837.8" y="140" font-size="11" text-anchor="middle" fill="#59636e">0</text>
+<text x="875.5" y="140" font-size="11" text-anchor="middle" fill="#59636e">+20%</text>
+<line x1="875.5" y1="146" x2="875.5" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<text x="913.2" y="140" font-size="11" text-anchor="middle" fill="#59636e">+40%</text>
+<line x1="913.2" y1="146" x2="913.2" y2="396" stroke="#d1d9e0" stroke-width="1"/>
+<path d="M837.8 156.0H825.1A4 4 0 0 0 821.1 160.0V166.0A4 4 0 0 0 825.1 170.0H837.8Z" fill="#257de0"/>
+<text x="816.1" y="167.0" font-size="11.5" text-anchor="end" fill="#1f2328">−9%</text>
+<path d="M837.8 182.0H818.4A4 4 0 0 0 814.4 186.0V192.0A4 4 0 0 0 818.4 196.0H837.8Z" fill="#257de0"/>
+<text x="809.4" y="193.0" font-size="11.5" text-anchor="end" fill="#1f2328">−12%</text>
+<path d="M837.8 208.0H837.8A0.6445543270922371 0.6445543270922371 0 0 1 838.5 208.64455432709224V221.35544567290776A0.6445543270922371 0.6445543270922371 0 0 1 837.8 222.0H837.8Z" fill="#ec4647"/>
+<text x="843.5" y="219.0" font-size="11.5" fill="#1f2328">+0%</text>
+<path d="M837.8 234.0H844.7A4 4 0 0 1 848.7 238.0V244.0A4 4 0 0 1 844.7 248.0H837.8Z" fill="#ec4647"/>
+<text x="853.7" y="245.0" font-size="11.5" fill="#1f2328">+6%</text>
+<path d="M837.8 260.0H813.8A4 4 0 0 0 809.8 264.0V270.0A4 4 0 0 0 813.8 274.0H837.8Z" fill="#257de0"/>
+<text x="804.8" y="271.0" font-size="11.5" text-anchor="end" fill="#1f2328">−15%</text>
+<path d="M837.8 286.0H820.8A4 4 0 0 0 816.8 290.0V296.0A4 4 0 0 0 820.8 300.0H837.8Z" fill="#257de0"/>
+<text x="811.8" y="297.0" font-size="11.5" text-anchor="end" fill="#1f2328">−11%</text>
+<path d="M837.8 312.0H892.3A4 4 0 0 1 896.3 316.0V322.0A4 4 0 0 1 892.3 326.0H837.8Z" fill="#ec4647"/>
+<text x="901.3" y="323.0" font-size="11.5" fill="#1f2328">+31%</text>
+<path d="M837.8 338.0H891.1A4 4 0 0 1 895.1 342.0V348.0A4 4 0 0 1 891.1 352.0H837.8Z" fill="#ec4647"/>
+<text x="900.1" y="349.0" font-size="11.5" fill="#1f2328">+30%</text>
+<path d="M837.8 376.0H837.8A0.8464844869363333 0.8464844869363333 0 0 0 837.0 376.84648448693633V389.15351551306367A0.8464844869363333 0.8464844869363333 0 0 0 837.8 390.0H837.8Z" fill="#257de0"/>
+<text x="832.0" y="387.0" font-size="11.5" font-weight="600" text-anchor="end" fill="#1f2328">−0.4%</text>
+<line x1="837.8" y1="146" x2="837.8" y2="396" stroke="#818b98" stroke-width="1"/>
+<text x="194" y="167.5" font-size="12.5" text-anchor="end" fill="#1f2328">Claude Code · Fable 5.2</text>
+<text x="194" y="193.5" font-size="12.5" text-anchor="end" fill="#1f2328">Claude Code · Opus 5.5</text>
+<text x="194" y="219.5" font-size="12.5" text-anchor="end" fill="#1f2328">Claude Code · Sonnet 5.5</text>
+<text x="194" y="245.5" font-size="12.5" text-anchor="end" fill="#1f2328">Antigravity · Gemini 4 Neon</text>
+<text x="194" y="271.5" font-size="12.5" text-anchor="end" fill="#1f2328">Antigravity · Gemini 4 Hydrogen</text>
+<text x="194" y="297.5" font-size="12.5" text-anchor="end" fill="#1f2328">Antigravity · Opus 5.5</text>
+<text x="194" y="323.5" font-size="12.5" text-anchor="end" fill="#1f2328">Codex · GPT-6.2-Sol</text>
+<text x="194" y="349.5" font-size="12.5" text-anchor="end" fill="#1f2328">Codex · GPT-6.2-Astra</text>
+<line x1="0" y1="364" x2="932" y2="364" stroke="#d1d9e0" stroke-width="1"/>
+<text x="194" y="387.5" font-size="12.5" font-weight="600" text-anchor="end" fill="#1f2328">All combinations</text>
+<text x="0" y="426" font-size="11.5" fill="#59636e">544 sessions · guided rule (trace first) · medium reasoning effort · SemanticTrellis 0.17.0, December 2026. Antigravity's own tools were not run headless.</text>
+</svg>

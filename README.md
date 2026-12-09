@@ -5,6 +5,65 @@ intentional full bootstrap once, lets an agent organize the result into stable
 systems and relationships, and then maintains only the affected part of the
 graph as the repository changes.
 
+## Measured with coding agents
+
+In a benchmark of 544 agent sessions, three coding agents answered
+code-navigation questions (follow a call chain, find every caller, assess the
+impact of a change) with and without the SemanticTrellis query tools over MCP.
+On a private 4,279-file C# + Lua codebase (Project A):
+
+- **All eight agent-model combinations used fewer tokens** across Claude Code,
+  Antigravity, and Codex: 31% fewer in total and half the tool calls, with 89
+  of 112 paired runs cheaper.
+- **Accuracy held**: answers covered 99.2% of the reference facts without the
+  index and 99.5% with it, graded blind by two judges from different vendors.
+- **The saving holds against each agent's own tools**: 29% fewer tokens and 39%
+  fewer model requests than Claude Code's Read/Grep/Glob or Codex's shell alone.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-token-change-dark.svg">
+  <img alt="Change in total tokens with the SemanticTrellis index for eight agent-model combinations. Project A with shared tools: every combination saved, from 9% to 52%, 30.8% over all. Project A with each agent's own tools: 13% to 53% saved, 29.0% over all. Project B, a smaller Python repository: from 15% saved to 31% more, 0.4% saved over all." src="docs/assets/benchmark-token-change-light.svg">
+</picture>
+
+| Setting | Paired runs | Tokens | Model requests | Tool calls | Score without → with |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Project A, shared tools, trace-first rule | 112 | −30.8% | −27.9% | −50.0% | 99.2% → 99.5% |
+| Project A, shared tools, free choice | 112 | −25.6% | −27.7% | −30.7% | 99.2% → 99.6% |
+| Project A, each agent's own tools, trace-first rule | 40 | −29.0% | −39.4% | −46.0% | 99.7% → 99.9% |
+| Project B, shared tools, trace-first rule | 64 | −0.4% | −6.9% | −8.8% | 84.3% → 82.6% |
+
+The trace-first rule tells the agent to start from a trace; with free choice
+the agent is only told to use the index at least once, and every such session
+did. The effect depends on the repository and the host. On a smaller 962-file
+open-source Python repository (Project B), Claude Code and Antigravity mostly
+saved 9% to 15%, but both Codex models used about 30% more: on one question
+they made 10 to 12 index calls and then still read the source piece by piece.
+Project A's questions are near the ceiling for every model, so the differences
+there show in cost rather than correctness.
+
+How it was measured:
+
+- Eight combinations at medium reasoning effort: Claude Code with Fable 5.2,
+  Opus 5.5, and Sonnet 5.5; Antigravity with Gemini 4 Neon, Gemini 4 Hydrogen,
+  and Claude Opus 5.5; Codex with GPT-6.2-Sol and GPT-6.2-Astra.
+- Every session is a fresh process. Both arms get the same source-reading
+  tools, and the index arm adds the query-mode MCP server. Each index run is
+  paired with the same agent and model on the same question and repeat. All
+  544 sessions completed.
+- Tokens are input, including cached input, plus output, as each host reports
+  them.
+- Claude Opus 5.5 and GPT-6.2-Sol grade every answer fact by fact without
+  knowing which arm wrote it. They agreed exactly on 87% of facts, but on only
+  54% of Project B's longer facts.
+- The index is built once, outside the sessions: 33.5 s for Project A, then
+  139 ms to confirm it is unchanged. The agents' trace calls took a median of
+  0.02 s.
+
+Both repositories are anonymized. The
+[full benchmark report](benchmarks/reports/2026-12-09-multi-agent-benchmark.md)
+has every cell, the per-question scores, the judges' agreement, and the
+limitations.
+
 ## Product thesis
 
 Most code intelligence systems repeatedly rediscover the same repository.
