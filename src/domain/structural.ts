@@ -1,4 +1,4 @@
-export const STRUCTURAL_SCHEMA_VERSION = 11 as const;
+export const STRUCTURAL_SCHEMA_VERSION = 12 as const;
 
 export const STRUCTURAL_SYMBOL_KINDS = [
   "file",
@@ -72,6 +72,12 @@ export interface StructuralSymbol {
   parentId: string | null;
   callArity: StructuralCallArity | null;
   partial: boolean;
+  /**
+   * The type a field, property, or event is declared with, as its declaration
+   * writes it, when that names a type. A call made through the member is
+   * followed to this type. Absent for every other symbol.
+   */
+  valueType?: string;
 }
 
 export interface StructuralCallArity {
@@ -89,6 +95,41 @@ export interface StructuralReference {
   argumentCount: number | null;
   line: number;
   column: number;
+}
+
+/** The names a call is made through before the name of its target. */
+export interface ReceiverPath {
+  /** Whether the call is written on `this`, so the first name is a member of the enclosing type. */
+  fromSelf: boolean;
+  /** `Session`, `Player`, and `Bag` for `Session.Player.Bag.Clear()`; never empty. */
+  names: string[];
+}
+
+const PLAIN_NAME = /^[\p{L}_][\p{L}\p{N}_]*$/u;
+
+/** The file extension of the one language whose adapter records the type of a member's value. */
+const VALUE_TYPED_EXTENSION = ".cs";
+
+/**
+ * The path a call can be followed along, or null. A member that declares the
+ * type of its value leads to that type, so the target of such a call depends
+ * on the declarations of these names as well as on those of its own name.
+ * Null for a reference that is not a call, for a qualifier that holds anything
+ * but plain names, for a call on `base`, and for a language that records no
+ * value types.
+ */
+export function receiverPath(
+  reference: Pick<StructuralReference, "kind" | "path" | "targetName" | "targetQualifier">,
+): ReceiverPath | null {
+  const qualifier = reference.targetQualifier;
+  if (reference.kind !== "call" || qualifier === null) return null;
+  if (!reference.path.toLowerCase().endsWith(VALUE_TYPED_EXTENSION)) return null;
+  const parts = qualifier.split(".");
+  if (parts.pop() !== reference.targetName) return null;
+  const fromSelf = parts[0] === "this";
+  const names = fromSelf ? parts.slice(1) : parts;
+  if (names.length === 0 || names[0] === "base") return null;
+  return names.every((name) => PLAIN_NAME.test(name)) ? { fromSelf, names } : null;
 }
 
 export interface StructuralDiagnostic {

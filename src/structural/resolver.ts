@@ -1,10 +1,12 @@
 import { dirname, posix } from "node:path";
-import type {
-  FileContribution,
-  StructuralEdge,
-  StructuralReference,
-  StructuralResolutionMetrics,
-  StructuralSymbol,
+import {
+  receiverPath,
+  type FileContribution,
+  type ReceiverPath,
+  type StructuralEdge,
+  type StructuralReference,
+  type StructuralResolutionMetrics,
+  type StructuralSymbol,
 } from "../domain/structural.js";
 import type { ResolutionLookupKeys, SymbolLookup } from "../ports/structural-index.js";
 
@@ -335,6 +337,139 @@ function resolveImport(
   return null;
 }
 
+/** Declarations that hold a value of a declared type. */
+const VALUE_MEMBER_KINDS = new Set<StructuralSymbol["kind"]>(["field", "property", "event"]);
+/** Declarations whose members a call can be made through. */
+const MEMBER_HOLDER_KINDS = new Set<StructuralSymbol["kind"]>([
+  "class",
+  "interface",
+  "struct",
+  "record",
+]);
+/** A step of a call path that could mean more types than this is not followed. */
+const PATH_FANOUT = 8;
+
+function inLanguageOf(reference: StructuralReference, symbol: StructuralSymbol): boolean {
+  return languageFamily(symbol.path) === languageFamily(reference.path);
+}
+
+/** The qualified names of the types that a type name, as a declaration writes it, may mean. */
+function typesNamed(
+  reference: StructuralReference,
+  name: string,
+  lookup: SymbolLookup,
+): Set<string> {
+  const candidates = name.includes(".")
+    ? lookup.symbolsByQualifiedSuffix(name)
+    : lookup.symbolsByName(name);
+  const types = new Set<string>();
+  for (const symbol of candidates) {
+    if (MEMBER_HOLDER_KINDS.has(symbol.kind) && inLanguageOf(reference, symbol)) {
+      types.add(symbol.qualifiedName);
+    }
+  }
+  return types;
+}
+
+/**
+ * The types that one name leads to from each of the types: the declared type
+ * of the member of that name, or the type of that name nested in it.
+ */
+function typesThrough(
+  reference: StructuralReference,
+  types: ReadonlySet<string>,
+  name: string,
+  lookup: SymbolLookup,
+): Set<string> {
+  const next = new Set<string>();
+  for (const type of types) {
+    for (const symbol of lookup.symbolsByQualifiedName(`${type}.${name}`)) {
+      if (!inLanguageOf(reference, symbol)) continue;
+      if (MEMBER_HOLDER_KINDS.has(symbol.kind)) {
+        next.add(symbol.qualifiedName);
+      } else if (VALUE_MEMBER_KINDS.has(symbol.kind) && symbol.valueType !== undefined) {
+        for (const value of typesNamed(reference, symbol.valueType, lookup)) next.add(value);
+      }
+    }
+  }
+  return next;
+}
+
+/** The declaration of the called name in the type that the names lead to from the given types. */
+function targetThrough(
+  reference: StructuralReference,
+  start: ReadonlySet<string>,
+  names: readonly string[],
+  lookup: SymbolLookup,
+): Selection {
+  let types = start;
+  for (const name of names) {
+    types = typesThrough(reference, types, name, lookup);
+    if (types.size === 0) return { target: null, ambiguous: false };
+    if (types.size > PATH_FANOUT) return { target: null, ambiguous: true };
+  }
+  const candidates: StructuralSymbol[] = [];
+  for (const type of types) {
+    candidates.push(...lookup.symbolsByQualifiedName(`${type}.${reference.targetName}`));
+  }
+  return selectUnique(reference, candidates);
+}
+
+/** The qualified names of the types around the owner of a reference, innermost first. */
+function enclosingTypes(reference: StructuralReference, lookup: SymbolLookup): string[] {
+  const types: string[] = [];
+  let scope = lookup.symbolById(reference.ownerSymbolId);
+  while (scope !== undefined) {
+    if (MEMBER_HOLDER_KINDS.has(scope.kind)) types.push(scope.qualifiedName);
+    scope = scope.parentId === null ? undefined : lookup.symbolById(scope.parentId);
+  }
+  return types;
+}
+
+/**
+ * Follows a call made through members, as in `Session.Player.Bag.Clear()`:
+ * each member leads to the type it is declared with, and the call is one of
+ * the methods of the last type. The first name is a member of a type around
+ * the call, as the language reads it, and otherwise a type; a member of the
+ * enclosing type may be declared in another file of a partial type. Types are
+ * found by name, as everywhere else, so the path counts only when every way
+ * through it ends at one declaration.
+ */
+function memberPathTarget(
+  reference: StructuralReference,
+  path: ReceiverPath,
+  lookup: SymbolLookup,
+): Selection {
+  const enclosing = enclosingTypes(reference, lookup);
+  if (path.fromSelf) {
+    const own = enclosing[0];
+    return own === undefined
+      ? { target: null, ambiguous: false }
+      : targetThrough(reference, new Set([own]), path.names, lookup);
+  }
+  let ambiguous = false;
+  const first = path.names[0] ?? "";
+  for (const type of enclosing) {
+    const declared = lookup.symbolsByQualifiedName(`${type}.${first}`).some((symbol) =>
+      inLanguageOf(reference, symbol) &&
+      (VALUE_MEMBER_KINDS.has(symbol.kind) || MEMBER_HOLDER_KINDS.has(symbol.kind))
+    );
+    if (!declared) continue;
+    const found = targetThrough(reference, new Set([type]), path.names, lookup);
+    if (found.target !== null) return found;
+    ambiguous = found.ambiguous;
+    break;
+  }
+  // A path of one name that is a type was already looked up as `Type.Method`.
+  for (let length = 1; length < path.names.length; length += 1) {
+    const types = typesNamed(reference, path.names.slice(0, length).join("."), lookup);
+    if (types.size === 0) continue;
+    const found = targetThrough(reference, types, path.names.slice(length), lookup);
+    return { target: found.target, ambiguous: ambiguous || found.ambiguous };
+  }
+  return { target: null, ambiguous };
+}
+
 const SELF_CHAIN = /^(?:this|base|self|cls)\.[^.]+\./;
 
 /**
@@ -392,6 +527,14 @@ function resolveReference(
       : { target: null, ambiguous: false };
     target = localExact.target ?? exact.target ?? suffix.target;
     ambiguous ||= localExact.ambiguous || exact.ambiguous || suffix.ambiguous;
+  }
+  // No declaration has the name the call is written with: the names before
+  // the last one may be members, each leading to the type it is declared with.
+  const path = target === null && !ambiguous ? receiverPath(reference) : null;
+  if (path !== null) {
+    const followed = memberPathTarget(reference, path, lookup);
+    target = followed.target;
+    ambiguous ||= followed.ambiguous;
   }
   const unknownReceiver = hasUnknownReceiver(reference);
   const throughMember = callsThroughMember(reference);
@@ -471,6 +614,13 @@ export function resolutionLookupKeys(
     if (qualifier !== null) {
       qualifiedNames.add(qualifier);
       qualifiedSuffixes.add(qualifier);
+    }
+    const path = receiverPath(reference);
+    if (path !== null) {
+      // Where a path starts: a member of a type around the call, or a type.
+      const first = path.names[0] ?? "";
+      for (const type of enclosingTypes(reference, lookup)) qualifiedNames.add(`${type}.${first}`);
+      if (!path.fromSelf && path.names.length > 1) names.add(first);
     }
     if (hasUnknownReceiver(reference)) continue;
     if (!callsThroughMember(reference)) {

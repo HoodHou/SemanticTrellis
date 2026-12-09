@@ -54,15 +54,23 @@ whole. Each contribution is keyed by repository-relative path, source hash,
 language, and extractor version and contains symbols, unresolved references,
 and parser diagnostics. Callable symbols include accepted argument ranges,
 references include observed argument counts, C# declarations record partial
-identity, and Python and Lua dynamic calls use the `invoke` relation.
+identity, a C# field, property, or event records the type it is declared
+with, and Python and Lua dynamic calls use the `invoke` relation.
 
 The database has one table each for files, symbols, references, and parser
 diagnostics, a table that maps each symbol id to an integer key, a table of
-definition names that changed since the last resolution pass, and a key-value
-table for the header. A resolved edge is a reference row that carries the key
-of its target symbol; there is no separate edge table. Indexes on symbol name,
-qualified name, reference owner, reference target, and reference target name
-replace the lookup maps that earlier versions kept in memory.
+definition names that changed since the last resolution pass, a table of the
+names the calls of each file are made through, and a key-value table for the
+header. A resolved edge is a reference row that carries the key of its target
+symbol; there is no separate edge table. Indexes on symbol name, qualified
+name, reference owner, reference target, and reference target name replace
+the lookup maps that earlier versions kept in memory.
+
+A call such as `session.Player.Bag.Clear()` is made through `Player` and
+`Bag`, and it resolves by the types those members are declared with. A file
+is resolved again, without being parsed, when a declaration changes whose
+name one of its references has or one of its calls is made through. A member
+counts as changed when the type of its value does.
 
 Two full-text tables answer searches without reading every row. One holds a
 trigram index over each symbol's search text and path, so a search text of
@@ -94,12 +102,13 @@ directories for ten times as long as that walk took, and repeats it sooner
 when a directory that holds source changed. A missing or different extractor
 fingerprint forces one rebuild.
 
-The current structural cache schema is version 11, stored in the database's
+The current structural cache schema is version 12, stored in the database's
 `user_version`. A database of another version is emptied and rebuilt, and a
-file that is not a database is replaced. Version 11 adds the two full-text
-tables; version 10 moved the index into SQLite. The tree stamp is an optional
-header row within version 11: an index stored without it is scanned once to
-record it. Version 8 adds heading, table, and
+file that is not a database is replaced. Version 12 adds the declared type of
+a member and the table of the names that calls are made through; version 11
+added the two full-text tables; version 10 moved the index into SQLite. The
+tree stamp is an optional header row: an index stored without it is scanned
+once to record it. Version 8 adds heading, table, and
 sheet symbols plus `references` edges for Markdown links and code-to-document
 or code-to-projection mentions. Version 9 stored newline-delimited records in
 `structural-index.jsonl`, and earlier versions one JSON document in
