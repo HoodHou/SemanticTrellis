@@ -35,7 +35,10 @@ diagnostics, the source hash, and the exact extractor identity. TypeScript and
 JavaScript use the TypeScript Compiler API adapter. C# uses the ast-grep Node API
 with its prebuilt Tree-sitter C# grammar; a call on a local, parameter, field,
 or property is qualified with the type that name is declared with in the same
-file, so it resolves like a call written on the type. Python uses the same
+file, so it resolves like a call written on the type. A C# field, property,
+or event also records the type it is declared with, and a call made through
+members, as in `session.Player.Bag.Clear()`, is followed from each member to
+that type, in whatever file declares it. Python uses the same
 runtime with a prebuilt Tree-sitter Python grammar and represents dynamically
 ambiguous calls as conservative `invoke` references. Lua uses a prebuilt
 Tree-sitter Lua grammar

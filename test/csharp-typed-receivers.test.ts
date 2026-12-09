@@ -103,11 +103,11 @@ class Caller {
       FromCast: "Shape.FromCast",
       FromAs: "Sprite.FromAs",
       // What `Make` returns is declared in another place.
-      FromCall: "made.FromCall",
+      FromCall: "?.FromCall",
     });
   });
 
-  it("leaves the call as written when the type of the receiver cannot be told", () => {
+  it("writes `?` for a receiver declared without a type that can be told, and leaves any other call as written", () => {
     const calls = qualifiers(extract(`
 class Caller {
   private Session session;
@@ -147,19 +147,21 @@ class Caller {
 }`));
 
     expect(calls).toMatchObject({
-      // A name declared without a type hides the field of the same name.
-      HiddenByVar: "session.HiddenByVar",
-      HiddenByLambda: "session.HiddenByLambda",
-      HiddenByLoop: "session.HiddenByLoop",
-      OnArray: "items.OnArray",
-      OnPredefined: "text.OnPredefined",
+      // A name declared without a type hides the field of the same name. It
+      // is no type and no member of another file, which `?` says.
+      HiddenByVar: "?.HiddenByVar",
+      HiddenByLambda: "?.HiddenByLambda",
+      HiddenByLoop: "?.HiddenByLoop",
+      OnArray: "?.OnArray",
+      OnPredefined: "?.OnPredefined",
+      // A name this file does not declare stays as written.
       OnStatic: "Helper.OnStatic",
       // A parameter of a delegate is in scope nowhere.
       OnDelegateParameter: "sender.OnDelegateParameter",
       OnChain: "a.b.OnChain",
       // Two blocks may declare one name; the type counts when they agree.
       Agreed: "Foo.Agreed",
-      Disagreed: "mixed.Disagreed",
+      Disagreed: "?.Disagreed",
       // Where nothing hides it, the field gives the type.
       FromField: "Session.FromField",
     });

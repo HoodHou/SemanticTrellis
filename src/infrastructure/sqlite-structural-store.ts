@@ -4,6 +4,7 @@ import { basename, dirname, posix } from "node:path";
 import {
   STRUCTURAL_SCHEMA_VERSION,
   isLowerCaseTestPath,
+  receiverPath,
   type FileContribution,
   type StructuralDiagnostic,
   type StructuralEdge,
@@ -110,7 +111,8 @@ CREATE TABLE symbols (
   parent_key INTEGER,
   arity_min INTEGER,
   arity_max INTEGER,
-  partial INTEGER NOT NULL
+  partial INTEGER NOT NULL,
+  value_type TEXT
 );
 CREATE INDEX symbols_file ON symbols(file_id, ordinal);
 CREATE INDEX symbols_key ON symbols(key);
@@ -139,6 +141,13 @@ CREATE INDEX refs_owner ON refs(owner_key) WHERE target_key IS NOT NULL;
 CREATE INDEX refs_target ON refs(target_key) WHERE target_key IS NOT NULL;
 CREATE INDEX refs_target_name ON refs(target_name, file_id);
 CREATE INDEX refs_imports ON refs(file_id) WHERE kind = 'import';
+
+CREATE TABLE ref_links (
+  name TEXT NOT NULL,
+  file_id INTEGER NOT NULL,
+  PRIMARY KEY (name, file_id)
+) WITHOUT ROWID;
+CREATE INDEX ref_links_file ON ref_links(file_id);
 
 CREATE TABLE diagnostics (
   id INTEGER PRIMARY KEY,
@@ -225,7 +234,8 @@ const SYMBOL_COLUMNS = `
   s.start_line AS start_line, s.start_column AS start_column,
   s.end_line AS end_line, s.end_column AS end_column,
   s.signature AS signature, p.value AS parent_id,
-  s.arity_min AS arity_min, s.arity_max AS arity_max, s.partial AS partial`;
+  s.arity_min AS arity_min, s.arity_max AS arity_max, s.partial AS partial,
+  s.value_type AS value_type`;
 
 const SYMBOL_JOINS = `
   JOIN files f ON f.id = s.file_id
@@ -254,6 +264,9 @@ function symbolFromRow(row: Row): StructuralSymbol {
       ? null
       : { min: row.arity_min as number, max: (row.arity_max ?? null) as number | null },
     partial: row.partial === 1,
+    ...(row.value_type === null || row.value_type === undefined
+      ? {}
+      : { valueType: row.value_type as string }),
   };
 }
 
@@ -305,14 +318,22 @@ function emptyResolution(): StructuralResolutionMetrics {
   };
 }
 
+/**
+ * What each name declares. A member is told apart by the type of its value as
+ * well: a call made through the member resolves by that type.
+ */
 function definitionNames(
-  symbols: Iterable<{ name: string; kind: string; id: string }>,
+  symbols: Iterable<{ name: string; kind: string; id: string; valueType?: string | undefined }>,
 ): Map<string, string[]> {
   const values = new Map<string, string[]>();
   for (const symbol of symbols) {
     if (symbol.kind === "file") continue;
     const definitions = values.get(symbol.name) ?? [];
-    definitions.push(`${symbol.kind}:${symbol.id}`);
+    definitions.push(
+      symbol.valueType === undefined
+        ? `${symbol.kind}:${symbol.id}`
+        : `${symbol.kind}:${symbol.id}:${symbol.valueType}`,
+    );
     values.set(symbol.name, definitions);
   }
   for (const definitions of values.values()) definitions.sort();
@@ -985,7 +1006,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
 
   private storedDefinitions(fileId: number): Map<string, string[]> {
     return definitionNames(this.all(
-      `SELECT s.name AS name, s.kind AS kind, i.value AS id
+      `SELECT s.name AS name, s.kind AS kind, i.value AS id, s.value_type AS value_type
          FROM symbols s JOIN symbol_ids i ON i.id = s.key
         WHERE s.file_id = ?`,
       fileId,
@@ -993,6 +1014,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       name: row.name as string,
       kind: row.kind as string,
       id: row.id as string,
+      valueType: (row.value_type ?? undefined) as string | undefined,
     })));
   }
 
@@ -1008,10 +1030,14 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     references: readonly StructuralReference[],
     keys: Map<string, number>,
   ): void {
+    // The names the calls of the file are made through. A change to a
+    // declaration of one of them can change where such a call leads.
+    const links = new Set<string>();
     references.forEach((reference, ordinal) => {
       if (reference.path !== path) {
         throw new Error(`Reference ${reference.id} does not belong to ${path}.`);
       }
+      for (const name of receiverPath(reference)?.names ?? []) links.add(name);
       const prefixed = reference.id.startsWith(reference.ownerSymbolId);
       this.run(
         `INSERT INTO refs(
@@ -1031,6 +1057,9 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
         reference.column,
       );
     });
+    for (const name of links) {
+      this.run("INSERT INTO ref_links(name, file_id) VALUES (?, ?)", name, fileId);
+    }
   }
 
   batch<T>(write: () => T): T {
@@ -1102,6 +1131,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
         this.deleteSymbolText(fileId);
         this.run("DELETE FROM symbols WHERE file_id = ?", fileId);
         this.run("DELETE FROM refs WHERE file_id = ?", fileId);
+      this.run("DELETE FROM ref_links WHERE file_id = ?", fileId);
         this.run("DELETE FROM diagnostics WHERE file_id = ?", fileId);
         this.run(
           `UPDATE files SET hash = ?, source_size = ?, source_mtime_ms = ?, language = ?,
@@ -1144,8 +1174,8 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
           `INSERT INTO symbols(
              file_id, ordinal, key, name, qualified_name, qualified_reversed, kind,
              start_line, start_column, end_line, end_column, signature, search_text,
-             parent_key, arity_min, arity_max, partial
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             parent_key, arity_min, arity_max, partial, value_type
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           fileId,
           ordinal,
           this.internSymbolId(symbol.id, keys),
@@ -1165,6 +1195,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
           symbol.callArity === null ? null : symbol.callArity.min,
           symbol.callArity === null ? null : symbol.callArity.max,
           symbol.partial ? 1 : 0,
+          symbol.valueType ?? null,
         );
         if (indexText) {
           this.run(
@@ -1210,6 +1241,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       this.deleteSymbolText(fileId);
       this.run("DELETE FROM symbols WHERE file_id = ?", fileId);
       this.run("DELETE FROM refs WHERE file_id = ?", fileId);
+      this.run("DELETE FROM ref_links WHERE file_id = ?", fileId);
       this.run("DELETE FROM diagnostics WHERE file_id = ?", fileId);
       this.run("DELETE FROM files WHERE id = ?", fileId);
       this.markPending();
@@ -1226,6 +1258,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       const fileId = this.fileId(path);
       if (fileId === null) return;
       this.run("DELETE FROM refs WHERE file_id = ?", fileId);
+      this.run("DELETE FROM ref_links WHERE file_id = ?", fileId);
       this.insertReferences(fileId, path, references, new Map());
       this.run(
         `UPDATE files SET reference_count = ?, catalog_epoch = ?,
@@ -1339,6 +1372,13 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
             WHERE needs_resolution = 0 AND id IN (
               SELECT r.file_id FROM pending_names n
                CROSS JOIN refs r ON r.target_name = n.name
+            )`,
+        );
+        this.run(
+          `UPDATE files SET needs_resolution = 1
+            WHERE needs_resolution = 0 AND id IN (
+              SELECT l.file_id FROM pending_names n
+               CROSS JOIN ref_links l ON l.name = n.name
             )`,
         );
         this.run("DELETE FROM pending_names");

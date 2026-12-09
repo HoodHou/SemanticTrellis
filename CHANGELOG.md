@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.14.0 - 2026-12-09
+
+### Added
+
+- A C# call made through members resolves. `session.Player.Bag.Clear()` is
+  followed from each member to the type it is declared with, in whatever file
+  declares it, and ends at the method of the last type. A call on a field that
+  another file of a partial type declares resolves the same way, and so does a
+  path that starts at a type, as in `Registry.Instance.Find()`. See ADR 0043.
+- A C# field, property, or event carries `valueType`, the type it is declared
+  with, in the library and in the JSON output of the CLI. The compact views of
+  the MCP tools are unchanged.
+- In a private repository of 700 C# files, 2,370 more calls have a target:
+  33,425 of 50,130, up from 31,055. No call lost its target and none changed
+  it.
+
+### Changed
+
+- The structural cache schema is version 12: a symbol stores its value type,
+  and a table stores the names the calls of each file are made through.
+  Existing indexes are rebuilt once.
+- When the declared type of a member changes, or a member appears or goes
+  away, the files whose calls are made through it are resolved again without
+  being parsed.
+- A C# receiver that its file declares without a usable type, as in
+  `var made = Make(); made.Run()`, is recorded as `?` instead of its written
+  name. It was unresolved before and stays so; the mark keeps it from being
+  read as a member of another file.
+- In C#, the names of `var (first, second) = ...`, of a property pattern
+  `is { } value`, and of the clauses of a query hide a field of the same name.
+
+### Notes
+
+- An agent test in a private repository asked whether two methods still have
+  a caller; the one caller of one of them is a call through a field. The
+  trace now returns it. The sessions that trace first still made 7 requests
+  each, and their tokens went from 186,820 to 172,743, which is inside the
+  variation between two runs. What they spend is the proof that the other
+  method has no caller, and an index does not shorten that.
+- Not followed: a member that a base type declares, a value that a call or an
+  index returns, a member whose type is a generic parameter, and an extension
+  method.
+
 ## 0.13.2 - 2026-12-08
 
 ### Added

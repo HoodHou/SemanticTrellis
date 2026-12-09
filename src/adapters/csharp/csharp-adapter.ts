@@ -14,7 +14,7 @@ import type { LanguageAdapter, LanguageExtractionInput } from "../../ports/langu
 import { ensureAstGrepLanguages } from "../ast-grep-runtime.js";
 import { compactPrefix } from "../compact-text.js";
 
-const VERSION = "ast-grep-napi-0.45.1-csharp-0.0.6-v5";
+const VERSION = "ast-grep-napi-0.45.1-csharp-0.0.6-v6";
 const EXTENSIONS = new Set([".cs"]);
 
 /** A syntax node with the range read once; every range read crosses into native code. */
@@ -30,6 +30,8 @@ interface DeclarationCandidate {
   signatureRange: Range;
   name: string;
   kind: StructuralSymbolKind;
+  /** The type a field, property, or event is declared with, when it names one. */
+  valueType: string | null;
   opensScope: boolean;
   startOffset: number;
   endOffset: number;
@@ -84,6 +86,7 @@ const USING_KIND = "using_directive";
 const BASE_LIST_KIND = "base_list";
 const ERROR_KIND = "ERROR";
 const PROPERTY_KIND = "property_declaration";
+const EVENT_KIND = "event_declaration";
 const DELEGATE_KIND = "delegate_declaration";
 const VARIABLE_DECLARATION_KIND = "variable_declaration";
 const PARAMETER_KIND = "parameter";
@@ -91,7 +94,19 @@ const IMPLICIT_PARAMETER_KIND = "implicit_parameter";
 const FOREACH_KIND = "foreach_statement";
 const CONSTRAINTS_KIND = "type_parameter_constraints_clause";
 // A name declared together with its type inside an expression or a clause.
-const NAMED_TYPE_KINDS = ["declaration_pattern", "declaration_expression", "catch_declaration"];
+// The type may be left out, as in `is { } value` and `from value in values`.
+const NAMED_TYPE_KINDS = [
+  "declaration_pattern",
+  "declaration_expression",
+  "catch_declaration",
+  "recursive_pattern",
+  "from_clause",
+];
+// A name a query declares without a type; it is the first name of the clause.
+const QUERY_NAME_KINDS = ["let_clause", "join_clause", "join_into_clause"];
+// `var (first, second) = ...`: every name in it is declared without a type.
+const TUPLE_PATTERN_KIND = "tuple_pattern";
+const IMPLICIT_TYPE_KIND = "implicit_type";
 
 // Every kind the extractor needs, matched in one walk of the tree. Matching
 // each kind with its own walk dominated extraction time on large files.
@@ -111,6 +126,8 @@ const COLLECTED_KINDS = [
   FOREACH_KIND,
   CONSTRAINTS_KIND,
   ...NAMED_TYPE_KINDS,
+  ...QUERY_NAME_KINDS,
+  TUPLE_PATTERN_KIND,
 ];
 const COLLECT_RULE = { rule: { any: COLLECTED_KINDS.map((kind) => ({ kind })) } };
 
@@ -229,6 +246,9 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
         signatureRange: range,
         name,
         kind: declaration.symbolKind,
+        valueType: declaration.astKind === PROPERTY_KIND || declaration.astKind === EVENT_KIND
+          ? declaredTypeName(safeField(node, "type"))
+          : null,
         opensScope: declaration.opensScope,
         startOffset: range.start.index,
         endOffset: range.end.index,
@@ -244,6 +264,7 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
       signatureRange: range,
       name: operatorName(node),
       kind: "operator",
+      valueType: null,
       opensScope: true,
       startOffset: range.start.index,
       endOffset: range.end.index,
@@ -257,6 +278,7 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
       signatureRange: range,
       name: conversionOperatorName(node),
       kind: "operator",
+      valueType: null,
       opensScope: true,
       startOffset: range.start.index,
       endOffset: range.end.index,
@@ -268,6 +290,10 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
     for (let index = 0; index < declarations.length; index += 1) {
       const declaration = declarations[index];
       if (declaration === undefined) continue;
+      const variables = declaration.node.children().find(
+        (child) => child.kind() === VARIABLE_DECLARATION_KIND,
+      );
+      const valueType = declaredTypeName(variables === undefined ? null : safeField(variables, "type"));
       for (const variable of nodesOfKind(declaration.node, "variable_declarator")) {
         const range = variable.range();
         // A declarator belongs to its nearest enclosing declaration of this
@@ -292,6 +318,7 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
           signatureRange: declaration.range,
           name,
           kind: symbolKind,
+          valueType,
           opensScope: true,
           startOffset: range.start.index,
           endOffset: range.end.index,
@@ -344,6 +371,7 @@ function buildSymbols(
       parentId: parent?.symbol.id ?? fileSymbol.id,
       callArity: callArityOf(candidate.signatureNode),
       partial: isPartialDeclaration(candidate.signatureNode),
+      ...(candidate.valueType === null ? {} : { valueType: candidate.valueType }),
     };
     symbols.push(symbol);
     if (candidate.opensScope) {
@@ -392,6 +420,8 @@ interface Receiver {
   name: string;
   /** Written as `this.name`: a member of the enclosing type, never a local. */
   member: boolean;
+  /** The members between the name and the method: `first` and `second` in `name.first.second.Run()`. */
+  links: string[];
 }
 
 interface InvocationTarget {
@@ -400,18 +430,44 @@ interface InvocationTarget {
   receiver: Receiver | null;
 }
 
+function plainName(node: SgNode | null | undefined): string | null {
+  return node?.kind() === "identifier" ? node.text().replace(/^@/, "") : null;
+}
+
+/**
+ * Reads a receiver that is a name, or a name followed by members: `name`,
+ * `this.name`, `name.first.second`, `name?.first`. A call, an index, or a cast
+ * anywhere in it leaves the receiver unknown.
+ */
 function receiverOf(expression: SgNode | null): Receiver | null {
-  if (expression === null) return null;
-  const kind = expression.kind();
-  if (kind === "identifier") {
-    return { name: expression.text().replace(/^@/, ""), member: false };
+  const links: string[] = [];
+  let current = expression;
+  while (current !== null) {
+    const kind = current.kind();
+    if (kind === "identifier") {
+      return { name: current.text().replace(/^@/, ""), member: false, links: links.reverse() };
+    }
+    let name: string | null;
+    let inner: SgNode | null;
+    if (kind === "member_access_expression") {
+      name = plainName(safeField(current, "name"));
+      inner = safeField(current, "expression");
+    } else if (kind === "conditional_access_expression") {
+      // `value?.member`: the member is the binding after the condition.
+      const binding = current.children().find(
+        (child) => child.kind() === "member_binding_expression",
+      );
+      name = binding === undefined ? null : plainName(safeField(binding, "name"));
+      inner = safeField(current, "condition");
+    } else {
+      return null;
+    }
+    if (name === null || inner === null) return null;
+    if (inner.kind() === "this") return { name, member: true, links: links.reverse() };
+    links.push(name);
+    current = inner;
   }
-  if (kind !== "member_access_expression") return null;
-  const name = safeField(expression, "name");
-  if (safeField(expression, "expression")?.kind() !== "this" || name?.kind() !== "identifier") {
-    return null;
-  }
-  return { name: name.text().replace(/^@/, ""), member: true };
+  return null;
 }
 
 function invocationTarget(node: SgNode): InvocationTarget | null {
@@ -574,6 +630,19 @@ function collectConstraints(byKind: NodesByKind): TypedName[] {
 }
 
 /**
+ * Whether a tuple pattern stands after `var`, as in `var (first, second) = ...`
+ * and `foreach (var (key, value) in ...)`. The grammar reads an assignment to
+ * the result of a call, `Find(first, second) = value`, as a pattern too; that
+ * one declares nothing.
+ */
+function declaresWithVar(pattern: SgNode): boolean {
+  let holder = pattern.parent();
+  while (holder !== null && holder.kind() === TUPLE_PATTERN_KIND) holder = holder.parent();
+  if (holder?.kind() === "variable_declarator") holder = holder.parent();
+  return holder !== null && safeField(holder, "type")?.kind() === IMPLICIT_TYPE_KIND;
+}
+
+/**
  * Reads the type each name is declared with: fields, properties, parameters,
  * locals, loop variables, and names declared in patterns, `out` arguments, and
  * `catch` clauses. Only what one file says is used; a type declared in another
@@ -637,6 +706,15 @@ function collectTypedNames(byKind: NodesByKind): TypedName[] {
       add(declaration.range, variable.text().replace(/^@/, ""), declaredTypeName(safeField(declaration.node, "type")));
     }
   }
+  for (const kind of QUERY_NAME_KINDS) {
+    for (const clause of nodesOf(byKind, kind)) {
+      add(clause.range, plainName(clause.node.children().find((child) => child.isNamed())), null);
+    }
+  }
+  for (const pattern of nodesOf(byKind, TUPLE_PATTERN_KIND)) {
+    if (!declaresWithVar(pattern.node)) continue;
+    for (const child of pattern.node.children()) add(pattern.range, plainName(child), null);
+  }
   return names.sort((left, right) => left.start - right.start || right.end - left.end);
 }
 
@@ -678,15 +756,16 @@ function declaredTypesByScope(
 
 /**
  * The declared type of the value a call is made on, looked up from the
- * innermost scope around the call outward, or null when it is not declared in
- * this file or its type cannot be told.
+ * innermost scope around the call outward. Null when this file declares the
+ * name and its type cannot be told; undefined when this file does not declare
+ * the name, which may then be a member declared in another file, or a type.
  */
 function receiverType(
   receiver: Receiver,
   around: readonly ScopeRecord[],
   byScope: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
   constraints: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
-): string | null {
+): string | null | undefined {
   const chain = [...around].sort((left, right) => (innerThan(left, right) ? -1 : 1));
   let declared: string | null | undefined;
   for (const scope of chain) {
@@ -698,13 +777,44 @@ function receiverType(
     }
   }
   if (declared === undefined && !receiver.member) declared = byScope.get(FILE_SCOPE)?.get(receiver.name);
-  if (declared === undefined || declared === null) return null;
+  if (declared === undefined || declared === null) return declared;
   // A value of a generic parameter is called through the parameter's constraint.
   for (const scope of chain) {
     const constrained = constraints.get(scope)?.get(declared);
     if (constrained !== undefined) return constrained ?? declared;
   }
   return declared;
+}
+
+/** Stands for a receiver that this file declares without a type that can be told. */
+const UNTYPED_RECEIVER = "?";
+
+/**
+ * The qualifier of a call. A receiver whose declaration names its type is
+ * written as that type, so the call resolves like one written on the type
+ * itself, and the members after it are kept for the resolver to follow. A
+ * receiver that is declared here without such a type is written as `?` where
+ * the call would otherwise read as a path of names: it is neither a type nor
+ * a member declared in another file. Any other call stays as written.
+ */
+function callQualifier(
+  target: InvocationTarget,
+  around: readonly ScopeRecord[],
+  declaredTypes: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
+  constraints: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
+): string | null {
+  const receiver = target.receiver;
+  if (receiver === null) return target.qualifier;
+  const type = receiverType(receiver, around, declaredTypes, constraints);
+  if (type === undefined) return target.qualifier;
+  // `this.member` stays as written when members follow it or its type is not
+  // known: the resolver starts from the enclosing type, and where it cannot
+  // follow, the call is matched as it was before.
+  if (receiver.member && (type === null || receiver.links.length > 0)) return target.qualifier;
+  const path = [...receiver.links, target.name];
+  // `pointer->Run()` reads as no path; it is matched as it was before.
+  if (type === null && target.qualifier !== [receiver.name, ...path].join(".")) return target.qualifier;
+  return [type ?? UNTYPED_RECEIVER, ...path].join(".");
 }
 
 function collectReferences(byKind: NodesByKind): ReferenceCandidate[] {
@@ -812,18 +922,13 @@ function buildReferences(
     if (candidate.kind === "invocation") {
       const target = invocationTarget(candidate.node);
       if (target === null) continue;
-      // A call on a value whose declaration names its type is qualified with
-      // that type, so it resolves like a call written on the type itself.
-      const type = target.receiver === null
-        ? null
-        : receiverType(target.receiver, around, declaredTypes, constraints);
       references.push(referenceRecord(
         path,
         owner.id,
         candidate.range,
         "call",
         target.name,
-        type === null ? target.qualifier : `${type}.${target.name}`,
+        callQualifier(target, around, declaredTypes, constraints),
         argumentCountOf(candidate.node),
         ordinal(owner.id, "call", target.name),
       ));
