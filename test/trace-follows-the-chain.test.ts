@@ -311,7 +311,7 @@ describe("a followed chain in the CLI and over MCP", () => {
 
     expect(await runCli(["trace", "handleClick", root, "--direction", "both", "--follow"], io)).toBe(0);
     expect(lines[0]).toBe(`Trace "handleClick": ${CHAIN.length} symbols, 8 edges, levels followed: 4.`);
-    expect(lines).toContain(`${id("record", "writeRecord")} -call-> ${id("encode", "encodeRecord")}`);
+    expect(lines).toContain(`${id("record", "writeRecord")} -call-> ${id("encode", "encodeRecord")} · L3`);
 
     lines.length = 0;
     expect(await runCli(["trace", "wideRoot", root, "--direction", "outgoing", "--follow"], io)).toBe(0);

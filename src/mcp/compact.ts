@@ -1,6 +1,8 @@
 import type {
   FileSymbolsResult,
   StructuralSymbolSource,
+  TraceMentions,
+  TraceOwner,
   TraceResult,
 } from "../application/structural-query.js";
 import type {
@@ -152,15 +154,73 @@ export interface CompactTraceSymbol {
   partial?: true;
   /**
    * The listed symbols that reference this one, by the kind of reference,
-   * once each. A symbol is named by its qualified name, the end of its id; by
-   * its id where two listed symbols carry that name, and when it is a file.
+   * once each, as `<symbol>:<line>`: the line of the reference in the file of
+   * that symbol, and `:<line>,<line>` where it references this one on several
+   * lines. A symbol is named by its qualified name, the end of its id; by its
+   * id where two listed symbols carry that name, and when it is a file.
    */
   referencedBy?: Partial<Record<StructuralReferenceKind, string[]>>;
+  /**
+   * The fields, properties, and events that listed calls of this symbol are
+   * made through, as in `session.Player.Bag.Clear()`. The index reads those
+   * calls from the types the members are declared with.
+   */
+  through?: CompactSymbol[];
+  /** Further such members that are not listed. */
+  omittedThrough?: number;
   /** `lines` is given only when the text is not the whole symbol. */
   source?: { lines?: [number, number]; text: string; truncated?: true };
 }
 
 const spaces = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+// The lines of one symbol that are written behind its name in `referencedBy`.
+const REFERENCE_LINES = 4;
+
+/** `Session.Submit:12` and `Session.Submit:12,40`; past four lines, how many more there are. */
+function withLines(name: string, lines: readonly number[]): string {
+  const ordered = [...new Set(lines)].sort((left, right) => left - right);
+  const more = ordered.length - REFERENCE_LINES;
+  return `${name}:${ordered.slice(0, REFERENCE_LINES).join(",")}${more > 0 ? `+${more}` : ""}`;
+}
+
+/** Lines of text that name a symbol, as a trace lists them. */
+function compactMentions(mentions: TraceMentions) {
+  return {
+    pattern: mentions.pattern,
+    total: mentions.total,
+    groups: mentions.groups.map((group) => ({
+      symbol: group.symbolId,
+      // Given only when the symbol has more matching lines than listed.
+      ...(group.totalHits > group.hits.length ? { totalHits: group.totalHits } : {}),
+      hits: group.hits,
+    })),
+    ...(mentions.broader === undefined ? {} : { broader: mentions.broader }),
+    ...(mentions.narrower === undefined ? {} : { narrower: mentions.narrower }),
+  };
+}
+
+/**
+ * How the owner of a focus without callers is used. A member is named by its
+ * own name: `of` is the rest of its qualified name.
+ */
+function compactOwner(owner: TraceOwner) {
+  return {
+    of: owner.of,
+    ...(owner.mentions === null ? {} : { mentions: compactMentions(owner.mentions) }),
+    referenced: owner.referenced.map((use) => ({
+      member: use.member.name,
+      // Given only when more than the one listed reference leads to the member.
+      ...(use.total > 1 ? { references: use.total } : {}),
+      by: use.symbolId,
+      line: use.line,
+      ...(use.text === null ? {} : { text: use.text }),
+    })),
+    ...(owner.omittedReferenced > 0 ? { omittedReferenced: owner.omittedReferenced } : {}),
+    unreferenced: [...new Set(owner.unreferenced.map((member) => member.name))],
+    ...(owner.omittedUnreferenced > 0 ? { omittedUnreferenced: owner.omittedUnreferenced } : {}),
+  };
+}
 
 /**
  * A trace that says each symbol once: the focus first, then level by level in
@@ -182,17 +242,25 @@ export function compactTrace(result: TraceResult) {
       ? symbol.qualifiedName
       : id;
   };
-  const references = new Map<string, Partial<Record<StructuralReferenceKind, string[]>>>();
-  const seen = new Set<string>();
+  // Two call sites in one symbol are one entry with both lines: a reader of
+  // the graph follows the symbol, and one who cites the call needs the line.
+  const references = new Map<string, Partial<Record<StructuralReferenceKind, Map<string, number[]>>>>();
   for (const edge of trace.edges) {
-    // Two call sites in one symbol are the same fact for a reader of the graph.
-    const pair = `${edge.kind}\n${edge.to}\n${edge.from}`;
-    if (seen.has(pair)) continue;
-    seen.add(pair);
     const kinds = references.get(edge.to) ?? {};
-    (kinds[edge.kind] ??= []).push(named(edge.from));
+    const from = (kinds[edge.kind] ??= new Map<string, number[]>());
+    from.set(edge.from, [...(from.get(edge.from) ?? []), edge.line]);
     references.set(edge.to, kinds);
   }
+  const referencedBy = (id: string): CompactTraceSymbol["referencedBy"] => {
+    const kinds = references.get(id);
+    if (kinds === undefined) return undefined;
+    const output: Partial<Record<StructuralReferenceKind, string[]>> = {};
+    for (const [kind, from] of Object.entries(kinds) as Array<[StructuralReferenceKind, Map<string, number[]>]>) {
+      output[kind] = [...from].map(([symbol, lines]) => withLines(named(symbol), lines));
+    }
+    return output;
+  };
+  const through = new Map(result.through.map((path) => [path.symbolId, path]));
   const sources = new Map(result.sourceContexts.map((source) => [source.symbolId, source.context]));
   const focus = new Set(trace.focus.map((symbol) => symbol.id));
   const symbols = traceReadingOrder(trace).map(({ symbol }): CompactTraceSymbol => {
@@ -202,14 +270,19 @@ export function compactTrace(result: TraceResult) {
     // A source that starts at the declaration and holds all of it says the
     // signature already.
     const shown = fromDeclaration && spaces(context.text).includes(spaces(symbol.signature));
-    const referencedBy = references.get(symbol.id);
+    const callers = referencedBy(symbol.id);
+    const path = through.get(symbol.id);
     return {
       id: symbol.id,
       lines: lines(symbol),
       ...(focus.has(symbol.id) ? { focus: true as const } : {}),
       ...(shown ? {} : signature(symbol)),
       ...(symbol.partial ? { partial: true as const } : {}),
-      ...(referencedBy === undefined ? {} : { referencedBy }),
+      ...(callers === undefined ? {} : { referencedBy: callers }),
+      ...(path === undefined || path.members.length === 0
+        ? {}
+        : { through: path.members.map(compactSymbol) }),
+      ...(path === undefined || path.omitted === 0 ? {} : { omittedThrough: path.omitted }),
       ...(context === undefined
         ? {}
         : {
@@ -241,21 +314,11 @@ export function compactTrace(result: TraceResult) {
       ...(omittedMembers > 0 ? { omittedMembers } : {}),
       // Lines of text that name a focus without resolved callers; they are
       // not edges. Absent when no search ran.
-      ...(mentions === null
-        ? {}
-        : {
-          mentions: {
-            pattern: mentions.pattern,
-            total: mentions.total,
-            groups: mentions.groups.map((group) => ({
-              symbol: group.symbolId,
-              // Given only when the symbol has more matching lines than listed.
-              ...(group.totalHits > group.hits.length ? { totalHits: group.totalHits } : {}),
-              hits: group.hits,
-            })),
-            ...(mentions.broader === undefined ? {} : { broader: mentions.broader }),
-          },
-        }),
+      ...(mentions === null ? {} : { mentions: compactMentions(mentions) }),
+      // How the class or table that declares a function or method without
+      // resolved callers is used: the lines that name it, which of its other
+      // methods are referenced and where, and which are not.
+      ...(result.owner === null ? {} : { owner: compactOwner(result.owner) }),
       suggestions: trace.suggestions.map((suggestion) => ({
         ...compactSymbol(suggestion.symbol),
         score: suggestion.score,

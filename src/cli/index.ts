@@ -412,7 +412,21 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
               for (const hit of group.hits) io.out(`  ${also}${group.symbolId} L${hit.line}: ${hit.text}`);
             }
           }
-          for (const edge of result.trace.edges) io.out(`${edge.from} -${edge.kind}-> ${edge.to}`);
+          for (const edge of result.trace.edges) {
+            io.out(`${edge.from} -${edge.kind}-> ${edge.to} · L${edge.line}`);
+          }
+          for (const path of result.through) {
+            io.out(
+              `Calls of ${path.symbolId} are made through` +
+                `${path.omitted > 0 ? ` (${path.omitted} more not listed)` : ""}:`,
+            );
+            for (const member of path.members) {
+              io.out(
+                `  ${member.kind} ${member.qualifiedName} · ` +
+                  `${member.path}:L${member.span.startLine} · ${member.signature}`,
+              );
+            }
+          }
           if (!result.trace.found) {
             for (const suggestion of result.trace.suggestions) {
               io.out(`  Did you mean ${suggestion.symbol.qualifiedName}?`);
@@ -443,6 +457,37 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             for (const group of mentions.groups) {
               for (const hit of group.hits) io.out(`  ${group.path}:L${hit.line} · ${hit.text}`);
             }
+            if (mentions.narrower !== undefined) {
+              io.out(`No line matches ${mentions.narrower.pattern}.`);
+            }
+          }
+          if (result.owner !== null) {
+            const { owner } = result;
+            if (owner.mentions !== null) {
+              const named = owner.mentions.groups.reduce((total, group) => total + group.hits.length, 0);
+              io.out(
+                `Lines that name ${owner.of}: ${owner.mentions.total}` +
+                  `${named < owner.mentions.total ? ` (${named} listed)` : ""}.`,
+              );
+              for (const group of owner.mentions.groups) {
+                for (const hit of group.hits) io.out(`  ${group.path}:L${hit.line} · ${hit.text}`);
+              }
+            }
+            const others = owner.referenced.length + owner.omittedReferenced;
+            const unused = owner.unreferenced.length + owner.omittedUnreferenced;
+            io.out(
+              `Other functions and methods of ${owner.of}: ${others} with a resolved reference` +
+                `${owner.omittedReferenced > 0 ? ` (${owner.omittedReferenced} not listed)` : ""}, ` +
+                `${unused} without` +
+                `${owner.omittedUnreferenced > 0 ? ` (${owner.omittedUnreferenced} not listed)` : ""}.`,
+            );
+            for (const use of owner.referenced) {
+              io.out(
+                `  ${use.member.name} · ${use.total} · ${use.path}:L${use.line}` +
+                  `${use.text === null ? "" : ` · ${use.text}`}`,
+              );
+            }
+            for (const member of owner.unreferenced) io.out(`  ${member.name} · 0`);
           }
           for (const source of result.sourceContexts) io.out(source.context.text);
         }

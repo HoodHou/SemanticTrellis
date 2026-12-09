@@ -168,12 +168,21 @@ follows the chain with `--follow` and the library with an option. The MCP
 tool takes the depth it is given and no more: in an agent test a followed
 chain saved no request and made every answer larger. See ADR 0039.
 
+A trace says what its edges rest on. Each reference carries its line. A
+symbol that a C# call reaches through members lists those members: the walk
+that resolved the call is made again at query time, and nothing about it is
+stored.
+
 A trace also answers where the graph has no edge to follow. A focus that is a
 class or a table lists its members, unless the returned source already shows
 them. A focus whose callers were asked for and that no resolved reference
 leads to lists the lines of text that name it, outside its own declarations.
 Those lines come from a search of the indexed source at query time; they are
-not edges and are not stored.
+not edges and are not stored. A function or method whose name is on too many
+lines for that is searched behind its class and behind the members that hold
+a value of that class. When no line writes it so, the trace says which search
+found none and how the class is used: the lines that name it, which of its
+other methods are referenced and where, and which are not. See ADR 0044.
 
 A trace whose query names no symbol can start from a text. The query is
 searched in the indexed source at query time, and the trace starts from the

@@ -129,8 +129,20 @@ export interface StructuralIndexReader {
     limit: number,
   ): SymbolMembers;
 
+  /**
+   * The fields, properties, and events that are declared with the type: those
+   * whose value type is the name, or ends with a dot and the name. At most
+   * `limit` of them, with the count of all.
+   */
+  symbolsOfValueType(name: string, limit: number): SymbolMembers;
+
   edgesFrom(symbolIds: readonly string[]): StructuralEdge[];
   edgesTo(symbolIds: readonly string[]): StructuralEdge[];
+  /**
+   * The reference each edge was made from, by the id of the edge. An edge
+   * whose reference the index does not hold is left out.
+   */
+  referencesOfEdges(edges: readonly StructuralEdge[]): Map<string, StructuralReference>;
   /** Incoming edge counts; ids without incoming edges are absent. */
   inDegrees(symbolIds: readonly string[]): Map<string, number>;
 

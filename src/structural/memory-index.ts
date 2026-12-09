@@ -4,6 +4,7 @@ import {
   type FileContribution,
   type StructuralEdge,
   type StructuralIndex,
+  type StructuralReference,
   type StructuralSymbol,
   type StructuralSymbolKind,
 } from "../domain/structural.js";
@@ -257,6 +258,34 @@ class MemoryIndexReader implements StructuralIndexReader {
       ],
       total: members.length,
     };
+  }
+
+  symbolsOfValueType(name: string, limit: number): SymbolMembers {
+    const end = `.${name}`;
+    const found = this.symbols().filter((symbol) =>
+      symbol.valueType !== undefined &&
+      (symbol.valueType === name || symbol.valueType.endsWith(end)));
+    return { symbols: found.slice(0, Math.max(0, Math.floor(limit))), total: found.length };
+  }
+
+  referencesOfEdges(edges: readonly StructuralEdge[]): Map<string, StructuralReference> {
+    const found = new Map<string, StructuralReference>();
+    const byId = this.byId();
+    const references = new Map<string, Map<string, StructuralReference>>();
+    for (const edge of edges) {
+      const path = byId.get(edge.from)?.path;
+      if (path === undefined) continue;
+      let ofFile = references.get(path);
+      if (ofFile === undefined) {
+        ofFile = new Map(
+          (this.index.contributions[path]?.references ?? []).map((reference) => [reference.id, reference]),
+        );
+        references.set(path, ofFile);
+      }
+      const reference = ofFile.get(edge.referenceId);
+      if (reference !== undefined) found.set(edge.id, reference);
+    }
+    return found;
   }
 
   private edgesOf(

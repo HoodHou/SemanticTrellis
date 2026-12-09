@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.15.0 - 2026-12-09
+
+### Added
+
+- A trace says the line of each reference. Over MCP, `referencedBy` names a
+  symbol as `<symbol>:<line>`, with every line where one symbol references
+  another, up to four. The CLI prints the line behind each edge. See ADR 0044.
+- A trace lists the members a C# call is made through. A method that is
+  called as `session.Player.Bag.Clear()` lists `Player` and `Bag` in `through`,
+  each with its file, its line, and its declaration: the edge is read from the
+  types they are declared with. The walk is made again at query time, and
+  nothing is stored.
+- A function or method without resolved callers whose name is too common to
+  search for answers with its `owner`, the class or table that declares it:
+  the lines that name the owner, which of its other methods are referenced,
+  each with one place, line, and text, and which are not.
+- The library result of a trace has `through` and `owner`.
+
+### Changed
+
+- The lines that name a method without callers are also searched behind the
+  fields, properties, and events that hold a value of its type, as in
+  `recorder?.State`, not only behind the class. When no line writes the
+  method so, `narrower` gives the search that found none.
+- A reader of the structural index can list the members declared with a type
+  and the references that edges were made from. The schema is unchanged, and
+  no index is rebuilt.
+- The description of the trace tool is 75 characters longer. The tool list is
+  74,382 characters in full mode and 4,545 in query mode.
+
+### Notes
+
+- An agent test in a private repository asks whether two methods still have a
+  caller, and for the proof where one has none. The sessions that trace first
+  made 5, 4, and 4 requests, where they had made 7 each, and spent 101,744
+  tokens a session, where they had spent 172,743. Their answers are the same.
+  After the traces they made 8 searches and reads, where they had made 21.
+- The three other questions of that test did not need the new fields. One
+  made 5, 5, and 4 requests, where it had made 5, 5, and 6 two releases
+  back, and searched once for the text of a call that a trace had listed,
+  where it had searched 9 times. The other two made as many requests as
+  before, and their tokens moved by less than two runs of one build differ.
+- A trace of a method without callers and with a common name takes longer
+  and returns more. In that repository, the median of 60 such C# methods went
+  from 141 ms to 186 ms and their answer from 2,109 to 2,579 characters; of
+  60 such Lua functions, from 212 ms to 311 ms and from 1,162 to 1,921
+  characters. A trace with callers takes as long as it did.
+
 ## 0.14.0 - 2026-12-09
 
 ### Added

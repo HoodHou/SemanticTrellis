@@ -369,7 +369,7 @@ describe("MCP and CLI output for a query that names no symbol", () => {
     );
     expect(lines).toContain("  method Proxy.Send_4711 · lua/net/Proxy.lua:L11");
     expect(lines.some((line) => line.startsWith("  also lua/misc/Notes.lua#method:Notes.Step"))).toBe(true);
-    expect(lines).toContain(`${RECV} -invoke-> ${RESUME}`);
+    expect(lines).toContain(`${RECV} -invoke-> ${RESUME} · L9`);
 
     lines.length = 0;
     expect(await runCli(["trace", "common remark", root], io)).toBe(0);

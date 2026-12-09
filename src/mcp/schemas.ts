@@ -255,10 +255,14 @@ const sourceSnippetSchema = z.object({
  */
 export const compactTraceSymbolSchema = compactSymbolSchema.extend({
   focus: z.literal(true).optional(),
+  // Each as `<symbol>:<line>`, the line of the reference in that symbol.
   referencedBy: z.partialRecord(
     z.enum(STRUCTURAL_REFERENCE_KINDS),
     z.array(z.string()),
   ).optional(),
+  // The members that listed calls of the symbol are made through.
+  through: z.array(compactSymbolSchema).optional(),
+  omittedThrough: z.number().int().positive().optional(),
   // `lines` is given only when the text is not the whole symbol.
   source: sourceSnippetSchema.partial({ lines: true }).optional(),
 });
@@ -327,6 +331,27 @@ export const fileSymbolsOutputSchema = z.object({
   refreshed: compactRefreshSchema.optional(),
 });
 
+const searchedPatternSchema = z.object({
+  pattern: z.string(),
+  total: z.number().int().nonnegative(),
+});
+
+/** Lines of text that name a symbol; they are not edges. */
+const traceMentionsSchema = searchedPatternSchema.extend({
+  groups: z.array(z.object({
+    symbol: z.string(),
+    totalHits: z.number().int().positive().optional(),
+    hits: z.array(z.object({
+      line: z.number().int().positive(),
+      text: z.string(),
+    })),
+  })),
+  // The name alone, when `pattern` asks for it behind its class or holder.
+  broader: searchedPatternSchema.optional(),
+  // The search behind its class or holder, when that found no line.
+  narrower: searchedPatternSchema.optional(),
+});
+
 export const structuralTraceOutputSchema = z.object({
   trace: z.object({
     query: z.string(),
@@ -346,21 +371,22 @@ export const structuralTraceOutputSchema = z.object({
     omittedMembers: z.number().int().positive().optional(),
     // Given when the callers were asked for and no resolved reference leads
     // to the focus: the lines of text that name it.
-    mentions: z.object({
-      pattern: z.string(),
-      total: z.number().int().nonnegative(),
-      groups: z.array(z.object({
-        symbol: z.string(),
-        totalHits: z.number().int().positive().optional(),
-        hits: z.array(z.object({
-          line: z.number().int().positive(),
-          text: z.string(),
-        })),
+    mentions: traceMentionsSchema.optional(),
+    // Given for a function or method without resolved callers: how the class
+    // or table that declares it is used.
+    owner: z.object({
+      of: z.string(),
+      mentions: traceMentionsSchema.optional(),
+      referenced: z.array(z.object({
+        member: z.string(),
+        references: z.number().int().positive().optional(),
+        by: z.string(),
+        line: z.number().int().positive(),
+        text: z.string().optional(),
       })),
-      broader: z.object({
-        pattern: z.string(),
-        total: z.number().int().nonnegative(),
-      }).optional(),
+      omittedReferenced: z.number().int().positive().optional(),
+      unreferenced: z.array(z.string()),
+      omittedUnreferenced: z.number().int().positive().optional(),
     }).optional(),
     suggestions: z.array(compactSymbolSchema.extend({ score: z.number() })),
   }),

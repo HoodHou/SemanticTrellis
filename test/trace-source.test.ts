@@ -261,9 +261,10 @@ describe("MCP trace", () => {
     // references a symbol is named by the end of its id.
     const names = new Set(result.trace.symbols.map((symbol) => symbol.id.replace(/^.*#[a-z]+:/, "")));
     const callers = result.trace.symbols[0]?.referencedBy?.call ?? [];
-    expect(callers).toContain("longCaller");
-    expect(callers.every((name) => names.has(name))).toBe(true);
-    expect(result.trace.symbols.find((symbol) => symbol.id === LEAF)?.referencedBy).toEqual({ call: ["target"] });
+    // Each with the line of its call, which an answer cites.
+    expect(callers).toContain(`longCaller:${CALL_LINE}`);
+    expect(callers.every((name) => names.has(name.slice(0, name.lastIndexOf(":"))))).toBe(true);
+    expect(result.trace.symbols.find((symbol) => symbol.id === LEAF)?.referencedBy).toEqual({ call: ["target:4"] });
     const text = JSON.stringify(result);
     for (const symbol of result.trace.symbols) {
       if (symbol.id.endsWith("#file")) continue;
@@ -281,7 +282,7 @@ describe("MCP trace", () => {
     expect(complete.trace.symbols.some((symbol) => symbol.source !== undefined)).toBe(false);
     expect(complete.trace.symbols[0]).toMatchObject({ id: TARGET, signature: expect.stringContaining("target") });
     // A script calls the focus at module level; a file is named by its id.
-    expect(complete.trace.symbols[0]?.referencedBy?.call).toContain("src/script.ts#file");
+    expect(complete.trace.symbols[0]?.referencedBy?.call).toContain(`src/script.ts#file:${SCRIPT_CALL_LINE}`);
   });
 
   it("says in both modes which question trace answers", async () => {
