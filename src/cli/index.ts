@@ -20,6 +20,7 @@ import {
   traceProjectStructure,
 } from "../application/index.js";
 import type { AuditIssue } from "../domain/model.js";
+import { traceDirectionOf } from "../domain/structural.js";
 import { VERSION } from "../version.js";
 
 const HELP = `SemanticTrellis ${VERSION}
@@ -35,7 +36,7 @@ Usage:
   strellis audit [repository]
   strellis status [repository]
   strellis structure [repository] [--json]
-  strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--json]
+  strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--max-hit-characters N] [--json]
   strellis symbols <file> [repository] [--include-body] [--json]
   strellis trace <symbol or text> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--json]
   strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--json]
@@ -269,7 +270,15 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
       case "grep": {
         const parsed = parseArguments(
           rest,
-          new Set(["--in", "--kinds", "--limit", "--context-lines", "--max-source-characters", "--max-hits-per-group"]),
+          new Set([
+            "--in",
+            "--kinds",
+            "--limit",
+            "--context-lines",
+            "--max-source-characters",
+            "--max-hits-per-group",
+            "--max-hit-characters",
+          ]),
         );
         const pattern = parsed.positionals[0];
         if (pattern === undefined) throw new Error("grep requires a pattern.");
@@ -301,6 +310,11 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             50,
             "--max-hits-per-group",
           ),
+          maxHitCharacters: positiveInteger(
+            parsed.options.get("--max-hit-characters"),
+            40_000,
+            "--max-hit-characters",
+          ),
         });
         if (parsed.flags.has("--json")) {
           io.out(JSON.stringify(result, null, 2));
@@ -315,7 +329,8 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
                 `${group.inDegree} incoming edges`,
             );
             for (const hit of group.hits) {
-              io.out(`  L${hit.line}:C${hit.column} ${hit.text}`);
+              // A line that was cut is shown between ellipses.
+              io.out(`  L${hit.line}:C${hit.column} ${hit.truncated === true ? `…${hit.text}…` : hit.text}`);
               if (hit.context !== undefined) io.out(hit.context.text);
             }
             if (group.sourceContext !== undefined) io.out(group.sourceContext.text);
@@ -361,16 +376,14 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         );
         const query = parsed.positionals[0];
         if (query === undefined) throw new Error("trace requires a symbol ID, a name, or a text.");
-        const direction = parsed.options.get("--direction") ?? "incoming";
-        if (!new Set(["incoming", "outgoing", "both"]).has(direction)) {
-          throw new Error("--direction must be incoming, outgoing, or both.");
-        }
+        const direction = traceDirectionOf(parsed.options.get("--direction") ?? "incoming");
+        if (direction === null) throw new Error("--direction must be incoming, outgoing, or both.");
         // Past the depth, the chain as far as it goes.
         const follow = parsed.flags.has("--follow");
         const result = await traceProjectStructure(
           rootFrom(parsed.positionals[1]),
           query,
-          direction as "incoming" | "outgoing" | "both",
+          direction,
           positiveInteger(parsed.options.get("--depth"), 1, "--depth"),
           parsed.flags.has("--refresh"),
           {

@@ -53,6 +53,13 @@ export function parseStdioArguments(
   };
 }
 
+/**
+ * How long after a call the tree is still checked beside the calls. An agent
+ * thinks for up to a minute between two calls of one task; after that the
+ * server leaves the tree alone until it is asked again.
+ */
+const KEEP_CHECKED_MS = 60_000;
+
 export function serveSemanticTrellisStdio(
   repositoryRoot: string,
   options: McpServerOptions = {},
@@ -60,8 +67,12 @@ export function serveSemanticTrellisStdio(
   const root = resolve(repositoryRoot);
   // The server lives long and reads often: without Git it lets a watch of the
   // tree say that nothing changed instead of checking every indexed file for
-  // each read (ADR 0033). SEMANTIC_TRELLIS_WATCH=0 turns that off.
-  if (process.env.SEMANTIC_TRELLIS_WATCH !== "0") watchStructuralChanges(root);
+  // each read (ADR 0033). The check that the watch rests on is made when the
+  // server starts and beside the calls while they keep coming, so that a call
+  // seldom waits for it (ADR 0048). SEMANTIC_TRELLIS_WATCH=0 turns both off.
+  if (process.env.SEMANTIC_TRELLIS_WATCH !== "0") {
+    watchStructuralChanges(root, { keepCheckedMs: KEEP_CHECKED_MS });
+  }
   const handle = serveStdio(() => createSemanticTrellisMcpServer(root, options));
   const suffix = options.mode === "query" ? " in query mode" : "";
   console.error(`[semantic-trellis] MCP server ready for ${root}${suffix}`);

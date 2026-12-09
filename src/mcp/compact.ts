@@ -357,6 +357,8 @@ export function compactGrep(result: StructuralGrepResult) {
       hits: group.hits.map((hit) => ({
         line: hit.line,
         text: hit.text,
+        // The line is longer; `text` is the part around the match.
+        ...(hit.truncated === true ? { truncated: true as const } : {}),
         ...(hit.context === undefined
           ? {}
           : {

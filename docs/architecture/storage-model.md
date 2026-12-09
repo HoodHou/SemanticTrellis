@@ -66,6 +66,11 @@ symbol; there is no separate edge table. Indexes on symbol name, qualified
 name, reference owner, reference target, and reference target name replace
 the lookup maps that earlier versions kept in memory.
 
+A reference that several copies of one declaration answer, declarations of
+the same kind, qualified name, and file name in different directories,
+resolves to the copy whose path shares the most directories with the file of
+the reference; copies that are equally near leave it without a target.
+
 A call such as `session.Player.Bag.Clear()` is made through `Player` and
 `Bag`, and it resolves by the types those members are declared with. A file
 is resolved again, without being parsed, when a declaration changes whose
@@ -76,7 +81,9 @@ Two full-text tables answer searches without reading every row. One holds a
 trigram index over each symbol's search text and path, so a search text of
 three characters or more finds its symbols directly. The other holds, per file,
 the two-character Chinese, Japanese, and Korean terms of the source text, so a
-question in such a script reads only the files that contain one of its terms.
+question in such a script reads only the files that contain one of its terms,
+and the words of that text that a name can be, so a search for a whole name
+reads only the files that hold it.
 Neither table stores text. A SQLite build without the full-text module creates
 neither; search then reads every symbol row and every file, with the same
 results.
@@ -93,7 +100,10 @@ revision matches the index skips the repository scan. A read compares the
 size and modification time of every indexed file and a stamp of the source
 tree. The stamp digests, for every directory a source scan would enter, the
 names of its subdirectories and indexable files and the size and modification
-time of its `.gitignore`. With Git the stamp is kept in memory: repeated reads
+time of its `.gitignore`. Without Git the scan follows the `.ignore` and
+`.rgignore` files of the tree: what they ignore is neither indexed nor
+stamped, and the files themselves are stamped like a `.gitignore`. With Git
+the stamp is kept in memory: repeated reads
 in one process skip Git status while it is unchanged, and a tree of more than
 768 directories is not stamped, so every read of it asks Git. Without Git the
 scan stores the stamp in the header and a read walks the tree to compare,
@@ -102,10 +112,12 @@ directories for ten times as long as that walk took, and repeats it sooner
 when a directory that holds source changed. A missing or different extractor
 fingerprint forces one rebuild.
 
-The current structural cache schema is version 12, stored in the database's
+The current structural cache schema is version 13, stored in the database's
 `user_version`. A database of another version is emptied and rebuilt, and a
-file that is not a database is replaced. Version 12 adds the declared type of
-a member and the table of the names that calls are made through; version 11
+file that is not a database is replaced. Version 13 adds the words of each
+file to the table of source terms and an index on the declared type of a
+member; version 12 added that declared type
+and the table of the names that calls are made through; version 11
 added the two full-text tables; version 10 moved the index into SQLite. The
 tree stamp is an optional header row: an index stored without it is scanned
 once to record it. Version 8 adds heading, table, and

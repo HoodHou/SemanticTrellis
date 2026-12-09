@@ -1,4 +1,4 @@
-export const STRUCTURAL_SCHEMA_VERSION = 12 as const;
+export const STRUCTURAL_SCHEMA_VERSION = 13 as const;
 
 export const STRUCTURAL_SYMBOL_KINDS = [
   "file",
@@ -221,6 +221,26 @@ export interface StructuralBuildResult {
 
 export type TraceDirection = "incoming" | "outgoing" | "both";
 
+const DIRECTION_WORDS: ReadonlyMap<string, TraceDirection> = new Map<string, TraceDirection>([
+  ...["incoming", "in", "inbound", "callers", "caller", "up", "upward", "upstream", "dependents"]
+    .map((word): [string, TraceDirection] => [word, "incoming"]),
+  ...["outgoing", "out", "outbound", "callees", "callee", "down", "downward", "downstream", "dependencies"]
+    .map((word): [string, TraceDirection] => [word, "outgoing"]),
+  ...["both", "all", "either", "bidirectional"]
+    .map((word): [string, TraceDirection] => [word, "both"]),
+]);
+
+/**
+ * The direction a word means, or null for a word that names none.
+ *
+ * Each direction has one name, and a caller that does not look it up writes
+ * `out` or `callees` for `outgoing` as readily. Such a word leaves no doubt
+ * about what is asked, and refusing it costs the caller a round.
+ */
+export function traceDirectionOf(word: string): TraceDirection | null {
+  return DIRECTION_WORDS.get(word.trim().toLowerCase()) ?? null;
+}
+
 export interface StructuralTrace {
   query: string;
   direction: TraceDirection;
@@ -249,7 +269,13 @@ export interface StructuralGrepHit {
   line: number;
   column: number;
   matchLength: number;
+  /**
+   * The line without the space around it. Of a line longer than a hit
+   * carries, the part around the match.
+   */
   text: string;
+  /** Set when `text` is a part of the line. */
+  truncated?: true | undefined;
   context?: SourceContext | undefined;
 }
 

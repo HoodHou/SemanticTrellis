@@ -142,7 +142,8 @@ interface WalkedFiles {
  * and stamps the directories it reads on the way.
  *
  * Several directories are listed at once, so the result has no defined order.
- * Symbolic links are not followed and excluded directories are not entered.
+ * Symbolic links are not followed, excluded directories are not entered, and
+ * what an `.ignore` or `.rgignore` of the tree ignores is left out.
  * The stamp describes exactly the listings the files were taken from.
  */
 async function walkWantedFiles(root: string, policy: ScanPolicy): Promise<WalkedFiles> {
@@ -150,6 +151,8 @@ async function walkWantedFiles(root: string, policy: ScanPolicy): Promise<Walked
   const tree = await walkSourceTree(root, {
     excludeDirectories: policy.excludedDirectories,
     indexable: policy.stamped,
+    // Git does not name the files of this tree; its ignore files say what to skip.
+    ignoreFiles: true,
     onFile: ({ absolutePath, relativePath, entry }) => {
       if (entry.isSymbolicLink()) return;
       // An excluded name is skipped as a directory and as a file, as Git paths are.

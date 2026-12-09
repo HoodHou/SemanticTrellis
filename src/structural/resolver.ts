@@ -159,6 +159,62 @@ interface Selection {
   ambiguous: boolean;
 }
 
+/** The directories that two repository-relative paths share from the root. */
+function sharedDirectories(left: string, right: string): number {
+  let shared = 0;
+  let from = 0;
+  for (;;) {
+    const end = left.indexOf("/", from);
+    if (end < 0 || right.indexOf("/", from) !== end) return shared;
+    if (left.slice(from, end) !== right.slice(from, end)) return shared;
+    shared += 1;
+    from = end + 1;
+  }
+}
+
+/**
+ * The declarations without the copies that lie farther from the reference.
+ *
+ * A tree may hold some of its source twice: a vendored copy, an external of
+ * the same directory, a second project that mirrors the first. A copy has the
+ * kind, the qualified name, and the file name of its original, which no two
+ * parts of a partial type and no two unrelated declarations share. Code is
+ * built against the copy that lies with it, so of several copies the one
+ * whose path shares the most directories with the file of the reference is
+ * the one that is meant. Copies that are equally near all stay, and the
+ * reference is then as ambiguous as it was.
+ */
+function withoutFartherCopies(
+  reference: StructuralReference,
+  symbols: StructuralSymbol[],
+): StructuralSymbol[] {
+  if (symbols.length < 2) return symbols;
+  const copies = new Map<string, StructuralSymbol[]>();
+  for (const symbol of symbols) {
+    const file = symbol.path.slice(symbol.path.lastIndexOf("/") + 1);
+    const key = `${symbol.kind}\n${symbol.qualifiedName}\n${file}`;
+    const group = copies.get(key);
+    if (group === undefined) copies.set(key, [symbol]);
+    else group.push(symbol);
+  }
+  if (copies.size === symbols.length) return symbols;
+  const kept: StructuralSymbol[] = [];
+  for (const group of copies.values()) {
+    // Where the copies of this declaration start among the kept ones.
+    const first = kept.length;
+    let nearest = -1;
+    for (const symbol of group) {
+      const shared = sharedDirectories(reference.path, symbol.path);
+      if (shared > nearest) {
+        nearest = shared;
+        kept.length = first;
+      }
+      if (shared === nearest) kept.push(symbol);
+    }
+  }
+  return kept;
+}
+
 function selectUnique(
   reference: StructuralReference,
   values: readonly StructuralSymbol[],
@@ -178,7 +234,7 @@ function selectUnique(
   // A declaration that takes exactly these arguments is chosen before one
   // that would have some of its parameters left out.
   const exact = pool.filter((symbol) => acceptsArguments(reference, symbol));
-  const allowed = exact.length > 0 ? exact : pool;
+  const allowed = withoutFartherCopies(reference, exact.length > 0 ? exact : pool);
   if (allowed.length > 1 && allowed.every((symbol) => symbol.partial)) {
     const identities = new Set(
       allowed.map((symbol) => `${symbol.kind}:${symbol.qualifiedName}`),
@@ -591,11 +647,18 @@ function resolveReference(
       reference,
       qualifiedCandidates.filter((symbol) => symbol.path === reference.path),
     );
-    const exact = selectUnique(reference, qualifiedCandidates);
-    const suffix = localExact.target === null && exact.target === null
+    // A bare name means a declaration in a scope around the reference before
+    // one of that name outside every namespace, as the languages read it.
+    const inScope = localExact.target === null && qualifier === reference.targetName
+      ? scopedTarget(reference, lookup).target
+      : null;
+    const exact = inScope === null
+      ? selectUnique(reference, qualifiedCandidates)
+      : { target: null, ambiguous: false };
+    const suffix = localExact.target === null && inScope === null && exact.target === null
       ? selectUnique(reference, lookup.symbolsByQualifiedSuffix(qualifier))
       : { target: null, ambiguous: false };
-    target = localExact.target ?? exact.target ?? suffix.target;
+    target = localExact.target ?? inScope ?? exact.target ?? suffix.target;
     ambiguous ||= localExact.ambiguous || exact.ambiguous || suffix.ambiguous;
   }
   // No declaration has the name the call is written with: the names before

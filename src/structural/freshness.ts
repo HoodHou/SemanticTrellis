@@ -13,7 +13,7 @@ export const EXTRACTOR_FINGERPRINT = [
  * Advances whenever the same references may resolve to other targets than
  * before. An index resolved by an earlier value resolves every file again.
  */
-export const RESOLVER_VERSION = 3;
+export const RESOLVER_VERSION = 4;
 
 /** What an index was extracted and resolved with; an index that stores another value is refreshed. */
 export const INDEX_FINGERPRINT = `${EXTRACTOR_FINGERPRINT}\nresolver:${RESOLVER_VERSION}`;

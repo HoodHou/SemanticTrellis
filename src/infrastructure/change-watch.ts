@@ -1,6 +1,7 @@
 import { readdirSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { ignoredBy, ignoredWithAncestors, type IgnoreScope } from "../domain/ignore-rules.js";
 
 /**
  * When the operating system last reported a change that may matter to an
@@ -32,12 +33,19 @@ export interface ChangeWatchOptions {
   excludeDirectories: Iterable<string>;
   /** Whether a change to the content of a file with this name matters. */
   indexable: (name: string) => boolean;
+  /**
+   * The rules of the ignore files in the root, when a scan of the tree
+   * follows them. Nothing below a directory they ignore matters.
+   */
+  ignoreRules?: IgnoreScope | null | undefined;
 }
 
 export type ChangeWatchFactory = (root: string, options: ChangeWatchOptions) => ChangeWatch | null;
 
 // The index lives inside the tree it describes; writing it must not count.
 const ALWAYS_EXCLUDED = [".semantic-trellis", ".git"];
+// New content of one of these changes which files a scan finds.
+const RULE_FILES = new Set([".gitignore", ".ignore", ".rgignore"]);
 
 export type ChangeKind = "none" | "content" | "shape";
 
@@ -47,19 +55,23 @@ export type ChangeKind = "none" | "content" | "shape";
  *
  * - An event without a name means the watch lost events; anything may have
  *   changed, the set of files included.
- * - Nothing below an excluded directory matters.
+ * - Nothing below an excluded directory matters, and nothing that the given
+ *   ignore rules ignore: a directory above the path, or the path itself
+ *   whatever kind of entry it is.
  * - `rename` is how a created, removed, or renamed entry is reported. It may
  *   be a directory that carries source files with it, and a moved directory
  *   is reported without its files, so every such event may change the set of
  *   files.
  * - `change` is new content. It matters for a file that can be indexed, and
- *   for a `.gitignore`, which is part of the stamp of the tree.
+ *   for a `.gitignore`, an `.ignore`, or an `.rgignore`, which are part of
+ *   the stamp of the tree.
  */
 export function classifyChange(
   eventType: string,
   name: string | null,
   excluded: ReadonlySet<string>,
   indexable: (name: string) => boolean,
+  ignoreRules: IgnoreScope | null = null,
 ): ChangeKind {
   if (name === null || name === "") return "shape";
   const path = name.replace(/\\/g, "/");
@@ -67,8 +79,9 @@ export function classifyChange(
   for (const segment of segments) {
     if (excluded.has(segment.toLowerCase())) return "none";
   }
+  if (ignoredWithAncestors(ignoreRules, path)) return "none";
   if (eventType === "rename") return "shape";
-  if (segments[segments.length - 1] === ".gitignore") return "shape";
+  if (RULE_FILES.has(segments[segments.length - 1] ?? "")) return "shape";
   return indexable(path) ? "content" : "none";
 }
 
@@ -88,10 +101,12 @@ export function supportsChangeWatch(platform: string = process.platform): boolea
  *
  * The root is watched for its own entries only, and each directory in it that
  * a scan would enter is watched with its subtree. An excluded directory in the
- * root is therefore not watched at all. That matters: the index is stored in
- * one, and every read creates and removes files next to it, which a watch of
- * the whole tree would report again and again. A build or cache directory in
- * the root stays silent in the same way.
+ * root is therefore not watched at all, and neither is one that the ignore
+ * rules of the root ignore. That matters: the index is stored in one, and
+ * every read creates and removes files next to it, which a watch of the
+ * whole tree would report again and again. A build or cache directory in the
+ * root, and the scratch directory of another tool, stay silent in the same
+ * way.
  *
  * When an entry of the root itself is created, removed, or renamed, the set
  * of watched directories may be wrong, so the watch ends; a new one is
@@ -110,8 +125,9 @@ export const watchChanges: ChangeWatchFactory = (root, options) => {
     alive = false;
     for (const watcher of watchers.splice(0)) watcher.close();
   };
+  const ignoreRules = options.ignoreRules ?? null;
   const report = (eventType: string, path: string | null): ChangeKind => {
-    const kind = classifyChange(eventType, path, excluded, options.indexable);
+    const kind = classifyChange(eventType, path, excluded, options.indexable, ignoreRules);
     if (kind === "none") return kind;
     lastChangeAt = performance.now();
     if (kind === "shape") lastShapeChangeAt = lastChangeAt;
@@ -141,6 +157,7 @@ export const watchChanges: ChangeWatchFactory = (root, options) => {
     for (const entry of readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
       if (excluded.has(entry.name.toLowerCase())) continue;
+      if (ignoredBy(ignoreRules, entry.name, true)) continue;
       start(join(root, entry.name), true, (eventType, name) => {
         report(eventType, name === null ? null : `${entry.name}/${name}`);
       });

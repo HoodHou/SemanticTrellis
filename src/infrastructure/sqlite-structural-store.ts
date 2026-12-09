@@ -120,6 +120,8 @@ CREATE INDEX symbols_name ON symbols(name);
 CREATE INDEX symbols_qualified_name ON symbols(qualified_name);
 CREATE INDEX symbols_qualified_reversed ON symbols(qualified_reversed)
   WHERE qualified_reversed IS NOT NULL;
+CREATE INDEX symbols_value_type ON symbols(value_type)
+  WHERE value_type IS NOT NULL;
 
 CREATE TABLE refs (
   id INTEGER PRIMARY KEY,
@@ -815,20 +817,28 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
 
   symbolsOfValueType(name: string, limit: number): SymbolMembers {
     // A value type is stored as its declaration writes it, with or without the
-    // names in front of it. Few symbols carry one, and no index serves the end
-    // of a text, so the rows are read once.
+    // names in front of it. No index serves the end of a text, so every value
+    // type is compared; the index of those that are set holds only them, and a
+    // symbol row is read only where its type is the one asked for.
     const typed = `s.value_type IS NOT NULL
       AND (s.value_type = ? OR substr(s.value_type, -(length(?) + 1)) = '.' || ?)`;
-    const counted = this.get(`SELECT count(*) AS total FROM symbols s WHERE ${typed}`, name, name, name);
+    const counted = this.get(
+      `SELECT count(*) AS total FROM symbols s INDEXED BY symbols_value_type WHERE ${typed}`,
+      name,
+      name,
+      name,
+    );
+    const total = Number(counted?.total ?? 0);
+    if (total === 0) return { symbols: [], total };
     const rows = this.all(
-      `SELECT ${SYMBOL_COLUMNS} FROM symbols s ${SYMBOL_JOINS}
+      `SELECT ${SYMBOL_COLUMNS} FROM symbols s INDEXED BY symbols_value_type ${SYMBOL_JOINS}
         WHERE ${typed} ORDER BY f.path, s.ordinal LIMIT ?`,
       name,
       name,
       name,
       Math.max(0, Math.floor(limit)),
     );
-    return { symbols: orderedSymbols(rows), total: Number(counted?.total ?? 0) };
+    return { symbols: orderedSymbols(rows), total };
   }
 
   // ------------------------------------------------------------------- edges

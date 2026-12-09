@@ -1,7 +1,8 @@
 import type { Dirent } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { ignoredBy, parseIgnoreRules, type IgnoreScope } from "../domain/ignore-rules.js";
 import { incrementalDigest } from "./digest.js";
 
 const WALK_CONCURRENCY = 16;
@@ -9,6 +10,36 @@ const WALK_CONCURRENCY = 16;
 const GIT_DIRECTORY = ".git";
 /** Its content decides which paths Git reports, so it is stamped by stat. */
 const IGNORE_FILE = ".gitignore";
+/**
+ * The files whose rules a walk without Git follows, as ripgrep does: a tree
+ * that no Git describes says in them what a search should skip. The rules of
+ * a later name are asked before those of an earlier one.
+ */
+export const IGNORE_RULE_FILES: readonly string[] = [".ignore", ".rgignore"];
+
+/**
+ * The rules of the ignore files in one directory, on top of those that hold
+ * above it. A file that cannot be read gives no rules.
+ */
+export async function ignoreScopeOf(
+  absolute: string,
+  relative: string,
+  names: readonly string[],
+  parent: IgnoreScope | null,
+): Promise<IgnoreScope | null> {
+  let scope = parent;
+  for (const name of names) {
+    let text: string;
+    try {
+      text = await readFile(join(absolute, name), "utf8");
+    } catch {
+      continue;
+    }
+    const rules = parseIgnoreRules(text);
+    if (rules.length > 0) scope = { base: relative, rules, parent: scope };
+  }
+  return scope;
+}
 
 /** An entry of an entered directory that is not itself a directory. */
 export interface SourceTreeFile {
@@ -23,6 +54,13 @@ export interface SourceTreeStampOptions {
   excludeDirectories: Iterable<string>;
   /** Whether a file with this name could add a file to the index. */
   indexable: (name: string) => boolean;
+  /**
+   * Follow the rules of the `.ignore` and `.rgignore` files of the tree: a
+   * directory they ignore is not entered and a file they ignore is not seen.
+   * For a tree that Git does not describe; with Git, Git says which files
+   * exist, and a walk that skipped more would miss a file Git reports.
+   */
+  ignoreFiles?: boolean | undefined;
   /** The walk gives up when the tree has more directories than this. */
   maxDirectories?: number | undefined;
   /** Receives every entry that is not a directory, in no defined order. */
@@ -33,7 +71,9 @@ export interface SourceTreeStamp {
   /**
    * Changes when a subdirectory, an indexable file, or a `.gitignore` is
    * created, removed, or renamed in any entered directory, and when a
-   * `.gitignore` changes its size or modification time.
+   * `.gitignore` changes its size or modification time. A walk that follows
+   * ignore files treats them like a `.gitignore` here, and does not count an
+   * indexable file they ignore.
    */
   digest: string;
   /** Directories that were read, the root included. */
@@ -47,6 +87,8 @@ interface PendingDirectory {
   absolute: string;
   /** Repository-relative with forward slashes; empty for the root. */
   relative: string;
+  /** The ignore rules that hold in this directory, from the directories above it. */
+  scope: IgnoreScope | null;
 }
 
 /**
@@ -56,6 +98,9 @@ interface PendingDirectory {
  * link. For each one the stamp digests the names of its subdirectories, the
  * names of the files that could be indexed, and the size and modification
  * time of its `.gitignore`. Files that cannot be indexed do not change it.
+ * With `ignoreFiles`, a directory or file that an `.ignore` or `.rgignore`
+ * of the tree ignores is treated as if it were not there, except that the
+ * name of an ignored directory is still part of the stamp.
  *
  * Returns null when the tree has more than `maxDirectories` directories; the
  * walk reads at most that many before it gives up. Rejects when a directory
@@ -70,7 +115,8 @@ export async function walkSourceTree(
   for (const name of options.excludeDirectories) excluded.add(name.toLowerCase());
   excluded.add(GIT_DIRECTORY);
   const maxDirectories = options.maxDirectories ?? Number.POSITIVE_INFINITY;
-  const pending: PendingDirectory[] = [{ absolute: root, relative: "" }];
+  const ruleFiles = options.ignoreFiles === true ? IGNORE_RULE_FILES : [];
+  const pending: PendingDirectory[] = [{ absolute: root, relative: "", scope: null }];
   const records: string[] = [];
   let directories = 1;
   let tooLarge = false;
@@ -79,33 +125,37 @@ export async function walkSourceTree(
   const visit = async (directory: PendingDirectory): Promise<void> => {
     const entries = await readdir(directory.absolute, { withFileTypes: true });
     const names: string[] = [];
+    // The rules of this directory hold for its own entries too, so they are
+    // read before any entry is looked at.
+    const present = ruleFiles.filter((name) =>
+      entries.some((entry) => entry.name === name && entry.isFile()));
+    const scope = present.length === 0
+      ? directory.scope
+      : await ignoreScopeOf(directory.absolute, directory.relative, present, directory.scope);
     for (const entry of entries) {
+      const relative = directory.relative === "" ? entry.name : `${directory.relative}/${entry.name}`;
       // A symbolic link or junction is not a directory here, as in a scan.
       if (entry.isDirectory()) {
         names.push(`d:${entry.name}`);
         if (excluded.has(entry.name.toLowerCase())) continue;
+        if (scope !== null && ignoredBy(scope, relative, true)) continue;
         directories += 1;
         if (directories > maxDirectories) {
           tooLarge = true;
           return;
         }
-        pending.push({
-          absolute: join(directory.absolute, entry.name),
-          relative: directory.relative === "" ? entry.name : `${directory.relative}/${entry.name}`,
-        });
+        pending.push({ absolute: join(directory.absolute, entry.name), relative, scope });
         continue;
       }
-      if (entry.name === IGNORE_FILE) {
+      if (entry.name === IGNORE_FILE || present.includes(entry.name)) {
         const fileStat = await stat(join(directory.absolute, entry.name));
         names.push(`i:${entry.name}:${fileStat.size}:${fileStat.mtimeMs}`);
+      } else if (scope !== null && ignoredBy(scope, relative, false)) {
+        continue;
       } else if (options.indexable(entry.name)) {
         names.push(`f:${entry.name}`);
       }
-      options.onFile?.({
-        absolutePath: join(directory.absolute, entry.name),
-        relativePath: directory.relative === "" ? entry.name : `${directory.relative}/${entry.name}`,
-        entry,
-      });
+      options.onFile?.({ absolutePath: join(directory.absolute, entry.name), relativePath: relative, entry });
     }
     names.sort();
     // A NUL cannot occur in a name, so it separates the parts unambiguously.

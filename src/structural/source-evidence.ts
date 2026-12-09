@@ -92,6 +92,46 @@ export function sourceTermsOf(source: string): string[] {
   return [...terms];
 }
 
+/** A run of name characters longer than this is generated text, not a name, and is not stored. */
+export const MAX_SOURCE_WORD_CHARACTERS = 64;
+const SOURCE_WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Whether an index of `sourceWordsOf` can tell which files hold the word. */
+export function isSourceWord(word: string): boolean {
+  return word.length <= MAX_SOURCE_WORD_CHARACTERS && SOURCE_WORD.test(word);
+}
+
+function isNameCodeUnit(code: number): boolean {
+  return (code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x30 && code <= 0x39) || code === 0x5f;
+}
+
+/**
+ * Every word of a text that a name can be: each longest run of ASCII letters,
+ * digits, and underscores, unless it starts with a digit or is longer than
+ * `MAX_SOURCE_WORD_CHARACTERS`. A text holds a word of `isSourceWord` between
+ * two characters that are not of that kind exactly when the word is in this
+ * list, so an index of these words tells which files a search for a whole
+ * name can match.
+ */
+export function sourceWordsOf(source: string): string[] {
+  const words = new Set<string>();
+  let start = -1;
+  for (let index = 0; index <= source.length; index += 1) {
+    if (index < source.length && isNameCodeUnit(source.charCodeAt(index))) {
+      if (start < 0) start = index;
+      continue;
+    }
+    if (start < 0) continue;
+    const first = source.charCodeAt(start);
+    if (index - start <= MAX_SOURCE_WORD_CHARACTERS && !(first >= 0x30 && first <= 0x39)) {
+      words.add(source.slice(start, index));
+    }
+    start = -1;
+  }
+  return [...words];
+}
+
 export function createSourceTermMatcher(terms: readonly string[]): SourceTermMatcher {
   const firstCodeUnits = new Uint8Array(65_536);
   const pairBits = new Map<number, number>();
