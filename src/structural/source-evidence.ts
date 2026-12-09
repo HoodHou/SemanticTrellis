@@ -92,9 +92,16 @@ export function sourceTermsOf(source: string): string[] {
   return [...terms];
 }
 
-/** A run of name characters longer than this is generated text, not a name, and is not stored. */
+/** A run of name characters longer than this is generated text, not a word, and is not stored. */
 export const MAX_SOURCE_WORD_CHARACTERS = 64;
-const SOURCE_WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SOURCE_WORD = /^[A-Za-z0-9_]+$/;
+
+/**
+ * Stands in the words of a text for a run of name characters too long to be
+ * stored. A search for a part of a word cannot rule such a text out, so it
+ * reads every text that holds this term.
+ */
+export const SOURCE_LONG_RUN_TERM = "*";
 
 /** Whether an index of `sourceWordsOf` can tell which files hold the word. */
 export function isSourceWord(word: string): boolean {
@@ -107,12 +114,15 @@ function isNameCodeUnit(code: number): boolean {
 }
 
 /**
- * Every word of a text that a name can be: each longest run of ASCII letters,
- * digits, and underscores, unless it starts with a digit or is longer than
- * `MAX_SOURCE_WORD_CHARACTERS`. A text holds a word of `isSourceWord` between
- * two characters that are not of that kind exactly when the word is in this
+ * Every word of a text: each longest run of ASCII letters, digits, and
+ * underscores of at most `MAX_SOURCE_WORD_CHARACTERS` characters, a number
+ * as much as a name. A text holds a word of `isSourceWord` between two
+ * characters that are not of that kind exactly when the word is in this
  * list, so an index of these words tells which files a search for a whole
- * name can match.
+ * word can match, and which files hold a word that a part of a word is in.
+ *
+ * A text with a longer run also yields `SOURCE_LONG_RUN_TERM`: what that run
+ * holds is not known.
  */
 export function sourceWordsOf(source: string): string[] {
   const words = new Set<string>();
@@ -123,10 +133,9 @@ export function sourceWordsOf(source: string): string[] {
       continue;
     }
     if (start < 0) continue;
-    const first = source.charCodeAt(start);
-    if (index - start <= MAX_SOURCE_WORD_CHARACTERS && !(first >= 0x30 && first <= 0x39)) {
-      words.add(source.slice(start, index));
-    }
+    words.add(
+      index - start <= MAX_SOURCE_WORD_CHARACTERS ? source.slice(start, index) : SOURCE_LONG_RUN_TERM,
+    );
     start = -1;
   }
   return [...words];

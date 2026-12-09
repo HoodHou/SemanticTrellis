@@ -339,6 +339,11 @@ export const structuralGrepOutputSchema = z.object({
 
 export const fileSymbolsOutputSchema = z.object({
   path: z.string(),
+  // Set when the outline was cut: the symbols after the listed ones, counted
+  // and by kind, and the `offset` that lists them.
+  omittedSymbols: z.number().int().positive().optional(),
+  omittedKinds: z.record(z.string(), z.number().int().positive()).optional(),
+  nextOffset: z.number().int().positive().optional(),
   symbols: z.array(compactFileSymbolSchema),
   sourceContexts: z.array(compactSourceSchema),
   refreshed: compactRefreshSchema.optional(),

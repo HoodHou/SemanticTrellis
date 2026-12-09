@@ -25,6 +25,7 @@ const { clearSourceCache } = await import("../src/infrastructure/source-cache.js
 const { createMemoryIndexReader } = await import("../src/structural/memory-index.js");
 const {
   MAX_SOURCE_WORD_CHARACTERS,
+  SOURCE_LONG_RUN_TERM,
   isSourceWord,
   sourceWordsOf,
 } = await import("../src/structural/source-evidence.js");
@@ -55,7 +56,7 @@ async function project(files: Record<string, string>): Promise<string> {
 
 const LONG = `Handle${"Very".repeat(16)}LongName`;
 
-describe("the words of a text that a name can be", () => {
+describe("the words of a text", () => {
   it("are its longest runs of letters, digits, and underscores", () => {
     expect(sourceWordsOf("local view = HintView:New(_id2, x)\n").sort())
       .toEqual(["HintView", "New", "_id2", "local", "view", "x"]);
@@ -66,12 +67,20 @@ describe("the words of a text that a name can be", () => {
     expect(sourceWordsOf("Run Run\tRun")).toEqual(["Run"]);
   });
 
-  it("leave out a run that starts with a digit and one too long to be a name", () => {
-    // `2x` and `0xFF` hold no word: no name stands between two other characters there.
-    expect(sourceWordsOf("2x + 0xFF + x2").sort()).toEqual(["x2"]);
+  it("are numbers and runs that start with a digit as much as names", () => {
+    // A search for `40404` or for `0xFF` is a search for a word too.
+    expect(sourceWordsOf("2x + 0xFF + x2 = 40404; rate = 0.5f").sort())
+      .toEqual(["0", "0xFF", "2x", "40404", "5f", "rate", "x2"]);
+  });
+
+  it("stand for a run too long to be a word with one term that says so", () => {
     expect(LONG.length).toBeGreaterThan(MAX_SOURCE_WORD_CHARACTERS);
     expect(sourceWordsOf(`${LONG} short ${"a".repeat(MAX_SOURCE_WORD_CHARACTERS)}`).sort())
-      .toEqual(["a".repeat(MAX_SOURCE_WORD_CHARACTERS), "short"]);
+      .toEqual([SOURCE_LONG_RUN_TERM, "a".repeat(MAX_SOURCE_WORD_CHARACTERS), "short"].sort());
+    expect(sourceWordsOf(`${LONG} ${LONG}x`)).toEqual([SOURCE_LONG_RUN_TERM]);
+    // The term is no word, so no text can hold it as one.
+    expect(isSourceWord(SOURCE_LONG_RUN_TERM)).toBe(false);
+    expect(sourceWordsOf("short")).not.toContain(SOURCE_LONG_RUN_TERM);
   });
 
   it("are what an index of them can be asked for", () => {
@@ -79,7 +88,8 @@ describe("the words of a text that a name can be", () => {
     expect(isSourceWord("_private2")).toBe(true);
     expect(isSourceWord("a".repeat(MAX_SOURCE_WORD_CHARACTERS))).toBe(true);
     expect(isSourceWord(LONG)).toBe(false);
-    expect(isSourceWord("2fast")).toBe(false);
+    expect(isSourceWord("2fast")).toBe(true);
+    expect(isSourceWord("40404")).toBe(true);
     expect(isSourceWord("with space")).toBe(false);
     expect(isSourceWord("Owner.Name")).toBe(false);
     expect(isSourceWord("")).toBe(false);

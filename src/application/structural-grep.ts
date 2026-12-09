@@ -17,7 +17,8 @@ import type {
   SymbolOutline,
 } from "../ports/structural-index.js";
 import { BoundedBest } from "../structural/bounded-best.js";
-import { isSourceWord } from "../structural/source-evidence.js";
+import { SOURCE_LONG_RUN_TERM, isSourceWord } from "../structural/source-evidence.js";
+import { sourceNeedsOf } from "../structural/source-needs.js";
 import { buildStructuralIndex, withStructuralIndex } from "./structure.js";
 
 export interface StructuralGrepOptions {
@@ -42,6 +43,14 @@ export interface StructuralGrepOptions {
 
 // Files read and searched together. Only this many sources are held at once.
 const FILE_WINDOW = 16;
+// Files asked of the index at once when it names the ones that can match.
+// Each page costs a look through the term index, and their text is still
+// read a window at a time.
+const TERM_FILE_PAGE = 1_024;
+// When more words than this hold a part of the pattern, the index is not
+// asked. Finding the files of thousands of words takes tens of milliseconds,
+// and a text that common has its hits in a large part of the repository.
+const HOLDING_WORDS = 1_024;
 const RETAINED_SOURCE_FILES = 16;
 // The characters of a matching line that a hit carries. A line of minified or
 // generated source can be a whole file, and every match on it is a hit.
@@ -273,9 +282,48 @@ export interface IndexedGrepOptions extends StructuralGrepOptions {
 }
 
 /**
- * Searches the source of every indexed file through a reader the caller
- * holds. The index is neither refreshed nor repaired: a file that changed
- * after it was indexed fails with `SourceHashMismatchError`.
+ * The terms of the source term index of which every file that can match holds
+ * one, or null when the index cannot name them and every file has to be read.
+ *
+ * The pattern says which texts a match holds. A whole word, in the letter
+ * case given, is a term as it stands. A part of a word, or a word in any
+ * letter case, is looked up in the vocabulary: the terms are then the words
+ * that hold it, and with a part also the term of the files that hold a run
+ * too long to be a word.
+ */
+function searchTerms(
+  index: StructuralIndexReader,
+  pattern: string,
+  fixed: boolean,
+  ignoreCase: boolean,
+): string[] | null {
+  const needs = sourceNeedsOf(pattern, fixed);
+  if (needs === null) return null;
+  const terms = new Set<string>();
+  for (const need of needs) {
+    const anyCase = ignoreCase && /[A-Za-z]/.test(need.text);
+    if (need.whole) terms.add(need.text);
+    if (need.whole && !anyCase) continue;
+    const words = index.sourceWordsHolding(need.text, HOLDING_WORDS);
+    if (words === null) return null;
+    const text = anyCase ? need.text.toLowerCase() : need.text;
+    for (const word of words) {
+      const held = anyCase ? word.toLowerCase() : word;
+      if (need.whole ? held === text : held.includes(text)) terms.add(word);
+    }
+    if (!need.whole) terms.add(SOURCE_LONG_RUN_TERM);
+    if (terms.size > HOLDING_WORDS) return null;
+  }
+  return [...terms];
+}
+
+/**
+ * Searches the source of the indexed files through a reader the caller
+ * holds. Where the index knows which files hold a text that every match
+ * holds, only those are read, and the search answers for the others as they
+ * were indexed, as a trace does. The index is neither refreshed nor repaired:
+ * a file that is read and changed after it was indexed fails with
+ * `SourceHashMismatchError`.
  */
 export async function grepIndex(
   root: string,
@@ -409,26 +457,33 @@ export async function grepIndex(
     }
   };
 
-  const word = options.word !== undefined && isSourceWord(options.word) ? options.word : null;
+  const terms = options.word !== undefined && isSourceWord(options.word)
+    ? [options.word]
+    : searchTerms(index, pattern, fixed, ignoreCase);
+  const pageSize = terms === null ? FILE_WINDOW : TERM_FILE_PAGE;
   let after: string | null = null;
   for (;;) {
-    const page: IndexedFile[] = word === null
-      ? index.filePage(after, FILE_WINDOW, prefix)
-      : index.sourceTermFilePage([word], after, FILE_WINDOW, prefix);
-    if (page.length === 0) break;
-    const sources = await mapWithConcurrency(
-      page,
-      FILE_WINDOW,
-      (file) => readVerifiedSource(root, file.path, file.hash, { sweep: true }),
-    );
-    page.forEach((file, position) => {
-      searchFile(file, sources[position] ?? "");
-    });
+    const page: IndexedFile[] = terms === null
+      ? index.filePage(after, pageSize, prefix)
+      : index.sourceTermFilePage(terms, after, pageSize, prefix);
+    for (let start = 0; start < page.length; start += FILE_WINDOW) {
+      const files = page.slice(start, start + FILE_WINDOW);
+      const sources = await mapWithConcurrency(
+        files,
+        FILE_WINDOW,
+        (file) => readVerifiedSource(root, file.path, file.hash, { sweep: true }),
+      );
+      files.forEach((file, position) => {
+        searchFile(file, sources[position] ?? "");
+      });
+    }
     filesSearched += page.length;
+    // A page that is not full is the last one.
+    if (page.length < pageSize) break;
     after = page[page.length - 1]?.path ?? null;
   }
   // The files that were not read are answered for by the index.
-  if (word !== null) filesSearched = index.fileCount(prefix);
+  if (terms !== null) filesSearched = index.fileCount(prefix);
 
   const selected = production.groups > 0 ? production : tests;
   const selectedGroups: StructuralGrepGroup[] = [];

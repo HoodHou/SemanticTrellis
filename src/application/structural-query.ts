@@ -2,6 +2,7 @@ import type {
   SourceContext,
   StructuralBuildMetrics,
   StructuralSymbol,
+  StructuralSymbolKind,
   StructuralTrace,
   TraceDirection,
 } from "../domain/structural.js";
@@ -13,6 +14,8 @@ import {
   holdsMembers,
   isCallableKind,
   nearestOfTrace,
+  outlineOrder,
+  outlinePage,
   ownerUse,
   symbolsForFile,
   traceReadingOrder,
@@ -41,12 +44,46 @@ export interface StructuralSymbolSource {
   context: SourceContext;
 }
 
+export interface FileSymbolsOptions extends StructuralSourceOptions {
+  /**
+   * The budget for the listed symbols, 40,000 characters when undefined and
+   * at most 400,000. A symbol costs its name, its signature, and 60
+   * characters for the rest of its entry.
+   */
+  maxSymbolCharacters?: number | undefined;
+  /** How many symbols of the file to skip, to go on where an outline was cut. */
+  offset?: number | undefined;
+}
+
 export interface FileSymbolsResult {
+  /** The file as it was asked for. */
   file: string;
+  /** The path of the one file the request resolved to. */
+  path: string;
+  /**
+   * The listed symbols, in the order of an outline: modules, types,
+   * functions, methods, and headings in file order, then fields, properties,
+   * events, and variables in file order.
+   */
   symbols: StructuralSymbol[];
+  /** How many symbols the file holds. */
+  totalSymbols: number;
+  /** How many symbols were skipped before the first listed one. */
+  offset: number;
+  /**
+   * How many symbols come after the last listed one. They did not fit the
+   * budget; asking again with `offset + symbols.length` as the offset lists
+   * them.
+   */
+  omittedSymbols: number;
+  /** Those symbols counted by their kind; empty when none is left out. */
+  omittedKinds: Partial<Record<StructuralSymbolKind, number>>;
   sourceContexts: StructuralSymbolSource[];
   build: StructuralBuildMetrics;
 }
+
+const OUTLINE_CHARACTERS = 40_000;
+const MAX_OUTLINE_CHARACTERS = 400_000;
 
 /** What a class or table in the focus of a trace declares. */
 export interface TraceMembers {
@@ -842,28 +879,59 @@ function chainWithinSource(
   };
 }
 
+/**
+ * The outline of one file: its modules, types, functions, methods, and
+ * headings in file order, and after them its fields, properties, events, and
+ * variables.
+ *
+ * The outline has a budget, `maxSymbolCharacters`. A file that a generator
+ * wrote holds thousands of symbols, and an agent pays for each of them in
+ * every later request. An outline that does not fit is cut where the budget
+ * ends and says how many symbols of which kinds are left; `offset` goes on
+ * from there.
+ */
 export async function getFileSymbols(
   root: string,
   file: string,
   refresh = false,
-  options: StructuralSourceOptions = {},
+  options: FileSymbolsOptions = {},
 ): Promise<FileSymbolsResult> {
+  const budget = Math.max(
+    0,
+    Math.min(MAX_OUTLINE_CHARACTERS, Math.floor(options.maxSymbolCharacters ?? OUTLINE_CHARACTERS)),
+  );
   return withStructuralIndex(
     root,
     { refresh, repairStale: options.repairStale !== false },
     async (index, build) => {
       // Symbols and hashes come from one view of the index; the hash then
       // guards every source read against a file that changed afterwards.
-      const { symbols, hashes } = index.snapshot(() => {
-        const found = symbolsForFile(index, file).sort(
-          (left, right) => left.span.startLine - right.span.startLine,
-        );
-        return { symbols: found, hashes: symbolSourceHashes(index, found) };
+      const { path, page, total, omittedKinds, hashes } = index.snapshot(() => {
+        const found = outlineOrder(symbolsForFile(index, file));
+        const listed = outlinePage(found, options.offset ?? 0, budget);
+        // Counted in a map: `constructor` is a kind, and every object has a
+        // property of that name.
+        const left = new Map<StructuralSymbolKind, number>();
+        for (const symbol of found.slice(listed.offset + listed.symbols.length)) {
+          left.set(symbol.kind, (left.get(symbol.kind) ?? 0) + 1);
+        }
+        return {
+          path: found[0]?.path ?? file,
+          page: listed,
+          total: found.length,
+          omittedKinds: Object.fromEntries(left) as Partial<Record<StructuralSymbolKind, number>>,
+          hashes: symbolSourceHashes(index, listed.symbols),
+        };
       });
       return {
         file,
-        symbols,
-        sourceContexts: await getSymbolSourceContexts(root, symbols, options, hashes),
+        path,
+        symbols: page.symbols,
+        totalSymbols: total,
+        offset: page.offset,
+        omittedSymbols: page.omitted,
+        omittedKinds,
+        sourceContexts: await getSymbolSourceContexts(root, page.symbols, options, hashes),
         build,
       };
     },

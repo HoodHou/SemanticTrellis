@@ -1090,6 +1090,7 @@ async function refreshLiteralReferences(
 }
 
 interface FileResolution {
+  luaClassDependencies: string[];
   path: string;
   targets: Array<string | null>;
   metrics: StructuralResolutionMetrics;
@@ -1115,7 +1116,7 @@ async function resolvePendingFiles(store: StructuralIndexWriter): Promise<number
       resolutions = [];
       const stored = store.batch(() => batch.reduce(
         (count, resolution) =>
-          count + (store.writeResolution(resolution.path, resolution.targets, resolution.metrics) ? 1 : 0),
+          count + (store.writeResolution(resolution.path, resolution.targets, resolution.metrics, resolution.luaClassDependencies) ? 1 : 0),
         0,
       ));
       resolvedFiles += stored;
@@ -1131,6 +1132,7 @@ async function resolvePendingFiles(store: StructuralIndexWriter): Promise<number
         path,
         targets: resolved.targets.map((target) => target?.id ?? null),
         metrics: resolved.metrics,
+        luaClassDependencies: resolved.luaClassDependencies,
       });
       const due = performance.now() - lastYield >= YIELD_INTERVAL_MS;
       if (due || resolutions.length >= WRITE_BATCH_FILES) commit();

@@ -37,7 +37,7 @@ Usage:
   strellis status [repository]
   strellis structure [repository] [--json]
   strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--max-hit-characters N] [--json]
-  strellis symbols <file> [repository] [--include-body] [--json]
+  strellis symbols <file> [repository] [--offset N] [--max-symbol-characters N] [--include-body] [--json]
   strellis trace <symbol or text> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--json]
   strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--json]
   strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--json]
@@ -339,7 +339,10 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         return 0;
       }
       case "symbols": {
-        const parsed = parseArguments(rest, new Set(["--max-source-characters"]));
+        const parsed = parseArguments(
+          rest,
+          new Set(["--max-source-characters", "--max-symbol-characters", "--offset"]),
+        );
         const file = parsed.positionals[0];
         if (file === undefined) throw new Error("symbols requires a file path or unique basename.");
         const result = await getFileSymbols(
@@ -347,6 +350,12 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           file,
           parsed.flags.has("--refresh"),
           {
+            offset: positiveInteger(parsed.options.get("--offset"), 0, "--offset"),
+            maxSymbolCharacters: positiveInteger(
+              parsed.options.get("--max-symbol-characters"),
+              40_000,
+              "--max-symbol-characters",
+            ),
             includeBody: parsed.flags.has("--include-body"),
             maxSourceCharacters: positiveInteger(
               parsed.options.get("--max-source-characters"),
@@ -363,6 +372,15 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             io.out(
               `${symbol.qualifiedName} · ${symbol.kind} · ` +
                 `L${symbol.span.startLine}-L${symbol.span.endLine} · ${symbol.signature}`,
+            );
+          }
+          if (result.omittedSymbols > 0) {
+            const kinds = Object.entries(result.omittedKinds)
+              .map(([kind, count]) => `${count} ${kind}`)
+              .join(", ");
+            io.out(
+              `${result.omittedSymbols} more of ${result.totalSymbols} symbols: ${kinds}. ` +
+                `Go on with --offset ${result.offset + result.symbols.length}.`,
             );
           }
           for (const source of result.sourceContexts) io.out(source.context.text);

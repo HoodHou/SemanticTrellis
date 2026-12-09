@@ -285,20 +285,23 @@ describe("a followed chain in the CLI and over MCP", () => {
     };
   }
 
-  it("is not followed by the MCP tool, which takes the depth it is given", async () => {
+  it("is not followed by the MCP tool, which takes the depth it is given and two levels by default", async () => {
     const client = await connect();
     const call = async (parameters: Record<string, unknown>): Promise<Answer> =>
       (await client.callTool({ name: "semantic_trellis_trace", arguments: parameters })).structuredContent as Answer;
 
     // In an agent test the followed chain saved no request and made the
-    // answers larger, so the tool stays as it was. See ADR 0039.
-    const one = await call({ query: "handleClick" });
+    // answers larger, so the tool does not follow it. See ADR 0039.
+    const one = await call({ query: "handleClick", depth: 1 });
     expect(ids(one.trace.symbols)).toEqual([CLICK, SUBMIT, PAGE].sort());
     expect(one.trace.depth).toBe(1);
     expect(one.trace).not.toHaveProperty("omittedSymbols");
     const two = await call({ query: "handleClick", depth: 2 });
     expect(two.trace.symbols).toHaveLength(6);
     expect(two.trace.depth).toBe(2);
+    // With one level an agent asked for the next in a request of its own,
+    // so a trace that names no depth takes two. See ADR 0053.
+    expect((await call({ query: "handleClick" })).trace).toEqual(two.trace);
     // A callee stays a neighbor of thirty lines.
     const long = await call({ query: "handleLong" });
     expect(long.trace.symbols.find((symbol) => symbol.id === id("long", "longStep"))?.source)

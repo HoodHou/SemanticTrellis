@@ -58,6 +58,15 @@ declaration in its own language, and a Lua declaration can take a call that
 leaves trailing arguments out. The index records the version of these rules;
 when it differs, a refresh resolves every file again without parsing any.
 
+Lua has no class declaration, and a project names the function that makes
+its classes as it likes. The Lua adapter reads a class from the shape of the
+call instead: a table made by a call that is given the table's own name, as
+in `Shape = class("Shape", Figure)`, or by a call that is given one other
+table when the file declares methods on the result. A call `self:name()` in
+a method of such a class is looked up in the class and then in its bases,
+and only when none of them declares the method by name, as before. See
+[ADR 0052](../adr/0052-a-lua-call-on-self-follows-its-classes.md).
+
 ### Artifact projections
 
 Repository inventory also classifies every Git-visible regular file outside the
@@ -141,8 +150,11 @@ matched against source text at query time: two-character terms found in a
 symbol's body or in the comment directly above its declaration add to its
 score. An index of the two-character terms of each file limits that reading to
 the files that contain one of the question's terms. The same index holds the
-words of each file that a name can be, so the search for the lines that name
-a symbol without callers reads only the files that hold the name. This keeps
+words of each file, so the search for the lines that name a symbol without
+callers reads only the files that hold the name, and a text search reads only
+the files that hold a word its pattern needs: the pattern is read for a run
+that every match holds, and a vocabulary of the words names the ones that
+hold a part. A pattern that names no such text reads every file. This keeps
 MCP and CLI behavior consistent while preserving exact stale-source detection.
 
 The MCP server sends agents a compact view of every read result: a symbol is
@@ -173,7 +185,9 @@ that were asked for it lists a symbol only with its source, so its length is
 set by the source budget and not by a depth the caller had to guess. The CLI
 follows the chain with `--follow` and the library with an option. The MCP
 tool takes the depth it is given and no more: in an agent test a followed
-chain saved no request and made every answer larger. See ADR 0039.
+chain saved no request and made every answer larger. See ADR 0039. Its
+default is two levels, where the CLI and the library take one: an agent that
+got one level asked for the next in a request of its own. See ADR 0053.
 
 A trace says what its edges rest on. Each reference carries its line. A
 symbol that a C# call reaches through members lists those members: the walk

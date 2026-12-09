@@ -77,15 +77,28 @@ is resolved again, without being parsed, when a declaration changes whose
 name one of its references has or one of its calls is made through. A member
 counts as changed when the type of its value does.
 
+A Lua call on `self` in a method of a class is looked up in that class and
+in the classes above it. The same table of names holds, under a prefix of
+their own, the classes that the calls of a file were looked up in, and the
+file is resolved again when one of them changes its base, disappears, or
+appears. The base of a class is its `extends` reference; no table was added
+for it.
+
 Two full-text tables answer searches without reading every row. One holds a
 trigram index over each symbol's search text and path, so a search text of
 three characters or more finds its symbols directly. The other holds, per file,
 the two-character Chinese, Japanese, and Korean terms of the source text, so a
 question in such a script reads only the files that contain one of its terms,
-and the words of that text that a name can be, so a search for a whole name
-reads only the files that hold it.
-Neither table stores text. A SQLite build without the full-text module creates
-neither; search then reads every symbol row and every file, with the same
+and the words of that text, so a search for a whole word reads only the files
+that hold it. A word is a longest run of ASCII letters, digits, and
+underscores of at most 64 characters; a file with a longer run stores one
+term that says so.
+Neither table stores text. A third table, `source_words`, holds every word
+those files were ever given, and a trigram index over it names the words that
+hold a text of three characters or more, so a search for a part of a word
+asks for the files of those words. Words are only added to it until the index
+is rebuilt. A SQLite build without the full-text module creates none of
+these; search then reads every symbol row and every file, with the same
 results.
 
 The header stores repository revision and untracked state, the extractor
@@ -112,9 +125,12 @@ directories for ten times as long as that walk took, and repeats it sooner
 when a directory that holds source changed. A missing or different extractor
 fingerprint forces one rebuild.
 
-The current structural cache schema is version 13, stored in the database's
+The current structural cache schema is version 14, stored in the database's
 `user_version`. A database of another version is emptied and rebuilt, and a
-file that is not a database is replaced. Version 13 adds the words of each
+file that is not a database is replaced. Version 14 stores numbers and runs
+that start with a digit among the words of a file, marks a file that holds a
+run too long to be a word, and adds the vocabulary of those words; version 13
+added the words of each
 file to the table of source terms and an index on the declared type of a
 member; version 12 added that declared type
 and the table of the names that calls are made through; version 11

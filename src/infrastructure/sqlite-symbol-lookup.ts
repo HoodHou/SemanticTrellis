@@ -24,6 +24,7 @@ export class SqliteSymbolLookup implements PrimableSymbolLookup {
   private readonly fileSymbolMemo = new Map<string, StructuralSymbol | undefined>();
   private readonly headingMemo = new Map<string, StructuralSymbol[]>();
   private readonly fileMemo = new Map<string, boolean>();
+  private readonly luaBases = new Map<string, string | null>();
   private memoRows = 0;
 
   constructor(private readonly store: SqliteStructuralStore) {}
@@ -31,7 +32,7 @@ export class SqliteSymbolLookup implements PrimableSymbolLookup {
   private trim(): void {
     const keys = this.names.size + this.qualifiedNames.size + this.suffixes.size +
       this.otherSymbols.size + this.fileSymbolMemo.size + this.headingMemo.size +
-      this.fileMemo.size;
+      this.fileMemo.size + this.luaBases.size;
     if (this.memoRows <= LOOKUP_MEMO_ROWS && keys <= LOOKUP_MEMO_KEYS) return;
     this.names.clear();
     this.qualifiedNames.clear();
@@ -40,6 +41,7 @@ export class SqliteSymbolLookup implements PrimableSymbolLookup {
     this.fileSymbolMemo.clear();
     this.headingMemo.clear();
     this.fileMemo.clear();
+    this.luaBases.clear();
     this.memoRows = 0;
   }
 
@@ -87,6 +89,13 @@ export class SqliteSymbolLookup implements PrimableSymbolLookup {
       this.otherSymbols.set(id, this.store.symbolsById([id]).get(id));
     }
     return this.otherSymbols.get(id);
+  }
+
+  luaBaseName(symbol: StructuralSymbol): string | null {
+    if (!this.luaBases.has(symbol.id)) {
+      this.luaBases.set(symbol.id, this.store.luaBaseName(symbol.path, symbol.id));
+    }
+    return this.luaBases.get(symbol.id) ?? null;
   }
 
   symbolsByName(name: string): readonly StructuralSymbol[] {

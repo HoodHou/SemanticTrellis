@@ -9,12 +9,13 @@ import type {
   StructuralAskResult,
   StructuralSymbolSearchResult,
 } from "../application/structural-search.js";
-import type {
-  StructuralBuildMetrics,
-  StructuralGrepResult,
-  StructuralReferenceKind,
-  StructuralSymbol,
-  StructuralSymbolKind,
+import {
+  regularSymbolId,
+  type StructuralBuildMetrics,
+  type StructuralGrepResult,
+  type StructuralReferenceKind,
+  type StructuralSymbol,
+  type StructuralSymbolKind,
 } from "../domain/structural.js";
 import { traceReadingOrder } from "../structural/queries.js";
 
@@ -100,12 +101,6 @@ function refreshed(build: StructuralBuildMetrics): { refreshed?: CompactRefresh 
   };
 }
 
-function regularId(symbol: StructuralSymbol): string {
-  return symbol.kind === "file"
-    ? `${symbol.path}#file`
-    : `${symbol.path}#${symbol.kind}:${symbol.qualifiedName}`;
-}
-
 /** A symbol listed under the path of its file. */
 function compactFileSymbol(symbol: StructuralSymbol): CompactFileSymbol {
   return {
@@ -113,7 +108,7 @@ function compactFileSymbol(symbol: StructuralSymbol): CompactFileSymbol {
     name: symbol.qualifiedName,
     lines: lines(symbol),
     ...signature(symbol),
-    ...(symbol.id === regularId(symbol) ? {} : { id: symbol.id }),
+    ...(symbol.id === regularSymbolId(symbol) ? {} : { id: symbol.id }),
     ...(symbol.partial ? { partial: true as const } : {}),
   };
 }
@@ -121,7 +116,16 @@ function compactFileSymbol(symbol: StructuralSymbol): CompactFileSymbol {
 export function compactFileSymbols(result: FileSymbolsResult) {
   return {
     // The one file the request resolved to; a base name is answered by its path.
-    path: result.symbols[0]?.path ?? result.file,
+    path: result.path,
+    // An outline that was cut says so before its symbols: how many are left,
+    // of which kinds, and where they start. A whole outline says none of it.
+    ...(result.omittedSymbols > 0
+      ? {
+          omittedSymbols: result.omittedSymbols,
+          omittedKinds: result.omittedKinds,
+          nextOffset: result.offset + result.symbols.length,
+        }
+      : {}),
     symbols: result.symbols.map(compactFileSymbol),
     sourceContexts: result.sourceContexts.map(compactSource),
     ...refreshed(result.build),

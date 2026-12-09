@@ -108,6 +108,10 @@ const TRACE_NEIGHBOR_LINES = 30;
 // the focus first. A helper that half a repository calls otherwise answers
 // with every caller; the result says how many were left out.
 const TRACE_SYMBOLS = 30;
+// The levels a trace takes unless the caller says otherwise. With one level an
+// agent asked for the next in a request of its own; two took 1.8 requests out
+// of a session of 9.9. See ADR 0053.
+const TRACE_DEPTH = 2;
 
 /** The tools an agent needs to read a repository; none of them writes. */
 export const QUERY_TOOLS: readonly string[] = [
@@ -754,9 +758,10 @@ export function createSemanticTrellisMcpServer(
     {
       title: "Read File Symbols",
       description:
-        "List symbols for one file. A symbol id is `<path>#<kind>:<name>`.",
+        "List symbols for one file, functions and types before fields. A symbol id is `<path>#<kind>:<name>`. A long outline is cut: `offset: nextOffset` lists the rest.",
       inputSchema: z.object({
         file: z.string().min(1),
+        offset: z.number().int().min(0).default(0),
         includeBody: z.boolean().default(false),
         maxSourceCharacters: z.number().int().min(0).max(200_000).default(20_000),
       }),
@@ -767,9 +772,12 @@ export function createSemanticTrellisMcpServer(
         openWorldHint: false,
       },
     },
-    async ({ file, includeBody, maxSourceCharacters }) =>
+    // The budget of an outline is not an input of the tool. A model that is
+    // shown one sets it by guess, and a guess that is too low costs a call.
+    async ({ file, offset, includeBody, maxSourceCharacters }) =>
       safe(async () => compactFileSymbols(
         await getFileSymbols(root, file, false, {
+          offset,
           includeBody,
           maxSourceCharacters,
           repairStale: true,
@@ -782,11 +790,11 @@ export function createSemanticTrellisMcpServer(
     {
       title: "Trace Structural References",
       description:
-        "Follow a call chain from one symbol name or id: its callers upward, what it calls downward, and their source. One call instead of a search and the reads after it. Each symbol comes once, with its source and what it is `referencedBy`, as `symbol:line`. A class or table also lists its `members`; a symbol without resolved callers lists the lines that mention it, and a method with a common name how its `owner` is used.",
+        "Follow a call chain two hops from one symbol name or id: callers upward, callees downward, and their source. Reuse returned source before tracing a symbol again. Each symbol comes once, with its source and what it is `referencedBy`, as `symbol:line`. A class or table also lists its `members`; a symbol without resolved callers lists the lines that mention it, and a method with a common name how its `owner` is used.",
       inputSchema: z.object({
         query: z.string().min(1),
         direction: directionInputSchema,
-        depth: z.number().int().min(0).max(8).default(1),
+        depth: z.number().int().min(0).max(8).default(TRACE_DEPTH),
         limit: z.number().int().min(1).max(5_000).default(TRACE_SYMBOLS),
         includeBody: z.boolean().default(true),
         maxSourceCharacters: z.number().int().min(0).max(200_000).default(TRACE_SOURCE_CHARACTERS),

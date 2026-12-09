@@ -160,7 +160,8 @@ describe("members of a traced class or table", () => {
     expect(group?.members.every((member) => member.path === HINT_VIEW)).toBe(true);
 
     const created = await trace("TipView", { includeBody: true });
-    expect(created.trace.focus.map((symbol) => symbol.kind)).toEqual(["variable"]);
+    // A table that a call makes and is given its own name is a class (ADR 0052).
+    expect(created.trace.focus.map((symbol) => symbol.kind)).toEqual(["class"]);
     expect(created.members).toEqual([{
       of: "TipView",
       members: [expect.objectContaining({ id: "lua/view/TipView.lua#method:TipView.Show" })],
