@@ -17,6 +17,7 @@ import type {
   SymbolOutline,
 } from "../ports/structural-index.js";
 import { BoundedBest } from "../structural/bounded-best.js";
+import { isSourceWord } from "../structural/source-evidence.js";
 import { buildStructuralIndex, withStructuralIndex } from "./structure.js";
 
 export interface StructuralGrepOptions {
@@ -31,11 +32,39 @@ export interface StructuralGrepOptions {
   includeBody?: boolean;
   maxSourceCharacters?: number;
   maxHitsPerGroup?: number;
+  /**
+   * Budget for what the result lists of its hits: the id of each group and
+   * the text of each line. Returned source has its own budget. The hits that
+   * do not fit are counted in `truncatedHits`.
+   */
+  maxHitCharacters?: number;
 }
 
 // Files read and searched together. Only this many sources are held at once.
 const FILE_WINDOW = 16;
 const RETAINED_SOURCE_FILES = 16;
+// The characters of a matching line that a hit carries. A line of minified or
+// generated source can be a whole file, and every match on it is a hit.
+export const HIT_TEXT_CHARACTERS = 240;
+// What a result lists of its hits when the caller names no budget, and the
+// most a caller may ask for.
+const HIT_CHARACTERS = 40_000;
+const MAX_HIT_CHARACTERS = 400_000;
+
+/**
+ * The text a hit carries of its line: the line without the space around it,
+ * or, of a line longer than `HIT_TEXT_CHARACTERS`, that many characters with
+ * the match in their middle.
+ */
+function hitText(line: string, start: number, length: number): { text: string; cut: boolean } {
+  const first = line.length - line.trimStart().length;
+  const trimmed = line.trim();
+  if (trimmed.length <= HIT_TEXT_CHARACTERS) return { text: trimmed, cut: false };
+  const match = Math.min(Math.max(0, start - first), trimmed.length);
+  const before = Math.max(0, Math.floor((HIT_TEXT_CHARACTERS - Math.min(length, HIT_TEXT_CHARACTERS)) / 2));
+  const from = Math.max(0, Math.min(match - before, trimmed.length - HIT_TEXT_CHARACTERS));
+  return { text: trimmed.slice(from, from + HIT_TEXT_CHARACTERS), cut: true };
+}
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -233,6 +262,14 @@ export interface IndexedGrepOptions extends StructuralGrepOptions {
    * match starts in it, and its length.
    */
   accept?: ((line: string, start: number, length: number) => boolean) | undefined;
+  /**
+   * A name that every match holds as a whole word, in the letter case given:
+   * no letter, digit, or underscore stands next to it. A file whose indexed
+   * text does not hold the word is then not read. The search answers for the
+   * text as it was indexed, as a trace does, where it would otherwise fail on
+   * a file that changed since.
+   */
+  word?: string | undefined;
 }
 
 /**
@@ -348,11 +385,13 @@ export async function grepIndex(
         }
         ranked.group.totalHits += 1;
         if (ranked.group.hits.length < maxHitsPerGroup) {
+          const shown = hitText(text, match.index, match[0].length);
           ranked.group.hits.push({
             line: lineIndex + 1,
             column: match.index + 1,
             matchLength: match[0].length,
-            text: text.trim(),
+            text: shown.text,
+            ...(shown.cut ? { truncated: true as const } : {}),
           });
         }
         if (options.oncePerLine === true) break;
@@ -370,9 +409,12 @@ export async function grepIndex(
     }
   };
 
+  const word = options.word !== undefined && isSourceWord(options.word) ? options.word : null;
   let after: string | null = null;
   for (;;) {
-    const page = index.filePage(after, FILE_WINDOW, prefix);
+    const page: IndexedFile[] = word === null
+      ? index.filePage(after, FILE_WINDOW, prefix)
+      : index.sourceTermFilePage([word], after, FILE_WINDOW, prefix);
     if (page.length === 0) break;
     const sources = await mapWithConcurrency(
       page,
@@ -385,6 +427,8 @@ export async function grepIndex(
     filesSearched += page.length;
     after = page[page.length - 1]?.path ?? null;
   }
+  // The files that were not read are answered for by the index.
+  if (word !== null) filesSearched = index.fileCount(prefix);
 
   const selected = production.groups > 0 ? production : tests;
   const selectedGroups: StructuralGrepGroup[] = [];
@@ -392,6 +436,10 @@ export async function grepIndex(
   let remainingSourceCharacters = Math.max(
     0,
     Math.min(200_000, Math.floor(options.maxSourceCharacters ?? 20_000)),
+  );
+  let remainingHitCharacters = Math.max(
+    0,
+    Math.min(MAX_HIT_CHARACTERS, Math.floor(options.maxHitCharacters ?? HIT_CHARACTERS)),
   );
   const retainedLines = new Map<string, string[]>();
   const linesOf = async (ranked: RankedGroup): Promise<string[]> => {
@@ -409,8 +457,21 @@ export async function grepIndex(
   for (const ranked of selected.ranked()) {
     if (remainingHits <= 0) break;
     const group = ranked.group;
-    const hits = group.hits.slice(0, remainingHits);
+    // A group costs its id and a hit its line. The best groups are listed
+    // until the budget is spent; the first hit is listed whatever it costs,
+    // so that a match is never answered with nothing.
+    const hits: typeof group.hits = [];
+    let cost = group.symbolId.length;
+    for (const hit of group.hits) {
+      if (hits.length >= remainingHits) break;
+      const first = selectedGroups.length === 0 && hits.length === 0;
+      if (!first && cost + hit.text.length > remainingHitCharacters) break;
+      hits.push(hit);
+      cost += hit.text.length;
+    }
+    if (hits.length === 0) break;
     remainingHits -= hits.length;
+    remainingHitCharacters -= cost;
     const lines = await linesOf(ranked);
     const output: StructuralGrepGroup = {
       ...group,

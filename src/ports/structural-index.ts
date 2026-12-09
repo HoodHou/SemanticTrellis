@@ -87,8 +87,9 @@ export interface StructuralIndexReader {
   filePage(afterPath: string | null, limit: number, pathPrefix?: string | null): IndexedFile[];
   /**
    * Like `filePage`, without the files whose text is known to contain none of
-   * the two-character terms. A file whose terms are unknown is returned, so
-   * the page never leaves out a file that could match.
+   * the terms: two-character CJK terms, or words that a name can be. A file
+   * whose terms are unknown is returned, so the page never leaves out a file
+   * that could match.
    */
   sourceTermFilePage(
     terms: readonly string[],
@@ -206,9 +207,10 @@ export interface FileWriteOptions {
   /** Whether the contribution describes a document instead of code. */
   document: boolean;
   /**
-   * Every two-character CJK term of the source text, from `sourceTermsOf`.
-   * Left out when the text is not at hand; the file then counts as one that
-   * may contain any term.
+   * Every two-character CJK term of the source text, from `sourceTermsOf`,
+   * and every word of it that a name can be, from `sourceWordsOf`. Left out
+   * when the text is not at hand; the file then counts as one that may
+   * contain any term.
    */
   sourceTerms?: readonly string[] | undefined;
   /** The cross-layer catalog generation its literal references were built from. */

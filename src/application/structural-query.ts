@@ -542,6 +542,8 @@ async function mentionsOfFocus(
       maxHitsPerGroup: MENTION_SEARCH_LINES,
       skipSpans,
       oncePerLine: true,
+      // Every pattern below has the name between word boundaries.
+      word: name,
     });
 
   const named = `\\b${name}\\b`;

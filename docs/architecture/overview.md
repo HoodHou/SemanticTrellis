@@ -113,12 +113,17 @@ no source is found by the next read. Without Git a read compares the tree
 with the stamp the last scan stored and starts no Git process; in a tree of
 more than 768 directories it walks at most once in ten times the duration of
 a walk, and sooner when a directory that holds source changed, so a new file
-is found within that time. On Windows the MCP server also watches such a tree:
+is found within that time. A scan without Git follows the `.ignore` and
+`.rgignore` files of the tree, as ripgrep does: a directory they ignore is
+not entered, and a change of such a file changes the stamp. On Windows the
+MCP server also watches such a tree:
 while the operating system reports no change since a check found the index
 fresh, a read is answered without checking any file, and a change is seen by
-the next read. The watch is a witness only. A read still checks the tree
-itself every thirty seconds, and a check that finds a change the watch did not
-report retires the watch for the life of the process. Each query
+the next read. The watch is a witness only. The tree itself is still checked
+every thirty seconds, and a check that finds a change the watch did not
+report retires the watch for the life of the process. The server makes that
+check beside its reads, once when it starts and then while reads keep coming,
+so a read seldom waits for it. Each query
 reads the rows it needs through indexes, so its memory follows the size of its
 result instead of the size of the repository. Source reads are verified and
 cached by content hash within a bounded least-recently-used budget, with
@@ -135,8 +140,10 @@ question written in Chinese, Japanese, or Korean is also
 matched against source text at query time: two-character terms found in a
 symbol's body or in the comment directly above its declaration add to its
 score. An index of the two-character terms of each file limits that reading to
-the files that contain one of the question's terms. This keeps MCP and CLI
-behavior consistent while preserving exact stale-source detection.
+the files that contain one of the question's terms. The same index holds the
+words of each file that a name can be, so the search for the lines that name
+a symbol without callers reads only the files that hold the name. This keeps
+MCP and CLI behavior consistent while preserving exact stale-source detection.
 
 The MCP server sends agents a compact view of every read result: a symbol is
 its id, its lines, and its signature, and the text of a result is one line of

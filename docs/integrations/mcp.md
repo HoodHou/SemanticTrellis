@@ -87,8 +87,8 @@ curation need full mode. See
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
 | Tools | 28 | 6 |
-| Tool list, characters | 74,382 | 4,545 |
-| Of which names, descriptions, and input schemas | 16,385 | 3,618 |
+| Tool list, characters | 74,509 | 4,628 |
+| Of which names, descriptions, and input schemas | 17,589 | 3,942 |
 | A result | text and structured content | text |
 
 ## Tracing a call chain
@@ -100,7 +100,7 @@ and then read each file.
 
 | Input | Default | Meaning |
 |---|---|---|
-| `direction` | `both` | `incoming` for callers, `outgoing` for callees |
+| `direction` | `both` | `incoming` for callers, `outgoing` for callees. Words such as `in`, `callers`, and `upstream`, or `out`, `callees`, and `downstream`, are taken for them |
 | `depth` | 1 | Edges to follow from the focus on each side |
 | `limit` | 30 | Symbols to list, nearest to the focus first |
 | `includeBody` | true | Return source |
@@ -210,9 +210,11 @@ A trace still answers where there is no edge to follow:
 Mentions are text, not edges: nothing says that a line means this symbol and
 not another of the same name. They are searched only when callers were asked
 for (`direction` is not `outgoing`, `depth` is at least 1) and the whole trace
-found none, and not in a repository of more than 20,000 indexed files. See
-[ADR 0038](../adr/0038-a-trace-without-callers-still-answers.md) and
-[ADR 0044](../adr/0044-a-trace-shows-what-it-rests-on.md).
+found none, and not in a repository of more than 20,000 indexed files. The
+search reads only the files whose indexed words include the name. See
+[ADR 0038](../adr/0038-a-trace-without-callers-still-answers.md),
+[ADR 0044](../adr/0044-a-trace-shows-what-it-rests-on.md), and
+[ADR 0049](../adr/0049-index-the-words-of-each-file.md).
 
 ## Rules for the agent
 
@@ -329,14 +331,53 @@ On Windows, for a repository without Git, the server watches the directories
 of the repository that a scan enters. While nothing is reported as changed, a
 read is answered without checking the indexed files; a change is seen by the
 next read. The server holds one directory handle for the repository root and
-one for each directory in it that is not excluded, for as long as it runs;
-while it runs the repository root cannot be renamed. It still checks the tree
-itself every thirty seconds, and stops relying on the watch if such a check
-finds a change the watch did not report.
+one for each directory in it that is neither excluded nor ignored, for as
+long as it runs; while it runs the repository root cannot be renamed. The
+tree itself is still checked every thirty seconds, and the server stops
+relying on the watch if such a check finds a change the watch did not report.
 
-Set `SEMANTIC_TRELLIS_WATCH=0` to turn the watch off; every read then checks
-the indexed files, as on other platforms and with Git. See
+The server makes that check beside the calls, so that a call does not wait
+for it: once when it starts, and again every 15 to 20 seconds while calls
+keep coming. A minute after the last call it stops; the next call then makes
+the check itself. See
+[ADR 0048](../adr/0048-check-a-watched-tree-beside-its-reads.md).
+
+Set `SEMANTIC_TRELLIS_WATCH=0` to turn the watch and those checks off; every
+read then checks the indexed files, as on other platforms and with Git. See
 [ADR 0033](../adr/0033-watch-as-a-witness-without-git.md).
+
+## Ignore files in a repository without Git
+
+Without Git, the scan follows the `.ignore` and `.rgignore` files of the
+repository, as ripgrep does, with the rules of a `.gitignore`. A directory
+they ignore is not indexed, not walked, and not watched. A repository that
+keeps a copy of some of its source, build output, or the scratch directories
+of other tools inside its root names them there once, for its searches and
+for this index. With Git the files are the ones Git lists, and these files
+are not read. See
+[ADR 0046](../adr/0046-follow-ignore-files-without-git.md).
+
+Copies of a declaration that no ignore file names are told apart by their
+place: a reference resolves to the copy whose path shares the most
+directories with its own file. See
+[ADR 0047](../adr/0047-the-nearest-copy-is-meant.md).
+
+## Searching text
+
+`semantic_trellis_grep` returns the lines that match, grouped by the symbol
+they are in.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `limit` | 2,000 | Hits to list |
+| `maxHitCharacters` | 40,000 | Budget for the text of the listed hits and the ids of their groups; at most 400,000 |
+| `maxSourceCharacters` | 20,000 | Budget for returned source, when `includeBody` or `contextLines` asks for it |
+
+A hit carries at most 240 characters of its line. A longer line, as a bundled
+or generated file has, is cut to a window around the match, and the hit says
+`truncated: true`; `column` and `matchLength` still refer to the whole line.
+The hits that do not fit a budget are counted in `truncatedHits`. See
+[ADR 0045](../adr/0045-a-search-result-has-a-bound.md).
 
 ## Codex project configuration
 

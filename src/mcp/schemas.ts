@@ -3,7 +3,18 @@ import type { GraphPatch } from "../domain/model.js";
 import {
   STRUCTURAL_REFERENCE_KINDS,
   STRUCTURAL_SYMBOL_KINDS,
+  traceDirectionOf,
 } from "../domain/structural.js";
+
+/**
+ * A direction as a tool takes it, `both` when none is given. The declared
+ * values are the three names; a word that plainly means one of them, such as
+ * `out` or `callers`, is read as that one instead of being refused.
+ */
+export const directionInputSchema = z.preprocess(
+  (value) => typeof value === "string" ? traceDirectionOf(value) ?? value : value,
+  z.enum(["incoming", "outgoing", "both"]).default("both"),
+);
 
 export const sourceReferenceSchema = z.object({
   path: z.string().min(1).describe("Repository-relative source path."),
@@ -318,6 +329,8 @@ export const structuralGrepOutputSchema = z.object({
       hits: z.array(z.object({
         line: z.number().int().positive(),
         text: z.string(),
+        // Set when the line is longer and `text` is the part around the match.
+        truncated: z.literal(true).optional(),
         context: sourceSnippetSchema.optional(),
       })),
     }),

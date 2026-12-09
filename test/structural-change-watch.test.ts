@@ -332,3 +332,111 @@ describe("answering reads from a watch of the tree", () => {
     },
   );
 });
+
+describe("checking a watched tree beside its reads", () => {
+  it("checks the tree at the start, so that the first read is answered by the watch", async () => {
+    const root = await tree();
+    await ensureStructuralIndex(root);
+    const watch = controlledWatch();
+    watchStructuralChanges(root, { watch: watch.start, trustMs: 400, keepCheckedMs: 10_000 });
+
+    // No read has checked the tree under the watch, and none has to.
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root)).toEqual({ state: "watching", answered: 1 });
+    expect(watch.state.started).toBe(1);
+    expect(await found(root, "alpha")).toBe(true);
+  });
+
+  it("repeats the check while reads keep coming, so that its age never makes a read wait", async () => {
+    const root = await tree();
+    await ensureStructuralIndex(root);
+    const watch = controlledWatch();
+    watchStructuralChanges(root, { watch: watch.start, trustMs: 300, keepCheckedMs: 10_000 });
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root).answered).toBe(1);
+
+    // Three times the trust later the watch still answers: the check was repeated.
+    await wait(900);
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root)).toEqual({ state: "watching", answered: 2 });
+  });
+
+  it("leaves the tree alone once no read came for the time asked for", async () => {
+    const root = await tree();
+    await ensureStructuralIndex(root);
+    const watch = controlledWatch();
+    watchStructuralChanges(root, { watch: watch.start, trustMs: 200, keepCheckedMs: 300 });
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root).answered).toBe(1);
+
+    // Long after the last read no check is young enough, so this read makes one.
+    await wait(1_200);
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root)).toEqual({ state: "watching", answered: 1 });
+    // It agreed with the watch, which answers again.
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root).answered).toBe(2);
+  });
+
+  it("leaves a change the watch missed to the next read, which then stops relying on the watch", async () => {
+    const root = await tree();
+    await ensureStructuralIndex(root);
+    const watch = controlledWatch();
+    watchStructuralChanges(root, { watch: watch.start, trustMs: 2_000, keepCheckedMs: 10_000 });
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root).answered).toBe(1);
+
+    // An edit the watch does not report. The trust has not run out when the
+    // next read comes, but a check beside the reads has seen the edit.
+    await appendFile(join(root, "src", "beta.ts"), "export function missed(): number { return 6; }\n");
+    await wait(1_500);
+    expect(await found(root, "missed")).toBe(true);
+    expect(structuralWatchState(root).state).toBe("retired");
+  });
+
+  it("sees a reported change at the next read, as without it", async () => {
+    const root = await tree();
+    await ensureStructuralIndex(root);
+    const watch = controlledWatch();
+    watchStructuralChanges(root, { watch: watch.start, trustMs: 300, keepCheckedMs: 10_000 });
+    await ensureStructuralIndex(root);
+
+    await appendFile(join(root, "src", "alpha.ts"), "export function reported(): number { return 5; }\n");
+    watch.reportContent();
+    await wait(400);
+    expect(await found(root, "reported")).toBe(true);
+    // The watch reported it, so it is kept, and answers once a check agreed.
+    expect(structuralWatchState(root).state).toBe("watching");
+    await ensureStructuralIndex(root);
+    const answered = structuralWatchState(root).answered;
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root).answered).toBe(answered + 1);
+  });
+
+  it("starts no watch for a tree that Git answers for", async () => {
+    const root = await tree();
+    await execFileAsync("git", ["init", "--quiet"], { cwd: root, windowsHide: true });
+    expect((await ensureStructuralIndex(root)).metrics.discoveryMode).toBe("git");
+    const watch = controlledWatch();
+    watchStructuralChanges(root, { watch: watch.start, trustMs: 200, keepCheckedMs: 10_000 });
+
+    await wait(300);
+    expect(watch.state.started).toBe(0);
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root)).toEqual({ state: "off", answered: 0 });
+  });
+
+  it("waits for the first read where there is no index yet", async () => {
+    const root = await tree();
+    const watch = controlledWatch();
+    watchStructuralChanges(root, { watch: watch.start, trustMs: 300, keepCheckedMs: 10_000 });
+    await wait(150);
+    expect(watch.state.started).toBe(0);
+
+    // The first read builds the index and checks the tree under the watch.
+    await ensureStructuralIndex(root);
+    await ensureStructuralIndex(root);
+    expect(structuralWatchState(root).state).toBe("watching");
+    expect(structuralWatchState(root).answered).toBeGreaterThanOrEqual(1);
+  });
+});

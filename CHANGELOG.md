@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.16.0 - 2026-12-09
+
+### Fixed
+
+- A search hit carried its whole line, so one search of a bundled or
+  generated file could return megabytes. A hit now carries at most 240
+  characters of its line, around the match, and says `truncated` when the
+  line is longer. A search also has a budget for its hits,
+  `maxHitCharacters`, 40,000 by default; the CLI takes
+  `--max-hit-characters`. See ADR 0045.
+- `direction` of the trace and graph tools and `--direction` of the CLI also
+  take the words agents write for it: `in`, `callers`, `upstream`, and others
+  for `incoming`; `out`, `callees`, `downstream`, and others for `outgoing`.
+  The declared input is unchanged.
+- A scan of a tree without Git read no ignore file, so a directory that the
+  owners of the tree had excluded from their searches was indexed all the
+  same. It now follows the `.ignore` and `.rgignore` files of the tree, as
+  ripgrep does. With Git nothing changes. See ADR 0046.
+- A bare type name, as in `new Settings()`, was resolved to a type of that
+  name outside every namespace before the scopes around the reference were
+  asked. The scopes are now asked first, as the languages do.
+
+### Added
+
+- A reference that several copies of one declaration answer resolves to the
+  copy nearest to it: the one whose path shares the most directories with
+  the file of the reference. Copies are declarations of the same kind, the
+  same qualified name, and the same file name. Copies that are equally near
+  leave the reference ambiguous, as before. See ADR 0047.
+- The MCP server checks a watched tree beside the calls: once when it
+  starts, and again every 15 to 20 seconds while calls keep coming, until a
+  minute after the last one. A call no longer waits for the check that the
+  watch rests on. See ADR 0048.
+- The index holds the words of each file. The search for the lines that name
+  a symbol without callers reads only the files that hold the name. See
+  ADR 0049.
+
+### Changed
+
+- The structural cache schema is version 13 and the resolver version is 4.
+  Every index is rebuilt once.
+- The symbols that carry a value type have an index on it. The members that
+  hold a type, which a trace without callers asks for, are read from it.
+- The input schema of the search tool is 83 characters longer. The tool list
+  is 74,509 characters in full mode and 4,628 in query mode.
+
+### Notes
+
+- Measured on a copy of the source files of a private repository without
+  Git that holds a mirror of one of its projects, 16,217 files: with its
+  `.rgignore` followed, 13,994 files are indexed. Edges went from 185,660 to
+  304,013 and the references that find more than one declaration from
+  306,168 to 104,049. No reference that had a target lost it. Without the
+  ignore file the nearest copy alone gives 365,109 edges.
+- In one process that watches that tree, as the MCP server does: the first
+  call took 238 ms and takes 11 ms; a call after the check ran out took
+  207 to 231 ms and takes 3 to 5 ms; a trace of a method without callers
+  took 0.8 seconds for a rare name and 2 seconds for a common one, and takes
+  20 ms and 35 ms.
+- A walk of that repository itself enters 13,112 directories instead of
+  42,542 and takes 0.63 seconds instead of 1.4 to 1.7.
+- An agent test on that copy, Codex CLI at low effort, four questions, three
+  sessions each: a session made 6.8 requests where release 0.15.0 made 7.8,
+  used 213,100 tokens where it used 279,807, and took 43 seconds where it
+  took 57. The question that asks for the callers of a method whose name
+  many types declare went from 533,068 tokens a session to 342,257, and its
+  sessions from 83 searches and reads to 19. Two of the four questions are
+  unchanged. See ADR 0047.
+- Not changed: the search tool and a trace that starts from a text still
+  read every indexed file, and the outline of a file has no bound.
+
 ## 0.15.0 - 2026-12-09
 
 ### Added
