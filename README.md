@@ -99,6 +99,7 @@ The current implementation provides a working local vertical slice:
 - audit graph integrity and source coverage;
 - expose the workflow through the `strellis` CLI.
 - expose the curated graph and guarded maintenance workflow over MCP.
+- teach an agent the reads through an agent skill that runs the CLI.
 - drive a resumable, full-repository AI review through an MCP-connected Agent.
 
 Agent-driven AI bootstrap, TypeScript, JavaScript, C#, Python, and Lua structural
@@ -208,6 +209,35 @@ reverse index limits edge re-resolution to changed and affected files.
 See [MCP integration](docs/integrations/mcp.md) for Codex and generic host
 configuration.
 
+## Agent skill
+
+MCP is one way to give an agent these reads. The skill in
+[`skills/semantic-trellis`](skills/semantic-trellis/SKILL.md) is another: it
+teaches the agent which read answers which question and how to read a
+repository with them, and the agent runs the CLI in its shell. Claude Code,
+Codex, and other hosts that read `SKILL.md` folders load it when a task
+matches.
+
+```bash
+npm install && npm run build && npm link
+cp -r skills/semantic-trellis ~/.claude/skills/    # or ~/.codex/skills/
+```
+
+The skill runs each read with `--agent`, which prints the text the MCP read
+tool returns for the same input, from the same code:
+
+```bash
+strellis trace Session.Submit --agent
+strellis grep "LOGIN_FAILED" --agent; strellis ask "retry after reconnect" --agent
+```
+
+In an agent test on the 4,279-file C# and Lua repository, a session with the
+skill named in the prompt cost what it costs with the MCP server and its
+trace-first rule, or less: Claude Code 94,304 tokens against 97,135, Codex
+195,590 against 222,806, at the same accuracy. See
+[Agent skill](docs/integrations/skill.md) for the install per host, the
+sandbox, and the test.
+
 ## Repository layout
 
 ```text
@@ -223,6 +253,8 @@ src/
 docs/
   adr/               Architecture decision records
   architecture/      System and storage design
+skills/
+  semantic-trellis/  Agent skill that reads through the CLI
 test/                 Domain and end-to-end tests
 ```
 
@@ -249,6 +281,7 @@ intended to be reviewed and committed.
 - [Storage model](docs/architecture/storage-model.md)
 - [Roadmap](docs/roadmap.md)
 - [MCP integration](docs/integrations/mcp.md)
+- [Agent skill](docs/integrations/skill.md)
 - [AI bootstrap](docs/ai-bootstrap.md)
 - [Artifact projections](docs/artifact-projections.md)
 - [Contributing](CONTRIBUTING.md)

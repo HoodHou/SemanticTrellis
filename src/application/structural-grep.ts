@@ -588,7 +588,10 @@ export async function grepStructure(
     return await withStructuralIndex(
       root,
       { refresh: options.refresh === true, repairStale: options.repairStale !== false },
-      (index) => grepIndex(root, pattern, index, options),
+      async (index, build) => {
+        const result = await grepIndex(root, pattern, index, options);
+        return build.readOnly === true ? { ...result, readOnly: true as const } : result;
+      },
     );
   } catch (error) {
     if (options.repairStale === false || !isStaleSourceError(error)) throw error;

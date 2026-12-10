@@ -16,7 +16,7 @@ import {
   compactGrep,
   compactSymbolSearch,
   compactTrace,
-} from "../src/mcp/compact.js";
+} from "../src/application/agent-views.js";
 import {
   fileSymbolsOutputSchema,
   structuralAskOutputSchema,

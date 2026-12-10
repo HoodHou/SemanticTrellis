@@ -4,11 +4,11 @@ import type {
   TraceMentions,
   TraceOwner,
   TraceResult,
-} from "../application/structural-query.js";
+} from "./structural-query.js";
 import type {
   StructuralAskResult,
   StructuralSymbolSearchResult,
-} from "../application/structural-search.js";
+} from "./structural-search.js";
 import {
   regularSymbolId,
   type StructuralBuildMetrics,
@@ -26,7 +26,9 @@ import { traceReadingOrder } from "../structural/queries.js";
  * each path and symbol id several times, which made a file outline larger than
  * the file it describes. These views say each fact once. A symbol id already
  * holds the path, the kind, and the qualified name, so they are not repeated
- * next to it. The CLI and the library keep the complete results.
+ * next to it. The MCP read tools and `strellis --agent` return these views
+ * through `agent-read.ts`; the CLI otherwise and the library keep the complete
+ * results.
  */
 
 export interface CompactSymbol {
@@ -101,6 +103,15 @@ function refreshed(build: StructuralBuildMetrics): { refreshed?: CompactRefresh 
   };
 }
 
+/**
+ * Set when the index could not be written where the read ran, as in a
+ * read-only sandbox, so the read used it as stored without checking for
+ * changed files; absent otherwise.
+ */
+function readOnlyIndex(source: { readOnly?: true | undefined }): { readOnlyIndex?: true } {
+  return source.readOnly === true ? { readOnlyIndex: true } : {};
+}
+
 /** A symbol listed under the path of its file. */
 function compactFileSymbol(symbol: StructuralSymbol): CompactFileSymbol {
   return {
@@ -129,6 +140,7 @@ export function compactFileSymbols(result: FileSymbolsResult) {
     symbols: result.symbols.map(compactFileSymbol),
     sourceContexts: result.sourceContexts.map(compactSource),
     ...refreshed(result.build),
+    ...readOnlyIndex(result.build),
   };
 }
 
@@ -329,6 +341,7 @@ export function compactTrace(result: TraceResult) {
       })),
     },
     ...refreshed(result.build),
+    ...readOnlyIndex(result.build),
   };
 }
 
@@ -341,6 +354,7 @@ export function compactGrep(result: StructuralGrepResult) {
     symbolAttributionRate: result.symbolAttributionRate,
     curatedAttributionRate: result.curatedAttributionRate,
     queryDurationMs: result.queryDurationMs,
+    ...readOnlyIndex(result),
     groups: result.groups.map((group) => ({
       symbol: group.symbolId,
       inDegree: group.inDegree,
@@ -392,6 +406,7 @@ export function compactSymbolSearch(result: StructuralSymbolSearchResult) {
     query: result.query,
     hits: compactHits(result),
     ...refreshed(result.build),
+    ...readOnlyIndex(result.build),
   };
 }
 
@@ -403,5 +418,6 @@ export function compactAsk(result: StructuralAskResult) {
     calleeCruxes: result.calleeCruxes.map(compactSource),
     curatedNodes: result.curatedNodes,
     ...refreshed(result.build),
+    ...readOnlyIndex(result.build),
   };
 }

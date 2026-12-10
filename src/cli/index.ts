@@ -3,6 +3,11 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  agentAsk,
+  agentFileSymbols,
+  agentGrep,
+  agentSymbolSearch,
+  agentTrace,
   askProject,
   auditProject,
   buildStructuralIndex,
@@ -36,11 +41,12 @@ Usage:
   strellis audit [repository]
   strellis status [repository]
   strellis structure [repository] [--json]
-  strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--max-hit-characters N] [--json]
-  strellis symbols <file> [repository] [--offset N] [--max-symbol-characters N] [--include-body] [--json]
+  strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--max-hit-characters N] [--json | --agent]
+  strellis symbols <file> [repository] [--offset N] [--max-symbol-characters N] [--include-body] [--json | --agent]
   strellis trace <symbol or text> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--json]
-  strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--json]
-  strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--json]
+  strellis trace <symbol> [repository] --agent [--direction incoming|outgoing|both] [--depth N] [--limit N] [--no-body]
+  strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--json | --agent]
+  strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--json | --agent]
   strellis mcp [repository] [--mode query]
   strellis version
   strellis help
@@ -62,6 +68,12 @@ Lifecycle:
   search-symbols  Rank structural symbols by natural-language terms and graph importance.
   ask        Return ranked symbols, callee cruxes, curated nodes, and bounded source.
   mcp        Serve SemanticTrellis tools and resources over stdio.
+
+For agents:
+  --agent    Print one line of the compact JSON that the MCP read tools return,
+             with their defaults. A trace then takes two levels in both
+             directions with bounded source, and a text that names no symbol
+             is a miss. The agent skill in skills/semantic-trellis uses this.
 `;
 
 export interface CliIo {
@@ -114,6 +126,19 @@ function positiveInteger(value: string | undefined, fallback: number, option: st
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`${option} must be a non-negative integer.`);
   return parsed;
+}
+
+/** An integer option that leaves the default to the agent read when absent. */
+function optionalInteger(parsed: ParsedArguments, option: string): number | undefined {
+  const value = parsed.options.get(option);
+  return value === undefined ? undefined : positiveInteger(value, 0, option);
+}
+
+function symbolKindsOf(parsed: ParsedArguments): string[] | undefined {
+  const value = parsed.options.get("--kinds");
+  return value === undefined
+    ? undefined
+    : value.split(",").map((kind) => kind.trim()).filter(Boolean);
 }
 
 export async function runCli(args: string[], io: CliIo = consoleIo): Promise<number> {
@@ -282,6 +307,21 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         );
         const pattern = parsed.positionals[0];
         if (pattern === undefined) throw new Error("grep requires a pattern.");
+        if (parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(await agentGrep(rootFrom(parsed.positionals[1]), pattern, {
+            fixed: parsed.flags.has("--fixed") || !parsed.flags.has("--regex"),
+            ignoreCase: parsed.flags.has("--ignore-case") || parsed.flags.has("-i"),
+            pathPrefix: parsed.options.get("--in"),
+            symbolKinds: symbolKindsOf(parsed),
+            limit: optionalInteger(parsed, "--limit"),
+            maxHitsPerGroup: optionalInteger(parsed, "--max-hits-per-group"),
+            maxHitCharacters: optionalInteger(parsed, "--max-hit-characters"),
+            contextLines: optionalInteger(parsed, "--context-lines"),
+            includeBody: parsed.flags.has("--include-body"),
+            maxSourceCharacters: optionalInteger(parsed, "--max-source-characters"),
+          })));
+          return 0;
+        }
         const result = await grepStructure(rootFrom(parsed.positionals[1]), pattern, {
           fixed: parsed.flags.has("--fixed") || !parsed.flags.has("--regex"),
           ignoreCase: parsed.flags.has("--ignore-case") || parsed.flags.has("-i"),
@@ -345,6 +385,14 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         );
         const file = parsed.positionals[0];
         if (file === undefined) throw new Error("symbols requires a file path or unique basename.");
+        if (parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(await agentFileSymbols(rootFrom(parsed.positionals[1]), file, {
+            offset: optionalInteger(parsed, "--offset"),
+            includeBody: parsed.flags.has("--include-body"),
+            maxSourceCharacters: optionalInteger(parsed, "--max-source-characters"),
+          })));
+          return 0;
+        }
         const result = await getFileSymbols(
           rootFrom(parsed.positionals[1]),
           file,
@@ -390,12 +438,26 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
       case "trace": {
         const parsed = parseArguments(
           rest,
-          new Set(["--direction", "--depth", "--max-source-characters"]),
+          new Set(["--direction", "--depth", "--limit", "--max-source-characters"]),
         );
         const query = parsed.positionals[0];
         if (query === undefined) throw new Error("trace requires a symbol ID, a name, or a text.");
-        const direction = traceDirectionOf(parsed.options.get("--direction") ?? "incoming");
+        const agent = parsed.flags.has("--agent");
+        // An agent trace goes both ways unless told otherwise, as the MCP tool does.
+        const direction = traceDirectionOf(
+          parsed.options.get("--direction") ?? (agent ? "both" : "incoming"),
+        );
         if (direction === null) throw new Error("--direction must be incoming, outgoing, or both.");
+        if (agent) {
+          io.out(JSON.stringify(await agentTrace(rootFrom(parsed.positionals[1]), query, {
+            direction,
+            depth: optionalInteger(parsed, "--depth"),
+            limit: optionalInteger(parsed, "--limit"),
+            includeBody: !parsed.flags.has("--no-body"),
+            maxSourceCharacters: optionalInteger(parsed, "--max-source-characters"),
+          })));
+          return 0;
+        }
         // Past the depth, the chain as far as it goes.
         const follow = parsed.flags.has("--follow");
         const result = await traceProjectStructure(
@@ -528,6 +590,13 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         const parsed = parseArguments(rest, new Set(["--limit", "--in"]));
         const query = parsed.positionals[0];
         if (query === undefined) throw new Error("search-symbols requires a query.");
+        if (parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(await agentSymbolSearch(rootFrom(parsed.positionals[1]), query, {
+            limit: optionalInteger(parsed, "--limit"),
+            pathPrefix: parsed.options.get("--in"),
+          })));
+          return 0;
+        }
         const result = await searchProjectSymbols(
           rootFrom(parsed.positionals[1]),
           query,
@@ -554,6 +623,16 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         );
         const query = parsed.positionals[0];
         if (query === undefined) throw new Error("ask requires a query.");
+        if (parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(await agentAsk(rootFrom(parsed.positionals[1]), query, {
+            limit: optionalInteger(parsed, "--limit"),
+            pathPrefix: parsed.options.get("--in"),
+            includeBody: !parsed.flags.has("--no-body"),
+            fullBody: parsed.flags.has("--full"),
+            maxSourceCharacters: optionalInteger(parsed, "--max-source-characters"),
+          })));
+          return 0;
+        }
         const result = await askProject(rootFrom(parsed.positionals[1]), query, {
           limit: positiveInteger(parsed.options.get("--limit"), 4, "--limit"),
           ...(parsed.options.has("--in")
