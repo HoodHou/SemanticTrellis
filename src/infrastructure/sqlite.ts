@@ -98,5 +98,6 @@ export function sqliteErrorCode(error: unknown): number | null {
 }
 
 export const SQLITE_CANTOPEN = 14;
+export const SQLITE_READONLY = 8;
 export const SQLITE_CORRUPT = 11;
 export const SQLITE_NOTADB = 26;

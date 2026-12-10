@@ -37,6 +37,7 @@ import {
   SQLITE_CANTOPEN,
   SQLITE_CORRUPT,
   SQLITE_NOTADB,
+  SQLITE_READONLY,
   openSqliteDatabase,
   openStoredSqliteDatabase,
   sqliteErrorCode,
@@ -1852,6 +1853,17 @@ function isUnreadable(error: unknown): boolean {
   return code === SQLITE_CORRUPT || code === SQLITE_NOTADB;
 }
 
+/**
+ * True when the index failed to open because its folder cannot be written,
+ * as in a read-only sandbox: SQLite cannot create the files of the
+ * write-ahead log beside it. Windows reports that as SQLITE_CANTOPEN, Linux
+ * as SQLITE_READONLY.
+ */
+function isUnwritableFolder(error: unknown): boolean {
+  const code = sqliteErrorCode(error);
+  return code === SQLITE_CANTOPEN || code === SQLITE_READONLY;
+}
+
 function removeDatabaseFiles(path: string): void {
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
     rmSync(`${path}${suffix}`, { force: true });
@@ -1925,7 +1937,7 @@ export function openStructuralStore(root: string): SqliteStructuralStore | null 
       // Nothing more can be released.
     }
     if (isUnreadable(error)) return null;
-    if (sqliteErrorCode(error) === SQLITE_CANTOPEN) {
+    if (isUnwritableFolder(error)) {
       const stored = openStoredStructuralStore(path);
       if (stored !== null) return stored;
     }
@@ -1979,7 +1991,7 @@ export function createStructuralStore(root: string): SqliteStructuralStore {
       } catch {
         // Nothing more can be released.
       }
-      if (sqliteErrorCode(error) === SQLITE_CANTOPEN) {
+      if (isUnwritableFolder(error)) {
         throw new Error(
           `The structural index cannot be written in ${dirname(path)}, as in a read-only sandbox. ` +
             "Build or refresh it where that folder can be written, with `strellis structure`.",

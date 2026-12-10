@@ -29,7 +29,8 @@
 
 ### Fixed
 
-- A read failed with "unable to open database file" where the folder of the
+- A read failed with "unable to open database file" on Windows, and with
+  "attempt to write a readonly database" on Linux, where the folder of the
   index cannot be written, as in the read-only sandbox in which Codex runs
   an agent's shell commands: SQLite creates a shared-memory file beside an
   index in write-ahead-log mode for every reader. Such a read now opens the

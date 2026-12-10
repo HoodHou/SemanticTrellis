@@ -1,5 +1,5 @@
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -141,13 +141,26 @@ describe("strellis --agent", () => {
     expect(plain.out.join("\n")).toContain("No symbol carries that name.");
   });
 
-  it("reads an index it cannot write as stored, and says so", async () => {
+  // Root writes a read-only folder, so the test needs another user there.
+  it.skipIf(process.getuid?.() === 0)("reads an index it cannot write as stored, and says so", async () => {
     const root = await fixture();
-    // A directory where SQLite puts the shared memory of the write-ahead log:
-    // SQLite cannot create that file, as in the read-only sandbox of an agent
-    // host, where every ordinary open of the index fails.
-    await mkdir(join(root, ".semantic-trellis", "local", "structural-index.sqlite-shm"));
+    const local = join(root, ".semantic-trellis", "local");
+    // In the read-only sandbox of an agent host, SQLite cannot create the
+    // files of the write-ahead log beside the index, and every ordinary open
+    // fails. Windows refuses a directory in the place of the shared-memory
+    // file; Linux opens that read-only and reads on, so there the folder is
+    // made read-only, as the sandbox makes it.
+    const windows = process.platform === "win32";
+    if (windows) await mkdir(join(local, "structural-index.sqlite-shm"));
+    else await chmod(local, 0o555);
+    try {
+      await readUnwritableIndex(root);
+    } finally {
+      if (!windows) await chmod(local, 0o755);
+    }
+  });
 
+  async function readUnwritableIndex(root: string): Promise<void> {
     const trace = await cli(["trace", "caller", root, "--agent"]);
     expect(trace.error).toEqual([]);
     expect(trace.code).toBe(0);
@@ -174,7 +187,7 @@ describe("strellis --agent", () => {
     const build = await cli(["structure", root]);
     expect(build.code).not.toBe(0);
     expect(build.error.join("\n")).toContain("cannot be written");
-  });
+  }
 
   it("says that a repository without a configuration needs init", async () => {
     const root = await mkdtemp(join(tmpdir(), "semantic-trellis-cli-agent-"));

@@ -77,8 +77,13 @@ the test machine makes it read-only. There, on a copy of the 4,279-file
 repository, every read failed with "unable to open database file": the index
 is in write-ahead-log mode, and SQLite creates a shared-memory file beside it
 for every reader, also for one that opens it read-only. Opened as immutable,
-the same trace answered in 198 ms. A test reproduces the failure on every
-platform with a directory in the place of that file.
+the same trace answered in 198 ms. On Linux, where SQLite 3.22 was tried as
+a user who cannot write the folder, the ordinary read failed with "attempt to
+write a readonly database" and the immutable read worked; the fallback takes
+both errors. A test reproduces the failure on Windows with a directory in the
+place of the shared-memory file, which Windows refuses to open, and on Linux
+and macOS with a folder that cannot be written; Linux opens such a directory
+read-only and reads on.
 
 ### The skill with agents
 
