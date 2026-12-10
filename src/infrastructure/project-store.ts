@@ -232,7 +232,23 @@ export async function fileExists(path: string): Promise<boolean> {
 }
 
 export async function loadConfig(root: string): Promise<ProjectConfig> {
-  return parseConfig(await readJsonFile(projectLayout(root).configFile));
+  const path = projectLayout(root).configFile;
+  try {
+    return parseConfig(await readJsonFile(path));
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT")) {
+      throw error;
+    }
+    // Keeps the code, which callers test for a missing file.
+    throw Object.assign(
+      new Error(
+        `${root} is not a SemanticTrellis project: ${path} does not exist. ` +
+          "Run `strellis init` there first.",
+        { cause: error },
+      ),
+      { code: "ENOENT" },
+    );
+  }
 }
 
 export async function loadGraph(root: string): Promise<CuratedGraph> {

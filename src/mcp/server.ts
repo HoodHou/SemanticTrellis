@@ -3,28 +3,23 @@ import { resolve } from "node:path";
 import * as z from "zod/v4";
 import {
   applyValidatedCurationPatch,
-  askProject,
   auditProject,
   buildStructuralIndex,
   finishAgentBootstrap,
   getAgentBootstrapStatus,
   getBootstrapCurationContext,
-  getFileSymbols,
   getNextBootstrapRollups,
   getNextBootstrapSourceBatch,
   getProjectionStatus,
   buildReviewContext,
-  grepStructure,
   listUnsupportedArtifacts,
   previewAgentBootstrap,
   projectStatus,
   registerArtifactProjection,
-  searchProjectSymbols,
   startAgentBootstrap,
   submitBootstrapChunkSummaries,
   submitBootstrapFileSummaries,
   syncProject,
-  traceProjectStructure,
   validateArtifactProjection,
   validateCurationPatch,
 } from "../application/index.js";
@@ -33,12 +28,21 @@ import { STRUCTURAL_SYMBOL_KINDS } from "../domain/structural.js";
 import { loadGraph, loadReviewQueue } from "../infrastructure/project-store.js";
 import { VERSION } from "../version.js";
 import {
-  compactAsk,
-  compactFileSymbols,
-  compactGrep,
-  compactSymbolSearch,
-  compactTrace,
-} from "./compact.js";
+  AGENT_ASK_LIMIT,
+  AGENT_GREP_HIT_CHARACTERS,
+  AGENT_GREP_HITS_PER_GROUP,
+  AGENT_GREP_LIMIT,
+  AGENT_SOURCE_CHARACTERS,
+  AGENT_SYMBOL_SEARCH_LIMIT,
+  AGENT_TRACE_DEPTH,
+  AGENT_TRACE_SOURCE_CHARACTERS,
+  AGENT_TRACE_SYMBOLS,
+  agentAsk,
+  agentFileSymbols,
+  agentGrep,
+  agentSymbolSearch,
+  agentTrace,
+} from "../application/agent-read.js";
 import {
   applyOutputSchema,
   agentBootstrapStartOutputSchema,
@@ -97,21 +101,8 @@ const INSTRUCTIONS = [
 
 const QUERY_INSTRUCTIONS = `One fixed repository, read-only. ${READING} ${ASKING} ${ANSWERING}`;
 
-// What a trace returns of the source unless the caller says otherwise: the
-// focus and its nearest callers and callees, in about the room of three
-// ordinary file reads. A longer symbol is cut to its share; a caller is shown
-// around its reference to the symbol it reaches.
-const TRACE_SOURCE_CHARACTERS = 8_000;
-const TRACE_FOCUS_LINES = 120;
-const TRACE_NEIGHBOR_LINES = 30;
-// The most symbols a trace lists unless the caller says otherwise, nearest to
-// the focus first. A helper that half a repository calls otherwise answers
-// with every caller; the result says how many were left out.
-const TRACE_SYMBOLS = 30;
-// The levels a trace takes unless the caller says otherwise. With one level an
-// agent asked for the next in a request of its own; two took 1.8 requests out
-// of a session of 9.9. See ADR 0053.
-const TRACE_DEPTH = 2;
+// The read tools call the reads of `agent-read.ts` with these defaults, the
+// same ones `strellis --agent` uses. See ADR 0054.
 
 /** The tools an agent needs to read a repository; none of them writes. */
 export const QUERY_TOOLS: readonly string[] = [
@@ -708,12 +699,12 @@ export function createSemanticTrellisMcpServer(
         ignoreCase: z.boolean().default(false),
         pathPrefix: z.string().optional(),
         symbolKinds: z.array(z.enum(STRUCTURAL_SYMBOL_KINDS)).optional(),
-        limit: z.number().int().min(1).max(5_000).default(2_000),
-        maxHitsPerGroup: z.number().int().min(1).max(500).default(50),
-        maxHitCharacters: z.number().int().min(0).max(400_000).default(40_000),
+        limit: z.number().int().min(1).max(5_000).default(AGENT_GREP_LIMIT),
+        maxHitsPerGroup: z.number().int().min(1).max(500).default(AGENT_GREP_HITS_PER_GROUP),
+        maxHitCharacters: z.number().int().min(0).max(400_000).default(AGENT_GREP_HIT_CHARACTERS),
         contextLines: z.number().int().min(0).max(20).default(0),
         includeBody: z.boolean().default(false),
-        maxSourceCharacters: z.number().int().min(0).max(200_000).default(20_000),
+        maxSourceCharacters: z.number().int().min(0).max(200_000).default(AGENT_SOURCE_CHARACTERS),
       }),
       outputSchema: structuralGrepOutputSchema,
       annotations: {
@@ -735,22 +726,18 @@ export function createSemanticTrellisMcpServer(
       includeBody,
       maxSourceCharacters,
     }) =>
-      safe(async () => compactGrep(
-        await grepStructure(root, pattern, {
-          fixed,
-          ignoreCase,
-          ...(pathPrefix === undefined ? {} : { pathPrefix }),
-          ...(symbolKinds === undefined ? {} : { symbolKinds }),
-          limit,
-          maxHitsPerGroup,
-          maxHitCharacters,
-          contextLines,
-          includeBody,
-          maxSourceCharacters,
-          refresh: false,
-          repairStale: true,
-        }),
-      )),
+      safe(async () => agentGrep(root, pattern, {
+        fixed,
+        ignoreCase,
+        pathPrefix,
+        symbolKinds,
+        limit,
+        maxHitsPerGroup,
+        maxHitCharacters,
+        contextLines,
+        includeBody,
+        maxSourceCharacters,
+      })),
   );
 
   registerTool(
@@ -763,7 +750,7 @@ export function createSemanticTrellisMcpServer(
         file: z.string().min(1),
         offset: z.number().int().min(0).default(0),
         includeBody: z.boolean().default(false),
-        maxSourceCharacters: z.number().int().min(0).max(200_000).default(20_000),
+        maxSourceCharacters: z.number().int().min(0).max(200_000).default(AGENT_SOURCE_CHARACTERS),
       }),
       outputSchema: fileSymbolsOutputSchema,
       annotations: {
@@ -775,14 +762,7 @@ export function createSemanticTrellisMcpServer(
     // The budget of an outline is not an input of the tool. A model that is
     // shown one sets it by guess, and a guess that is too low costs a call.
     async ({ file, offset, includeBody, maxSourceCharacters }) =>
-      safe(async () => compactFileSymbols(
-        await getFileSymbols(root, file, false, {
-          offset,
-          includeBody,
-          maxSourceCharacters,
-          repairStale: true,
-        }),
-      )),
+      safe(async () => agentFileSymbols(root, file, { offset, includeBody, maxSourceCharacters })),
   );
 
   registerTool(
@@ -794,10 +774,10 @@ export function createSemanticTrellisMcpServer(
       inputSchema: z.object({
         query: z.string().min(1),
         direction: directionInputSchema,
-        depth: z.number().int().min(0).max(8).default(TRACE_DEPTH),
-        limit: z.number().int().min(1).max(5_000).default(TRACE_SYMBOLS),
+        depth: z.number().int().min(0).max(8).default(AGENT_TRACE_DEPTH),
+        limit: z.number().int().min(1).max(5_000).default(AGENT_TRACE_SYMBOLS),
         includeBody: z.boolean().default(true),
-        maxSourceCharacters: z.number().int().min(0).max(200_000).default(TRACE_SOURCE_CHARACTERS),
+        maxSourceCharacters: z.number().int().min(0).max(200_000).default(AGENT_TRACE_SOURCE_CHARACTERS),
       }),
       outputSchema: structuralTraceOutputSchema,
       annotations: {
@@ -807,21 +787,13 @@ export function createSemanticTrellisMcpServer(
       },
     },
     async ({ query, direction, depth, limit, includeBody, maxSourceCharacters }) =>
-      safe(async () => compactTrace(
-        await traceProjectStructure(root, query, direction, depth, false, {
-          includeBody,
-          maxSourceCharacters,
-          focusLines: TRACE_FOCUS_LINES,
-          neighborLines: TRACE_NEIGHBOR_LINES,
-          maxSymbols: limit,
-          // A query that names no symbol stays a miss here. The CLI and the
-          // library start such a trace from the symbols that hold the query
-          // as text; agents that were told to do so made no fewer requests
-          // and read more. See ADR 0042.
-          maxAnchors: 0,
-          repairStale: true,
-        }),
-      )),
+      safe(async () => agentTrace(root, query, {
+        direction,
+        depth,
+        limit,
+        includeBody,
+        maxSourceCharacters,
+      })),
   );
 
   registerTool(
@@ -832,7 +804,7 @@ export function createSemanticTrellisMcpServer(
         "Rank symbols by natural-language terms.",
       inputSchema: z.object({
         query: z.string().min(1),
-        limit: z.number().int().min(1).max(100).default(20),
+        limit: z.number().int().min(1).max(100).default(AGENT_SYMBOL_SEARCH_LIMIT),
         pathPrefix: z.string().optional(),
       }),
       outputSchema: structuralSymbolSearchOutputSchema,
@@ -843,16 +815,7 @@ export function createSemanticTrellisMcpServer(
       },
     },
     async ({ query, limit, pathPrefix }) =>
-      safe(async () => compactSymbolSearch(
-        await searchProjectSymbols(
-          root,
-          query,
-          limit,
-          false,
-          true,
-          pathPrefix ?? null,
-        ),
-      )),
+      safe(async () => agentSymbolSearch(root, query, { limit, pathPrefix })),
   );
 
   registerTool(
@@ -863,7 +826,7 @@ export function createSemanticTrellisMcpServer(
         "Answer with ranked symbols, short source, up to two callee cruxes, and matching curated nodes.",
       inputSchema: z.object({
         query: z.string().min(1),
-        limit: z.number().int().min(1).max(50).default(4),
+        limit: z.number().int().min(1).max(50).default(AGENT_ASK_LIMIT),
         pathPrefix: z.string().optional(),
         includeBody: z.boolean().default(true),
         fullBody: z.boolean().default(false),
@@ -877,17 +840,13 @@ export function createSemanticTrellisMcpServer(
       },
     },
     async ({ query, limit, pathPrefix, includeBody, fullBody, maxSourceCharacters }) =>
-      safe(async () => compactAsk(
-        await askProject(root, query, {
-          limit,
-          ...(pathPrefix === undefined ? {} : { pathPrefix }),
-          includeBody,
-          fullBody,
-          ...(maxSourceCharacters === undefined ? {} : { maxSourceCharacters }),
-          refresh: false,
-          repairStale: true,
-        }),
-      )),
+      safe(async () => agentAsk(root, query, {
+        limit,
+        pathPrefix,
+        includeBody,
+        fullBody,
+        maxSourceCharacters,
+      })),
   );
 
   registerTool(

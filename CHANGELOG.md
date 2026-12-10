@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.18.0 - 2026-12-10
+
+### Added
+
+- An agent skill, `skills/semantic-trellis`, gives an agent the reads
+  without an MCP server. It tells the agent when to use them, which read
+  answers which question, and how to read a repository with them: trace
+  first, send every command together, read the returned source before asking
+  for more, cross a language boundary with a name the source shows, and
+  answer once the source is enough. It names the mistakes seen in agent runs.
+  Its references explain the fields of each result, the options, and how the
+  curated graph is kept current. It writes nothing without the user's
+  approval. Claude Code and Codex load it from their skill folders. In an
+  agent test on four questions, eight sessions an arm, a session with the
+  skill named in the prompt cost 94,304 tokens in Claude Code and 195,590 in
+  Codex, where the MCP server with its trace-first rule cost 97,135 and
+  222,806, at the same accuracy. Without its name the agents loaded the
+  skill in 15 of 16 sessions and cost up to 1.6 requests more. See
+  `docs/integrations/skill.md` and ADR 0054.
+- `strellis grep`, `symbols`, `trace`, `search-symbols`, and `ask` take
+  `--agent`. They then print one line: the text the MCP read tool of the
+  same name returns for the same input, with its defaults. A trace goes both
+  ways, two levels, with source, and a text that names no symbol is a miss.
+  `strellis trace` takes `--limit` and `--no-body` with it. An `--agent`
+  trace takes about 140 ms on a 962-file repository, about 105 ms of it to
+  start Node.js.
+
+### Fixed
+
+- A read failed with "unable to open database file" where the folder of the
+  index cannot be written, as in the read-only sandbox in which Codex runs
+  an agent's shell commands: SQLite creates a shared-memory file beside an
+  index in write-ahead-log mode for every reader. Such a read now opens the
+  index as it is stored, does not check for changed files, and says
+  `"readOnlyIndex": true`; the library sets `readOnly` on the build metrics
+  and on a grep result. A build there says that the folder cannot be written.
+  This needs Node.js 22.15 or later. See ADR 0054.
+- A command run in a repository without `.semantic-trellis/config.json`
+  failed with the bare `ENOENT` of that file. It now says that the
+  repository is not a SemanticTrellis project and that `strellis init` makes
+  it one. The error keeps its `ENOENT` code.
+
+### Changed
+
+- The compact views and the defaults of the read tools are in
+  `src/application/agent-views.ts` and `src/application/agent-read.ts`,
+  where they were in `src/mcp/`. The MCP server and the CLI call the same
+  reads; what the server returns does not change.
+
 ## 0.17.0 - 2026-12-09
 
 ### Fixed

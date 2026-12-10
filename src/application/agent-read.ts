@@ -1,0 +1,171 @@
+import type { TraceDirection } from "../domain/structural.js";
+import {
+  compactAsk,
+  compactFileSymbols,
+  compactGrep,
+  compactSymbolSearch,
+  compactTrace,
+} from "./agent-views.js";
+import { grepStructure, type StructuralGrepOptions } from "./structural-grep.js";
+import { getFileSymbols, traceProjectStructure } from "./structural-query.js";
+import { askProject, searchProjectSymbols } from "./structural-search.js";
+
+/**
+ * The reads an agent is given: the compact views with the defaults that were
+ * measured with agents. The MCP read tools and `strellis --agent` both call
+ * these, so a host that mounts the server and an agent that runs the command
+ * receive the same text for the same input. See ADR 0054.
+ *
+ * Every read repairs a stale index before it answers; none rebuilds it from
+ * nothing.
+ */
+
+// What a trace returns of the source unless the caller says otherwise: the
+// focus and its nearest callers and callees, in about the room of three
+// ordinary file reads. A longer symbol is cut to its share; a caller is shown
+// around its reference to the symbol it reaches.
+export const AGENT_TRACE_SOURCE_CHARACTERS = 8_000;
+export const AGENT_TRACE_FOCUS_LINES = 120;
+export const AGENT_TRACE_NEIGHBOR_LINES = 30;
+// The most symbols a trace lists unless the caller says otherwise, nearest to
+// the focus first. A helper that half a repository calls otherwise answers
+// with every caller; the result says how many were left out.
+export const AGENT_TRACE_SYMBOLS = 30;
+// The levels a trace takes unless the caller says otherwise. With one level an
+// agent asked for the next in a request of its own; two took 1.8 requests out
+// of a session of 9.9. See ADR 0053.
+export const AGENT_TRACE_DEPTH = 2;
+export const AGENT_TRACE_DIRECTION: TraceDirection = "both";
+
+export const AGENT_GREP_LIMIT = 2_000;
+export const AGENT_GREP_HITS_PER_GROUP = 50;
+export const AGENT_GREP_HIT_CHARACTERS = 40_000;
+export const AGENT_SOURCE_CHARACTERS = 20_000;
+export const AGENT_SYMBOL_SEARCH_LIMIT = 20;
+export const AGENT_ASK_LIMIT = 4;
+
+export interface AgentTraceOptions {
+  direction?: TraceDirection | undefined;
+  depth?: number | undefined;
+  limit?: number | undefined;
+  includeBody?: boolean | undefined;
+  maxSourceCharacters?: number | undefined;
+}
+
+export async function agentTrace(root: string, query: string, options: AgentTraceOptions = {}) {
+  return compactTrace(
+    await traceProjectStructure(
+      root,
+      query,
+      options.direction ?? AGENT_TRACE_DIRECTION,
+      options.depth ?? AGENT_TRACE_DEPTH,
+      false,
+      {
+        includeBody: options.includeBody ?? true,
+        maxSourceCharacters: options.maxSourceCharacters ?? AGENT_TRACE_SOURCE_CHARACTERS,
+        focusLines: AGENT_TRACE_FOCUS_LINES,
+        neighborLines: AGENT_TRACE_NEIGHBOR_LINES,
+        maxSymbols: options.limit ?? AGENT_TRACE_SYMBOLS,
+        // A query that names no symbol stays a miss here. The CLI and the
+        // library otherwise start such a trace from the symbols that hold the
+        // query as text; agents that were told to do so made no fewer requests
+        // and read more. See ADR 0042.
+        maxAnchors: 0,
+        repairStale: true,
+      },
+    ),
+  );
+}
+
+export interface AgentGrepOptions {
+  fixed?: boolean | undefined;
+  ignoreCase?: boolean | undefined;
+  pathPrefix?: string | undefined;
+  symbolKinds?: StructuralGrepOptions["symbolKinds"] | undefined;
+  limit?: number | undefined;
+  maxHitsPerGroup?: number | undefined;
+  maxHitCharacters?: number | undefined;
+  contextLines?: number | undefined;
+  includeBody?: boolean | undefined;
+  maxSourceCharacters?: number | undefined;
+}
+
+export async function agentGrep(root: string, pattern: string, options: AgentGrepOptions = {}) {
+  return compactGrep(
+    await grepStructure(root, pattern, {
+      fixed: options.fixed ?? true,
+      ignoreCase: options.ignoreCase ?? false,
+      ...(options.pathPrefix === undefined ? {} : { pathPrefix: options.pathPrefix }),
+      ...(options.symbolKinds === undefined ? {} : { symbolKinds: options.symbolKinds }),
+      limit: options.limit ?? AGENT_GREP_LIMIT,
+      maxHitsPerGroup: options.maxHitsPerGroup ?? AGENT_GREP_HITS_PER_GROUP,
+      maxHitCharacters: options.maxHitCharacters ?? AGENT_GREP_HIT_CHARACTERS,
+      contextLines: options.contextLines ?? 0,
+      includeBody: options.includeBody ?? false,
+      maxSourceCharacters: options.maxSourceCharacters ?? AGENT_SOURCE_CHARACTERS,
+      refresh: false,
+      repairStale: true,
+    }),
+  );
+}
+
+export interface AgentFileSymbolsOptions {
+  offset?: number | undefined;
+  includeBody?: boolean | undefined;
+  maxSourceCharacters?: number | undefined;
+}
+
+// The budget of an outline is not an option here. A model that is shown one
+// sets it by guess, and a guess that is too low costs a call.
+export async function agentFileSymbols(root: string, file: string, options: AgentFileSymbolsOptions = {}) {
+  return compactFileSymbols(
+    await getFileSymbols(root, file, false, {
+      offset: options.offset ?? 0,
+      includeBody: options.includeBody ?? false,
+      maxSourceCharacters: options.maxSourceCharacters ?? AGENT_SOURCE_CHARACTERS,
+      repairStale: true,
+    }),
+  );
+}
+
+export interface AgentSymbolSearchOptions {
+  limit?: number | undefined;
+  pathPrefix?: string | undefined;
+}
+
+export async function agentSymbolSearch(root: string, query: string, options: AgentSymbolSearchOptions = {}) {
+  return compactSymbolSearch(
+    await searchProjectSymbols(
+      root,
+      query,
+      options.limit ?? AGENT_SYMBOL_SEARCH_LIMIT,
+      false,
+      true,
+      options.pathPrefix ?? null,
+    ),
+  );
+}
+
+export interface AgentAskOptions {
+  limit?: number | undefined;
+  pathPrefix?: string | undefined;
+  includeBody?: boolean | undefined;
+  fullBody?: boolean | undefined;
+  maxSourceCharacters?: number | undefined;
+}
+
+export async function agentAsk(root: string, query: string, options: AgentAskOptions = {}) {
+  return compactAsk(
+    await askProject(root, query, {
+      limit: options.limit ?? AGENT_ASK_LIMIT,
+      ...(options.pathPrefix === undefined ? {} : { pathPrefix: options.pathPrefix }),
+      includeBody: options.includeBody ?? true,
+      fullBody: options.fullBody ?? false,
+      ...(options.maxSourceCharacters === undefined
+        ? {}
+        : { maxSourceCharacters: options.maxSourceCharacters }),
+      refresh: false,
+      repairStale: true,
+    }),
+  );
+}

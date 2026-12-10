@@ -34,9 +34,11 @@ import type {
 import { projectLayout } from "./layout.js";
 import { SqliteSymbolLookup } from "./sqlite-symbol-lookup.js";
 import {
+  SQLITE_CANTOPEN,
   SQLITE_CORRUPT,
   SQLITE_NOTADB,
   openSqliteDatabase,
+  openStoredSqliteDatabase,
   sqliteErrorCode,
   type SqliteDatabase,
   type SqliteStatement,
@@ -426,7 +428,14 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
   private closed = false;
   private textIndexed: boolean | undefined;
 
-  constructor(private readonly database: SqliteDatabase) {}
+  /**
+   * @param readOnly True when the index was opened as it is stored because its
+   *   folder cannot be written; it cannot be refreshed then.
+   */
+  constructor(
+    private readonly database: SqliteDatabase,
+    readonly readOnly = false,
+  ) {}
 
   private termsIndexed: boolean | undefined;
 
@@ -1916,8 +1925,33 @@ export function openStructuralStore(root: string): SqliteStructuralStore | null 
       // Nothing more can be released.
     }
     if (isUnreadable(error)) return null;
+    if (sqliteErrorCode(error) === SQLITE_CANTOPEN) {
+      const stored = openStoredStructuralStore(path);
+      if (stored !== null) return stored;
+    }
     throw error;
   }
+}
+
+/**
+ * Opens the index as it is stored, for a reader that cannot write its folder.
+ * Returns null when that fails too, or when the index is of another schema.
+ */
+function openStoredStructuralStore(path: string): SqliteStructuralStore | null {
+  let database: SqliteDatabase | null = null;
+  try {
+    database = openStoredSqliteDatabase(path);
+    configure(database, false);
+    if (isCurrentSchema(database)) return new SqliteStructuralStore(database, true);
+  } catch {
+    // The caller reports the error of the ordinary open.
+  }
+  try {
+    database?.close();
+  } catch {
+    // Nothing more can be released.
+  }
+  return null;
 }
 
 /**
@@ -1944,6 +1978,13 @@ export function createStructuralStore(root: string): SqliteStructuralStore {
         database?.close();
       } catch {
         // Nothing more can be released.
+      }
+      if (sqliteErrorCode(error) === SQLITE_CANTOPEN) {
+        throw new Error(
+          `The structural index cannot be written in ${dirname(path)}, as in a read-only sandbox. ` +
+            "Build or refresh it where that folder can be written, with `strellis structure`.",
+          { cause: error },
+        );
       }
       if (attempt > 0 || !isUnreadable(error)) throw error;
       removeDatabaseFiles(path);

@@ -220,6 +220,12 @@ export interface StructuralBuildMetrics {
   ambiguousReferences: number;
   unknownReceiverReferences: number;
   durationMs: number;
+  /**
+   * Set when the index could not be written where the read ran, as in a
+   * read-only sandbox: it was read as it is stored, without checking for
+   * files that changed since it was built.
+   */
+  readOnly?: true | undefined;
 }
 
 export interface StructuralBuildResult {
@@ -315,6 +321,8 @@ export interface StructuralGrepResult {
   symbolAttributionRate: number;
   curatedAttributionRate: number;
   queryDurationMs: number;
+  /** Set as `StructuralBuildMetrics.readOnly` is. */
+  readOnly?: true | undefined;
 }
 
 export interface StructuralSymbolSearchHit {

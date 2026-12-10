@@ -1416,7 +1416,8 @@ async function openBuiltIndex(
   const metrics = (await queueStructuralBuild(absoluteRoot, known)).metrics;
   const store = openStructuralStore(absoluteRoot);
   if (store === null) throw new Error("The structural index is unavailable after a build.");
-  return { store, metrics };
+  // A refresh that found nothing to change wrote nothing, and can end here.
+  return { store, metrics: store.readOnly ? { ...metrics, readOnly: true } : metrics };
 }
 
 async function openOrBuildIndex(absoluteRoot: string, refresh: boolean): Promise<OpenIndex> {
@@ -1424,7 +1425,10 @@ async function openOrBuildIndex(absoluteRoot: string, refresh: boolean): Promise
   const store = openStructuralStore(absoluteRoot);
   if (store === null) return openBuiltIndex(absoluteRoot);
   try {
-    if (store.header().complete) return { store, metrics: indexedMetrics(store, 0) };
+    if (store.header().complete) {
+      const metrics = indexedMetrics(store, 0);
+      return { store, metrics: store.readOnly ? { ...metrics, readOnly: true } : metrics };
+    }
   } catch (error) {
     store.close();
     throw error;
@@ -1446,7 +1450,8 @@ async function openEnsuredIndex(
     await changeWitness(absoluteRoot).catch(() => null);
   }
   const opened = await openOrBuildIndex(absoluteRoot, refresh);
-  if (refresh || !repairStale) return opened;
+  // An index that cannot be written cannot be repaired: it answers as stored.
+  if (refresh || !repairStale || opened.store.readOnly) return opened;
   let known: KnownStale;
   try {
     const probe = await probeStaleness(absoluteRoot, opened.store);

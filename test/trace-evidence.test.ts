@@ -11,7 +11,7 @@ import {
   type FileContribution,
   type StructuralIndex,
 } from "../src/domain/structural.js";
-import { compactTrace } from "../src/mcp/compact.js";
+import { compactTrace } from "../src/application/agent-views.js";
 import { structuralTraceOutputSchema } from "../src/mcp/schemas.js";
 import { callPathMembers, ownerUse, traceStructuralGraph } from "../src/structural/queries.js";
 import { resolveStructuralGraph } from "../src/structural/resolver.js";

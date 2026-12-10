@@ -11,3 +11,4 @@ export * from "./structural-grep.js";
 export * from "./structural-query.js";
 export * from "./structural-search.js";
 export * from "./sync.js";
+export * from "./agent-read.js";
