@@ -14,6 +14,7 @@ export interface StdioArguments {
   /** The repository argument as given; undefined when none was. */
   repository: string | undefined;
   mode: McpServerMode;
+  noRefresh?: true | undefined;
 }
 
 function modeFrom(value: string | undefined): McpServerMode {
@@ -22,8 +23,9 @@ function modeFrom(value: string | undefined): McpServerMode {
 }
 
 /**
- * Reads `[repository] [--mode full|query]`. Without the option the mode comes
- * from `SEMANTIC_TRELLIS_MCP_MODE`, and is `full` when that is unset too.
+ * Reads `[repository] [--mode full|query] [--no-refresh]`. Without the option
+ * the mode comes from `SEMANTIC_TRELLIS_MCP_MODE`, and is `full` when that is
+ * unset too.
  */
 export function parseStdioArguments(
   argumentsList: readonly string[],
@@ -31,6 +33,7 @@ export function parseStdioArguments(
 ): StdioArguments {
   let repository: string | undefined;
   let mode: McpServerMode | undefined;
+  let noRefresh = false;
   for (let index = 0; index < argumentsList.length; index += 1) {
     const argument = argumentsList[index] as string;
     if (argument === "--mode") {
@@ -38,8 +41,10 @@ export function parseStdioArguments(
       mode = modeFrom(argumentsList[index]);
     } else if (argument.startsWith("--mode=")) {
       mode = modeFrom(argument.slice("--mode=".length));
+    } else if (argument === "--no-refresh") {
+      noRefresh = true;
     } else if (argument.startsWith("--")) {
-      throw new Error(`Unknown option: ${argument}. The only option is --mode full or --mode query.`);
+      throw new Error(`Unknown option: ${argument}. Supported options: --mode full|query, --no-refresh.`);
     } else if (repository === undefined) {
       repository = argument;
     } else {
@@ -47,9 +52,12 @@ export function parseStdioArguments(
     }
   }
   const configured = environment.SEMANTIC_TRELLIS_MCP_MODE;
+  const envNoRefresh = environment.SEMANTIC_TRELLIS_NO_REFRESH === "1" ||
+    environment.SEMANTIC_TRELLIS_NO_REFRESH === "true";
   return {
     repository,
     mode: mode ?? (configured === undefined || configured === "" ? "full" : modeFrom(configured)),
+    ...(noRefresh || envNoRefresh ? { noRefresh: true as const } : {}),
   };
 }
 
@@ -70,7 +78,7 @@ export function serveSemanticTrellisStdio(
   // each read (ADR 0033). The check that the watch rests on is made when the
   // server starts and beside the calls while they keep coming, so that a call
   // seldom waits for it (ADR 0048). SEMANTIC_TRELLIS_WATCH=0 turns both off.
-  if (process.env.SEMANTIC_TRELLIS_WATCH !== "0") {
+  if (options.repairStale !== false && process.env.SEMANTIC_TRELLIS_WATCH !== "0") {
     watchStructuralChanges(root, { keepCheckedMs: KEEP_CHECKED_MS });
   }
   const handle = serveStdio(() => createSemanticTrellisMcpServer(root, options));
@@ -92,7 +100,12 @@ if (entry !== undefined && import.meta.url === pathToFileURL(entry).href) {
   try {
     const parsed = parseStdioArguments(process.argv.slice(2));
     const root = parsed.repository ?? process.env.SEMANTIC_TRELLIS_ROOT ?? process.cwd();
-    installShutdown(serveSemanticTrellisStdio(root, { mode: parsed.mode }));
+    installShutdown(
+      serveSemanticTrellisStdio(root, {
+        mode: parsed.mode,
+        ...(parsed.noRefresh ? { repairStale: false } : {}),
+      }),
+    );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

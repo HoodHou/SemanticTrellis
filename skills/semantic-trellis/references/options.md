@@ -11,12 +11,13 @@ need.
 ## trace
 
 ```text
-strellis trace <name> [repository] --agent [--direction incoming|outgoing|both] [--depth N] [--limit N] [--no-body] [--max-source-characters N]
+strellis trace <name> [repository] --agent [--also <name>]... [--direction incoming|outgoing|both] [--depth N] [--limit N] [--no-body] [--max-source-characters N]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--direction` | `both` | `incoming` for callers only, `outgoing` for callees only |
+| `--also` | none | Repeat up to seven times for related names or ids in the same trace. The budgets are shared. |
 | `--depth` | 2 | Levels on each side of the focus |
 | `--limit` | 30 | Symbols to list, nearest to the focus first |
 | `--no-body` | off | Leave out source |
@@ -31,10 +32,16 @@ calls does not bring in the helper's other callers. Trace the helper for them.
 strellis grep "<text>" [repository] --agent [--regex] [--ignore-case] [--in <path>] [--kinds <kind,kind>] [--context-lines N] [--include-body]
 ```
 
-The pattern is fixed text unless `--regex` is given. `--in` limits the search
+The pattern is fixed text unless `--regex` is given. For alternatives, use
+`strellis grep "openFile|closeFile" --agent --regex`. `--in` limits the search
 to a path prefix, and `--kinds` to symbols of the given kinds, such as
 `function,method`. `--context-lines` adds lines around each hit, and
 `--include-body` the source of each symbol with a hit.
+
+By default an agent search lists six hits per symbol, up to 6,000
+characters of hit text and ids, and 8,000 characters of requested source.
+Use `--max-hits-per-group`, `--max-hit-characters` and
+`--max-source-characters` to raise a limit when relevant matches were cut.
 
 ## ask
 

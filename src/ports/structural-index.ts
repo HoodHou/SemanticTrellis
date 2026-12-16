@@ -1,7 +1,11 @@
 import type {
+  ConfigRowMatch,
+  ConfigRowQueryOptions,
+  ConfigTableSummary,
   FileContribution,
   StructuralEdge,
   StructuralReference,
+  StructuralReferenceKind,
   StructuralResolutionMetrics,
   StructuralSymbol,
   StructuralSymbolKind,
@@ -153,6 +157,24 @@ export interface StructuralIndexReader {
   referencesOfEdges(edges: readonly StructuralEdge[]): Map<string, StructuralReference>;
   /** Incoming edge counts; ids without incoming edges are absent. */
   inDegrees(symbolIds: readonly string[]): Map<string, number>;
+
+  /**
+   * References matching any of the given kinds, optionally filtered by target
+   * name or qualifier substring, ordered by path and line. Used for cross-repo
+   * bridges (`hotfixes`, `sends_proto`, `handles_proto`, `reads_config`) and
+   * impact analysis without scanning the whole index.
+   */
+  referencesByKind(
+    kinds: readonly StructuralReferenceKind[],
+    targetFilter?: string | null,
+    limit?: number,
+  ): StructuralReference[];
+
+  /** Distinct configuration tables stored in the config-row index. */
+  configTables(tableFilter?: string | null, limit?: number): ConfigTableSummary[];
+
+  /** Queries configuration rows by table name, exact row id, and/or full-text needle. */
+  queryConfigRows(options: ConfigRowQueryOptions): ConfigRowMatch[];
 
   /**
    * Counts lower-cased substring matches over each symbol's name, qualified

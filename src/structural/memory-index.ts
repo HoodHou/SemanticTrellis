@@ -1,10 +1,14 @@
 import { basename, posix } from "node:path";
 import {
   isLowerCaseTestPath,
+  type ConfigRowMatch,
+  type ConfigRowQueryOptions,
+  type ConfigTableSummary,
   type FileContribution,
   type StructuralEdge,
   type StructuralIndex,
   type StructuralReference,
+  type StructuralReferenceKind,
   type StructuralSymbol,
   type StructuralSymbolKind,
 } from "../domain/structural.js";
@@ -322,6 +326,123 @@ class MemoryIndexReader implements StructuralIndexReader {
       if (degree > 0) degrees.set(id, degree);
     }
     return degrees;
+  }
+
+  referencesByKind(
+    kinds: readonly StructuralReferenceKind[],
+    targetFilter?: string | null,
+    limit = 200,
+  ): StructuralReference[] {
+    if (kinds.length === 0) return [];
+    const wanted = new Set(kinds);
+    const needle = targetFilter?.trim().toLowerCase() ?? "";
+    const bounded = Math.max(1, Math.floor(limit));
+    const found: StructuralReference[] = [];
+    for (const contribution of this.contributions()) {
+      for (const ref of contribution.references) {
+        if (!wanted.has(ref.kind)) continue;
+        if (
+          needle.length > 0 &&
+          !ref.targetName.toLowerCase().includes(needle) &&
+          !(ref.targetQualifier ?? "").toLowerCase().includes(needle)
+        ) {
+          continue;
+        }
+        found.push(ref);
+        if (found.length >= bounded) return found;
+      }
+    }
+    return found;
+  }
+
+  configTables(tableFilter?: string | null, limit = 100): ConfigTableSummary[] {
+    const needle = tableFilter?.trim().toLowerCase() ?? "";
+    const bounded = Math.max(1, Math.floor(limit));
+    const tables = new Map<string, ConfigTableSummary>();
+    for (const contribution of this.contributions()) {
+      const rows = contribution.configRows ?? [];
+      if (rows.length === 0) continue;
+      const fieldsBySheet = new Map<string, string[]>();
+      const fksBySheet = new Map<string, string[]>();
+      for (const sym of contribution.symbols) {
+        if (sym.kind === "field" && sym.parentId !== null) {
+          const parent = contribution.symbols.find((s) => s.id === sym.parentId);
+          if (parent !== undefined) {
+            const list = fieldsBySheet.get(parent.name) ?? [];
+            list.push(sym.name);
+            fieldsBySheet.set(parent.name, list);
+          }
+        }
+      }
+      for (const ref of contribution.references) {
+        if (ref.kind === "references" && ref.targetQualifier?.startsWith("config::")) {
+          const owner = contribution.symbols.find((s) => s.id === ref.ownerSymbolId);
+          const key = owner?.name ?? "";
+          if (key) {
+            const list = fksBySheet.get(key) ?? [];
+            if (!list.includes(ref.targetName)) list.push(ref.targetName);
+            fksBySheet.set(key, list);
+          }
+        }
+      }
+      for (const row of rows) {
+        if (needle.length > 0 && !row.tableName.toLowerCase().includes(needle)) continue;
+        const mapKey = `${contribution.path}\n${row.tableName}`;
+        const existing = tables.get(mapKey);
+        if (existing === undefined) {
+          tables.set(mapKey, {
+            tableName: row.tableName,
+            path: contribution.path,
+            rowCount: 1,
+            fields: fieldsBySheet.get(row.tableName) ?? [],
+            foreignKeys: fksBySheet.get(row.tableName) ?? [],
+          });
+        } else {
+          existing.rowCount += 1;
+        }
+      }
+    }
+    return [...tables.values()]
+      .sort((a, b) => a.tableName.localeCompare(b.tableName) || a.path.localeCompare(b.path))
+      .slice(0, bounded);
+  }
+
+  queryConfigRows(options: ConfigRowQueryOptions): ConfigRowMatch[] {
+    const tableNeedle = options.table?.trim().toLowerCase() ?? "";
+    const rowId = options.rowId?.trim() ?? "";
+    const queryTerms = (options.query?.trim().toLowerCase() ?? "")
+      .split(/\s+/)
+      .filter(Boolean);
+    const bounded = Math.max(1, Math.min(200, Math.floor(options.limit ?? 20)));
+    const matches: ConfigRowMatch[] = [];
+    for (const contribution of this.contributions()) {
+      for (const entry of contribution.configRows ?? []) {
+        if (tableNeedle.length > 0 && !entry.tableName.toLowerCase().includes(tableNeedle)) continue;
+        if (rowId.length > 0 && entry.rowId !== rowId) continue;
+        if (queryTerms.length > 0) {
+          const hay = entry.searchText.toLowerCase();
+          if (!queryTerms.every((term) => hay.includes(term))) continue;
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          const value = JSON.parse(entry.rowJson) as unknown;
+          if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+            parsed = value as Record<string, unknown>;
+          }
+        } catch {
+          parsed = {};
+        }
+        matches.push({
+          tableName: entry.tableName,
+          path: contribution.path,
+          rowId: entry.rowId,
+          line: entry.line,
+          row: parsed,
+        });
+        if (matches.length >= bounded) return matches;
+      }
+    }
+    return matches;
   }
 
   private *documents(pathPrefix: string | null): Generator<SearchDocument> {

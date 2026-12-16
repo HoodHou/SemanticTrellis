@@ -13,6 +13,7 @@ import {
   type SemanticNodeKind,
   type SemanticRelation,
   type SourceReference,
+  type StructuralConfig,
 } from "../domain/model.js";
 import { readJsonFile, readJsonFileOrNull, writeJsonFile } from "./json-store.js";
 import { projectLayout } from "./layout.js";
@@ -109,6 +110,12 @@ function parseNode(value: unknown, context: string): SemanticNode {
   const status = string(input.status, `${context}.status`) as ApprovalStatus;
   if (!NODE_KINDS.has(kind)) throw new Error(`${context}.kind is invalid.`);
   if (!APPROVAL_STATUSES.has(status)) throw new Error(`${context}.status is invalid.`);
+  const aliases = input.aliases === undefined
+    ? undefined
+    : stringArray(input.aliases, `${context}.aliases`);
+  const skills = input.skills === undefined
+    ? undefined
+    : stringArray(input.skills, `${context}.skills`);
   return {
     id: string(input.id, `${context}.id`),
     name: string(input.name, `${context}.name`),
@@ -120,6 +127,8 @@ function parseNode(value: unknown, context: string): SemanticNode {
     tags: stringArray(input.tags, `${context}.tags`),
     status,
     locked: boolean(input.locked, `${context}.locked`),
+    ...(aliases === undefined ? {} : { aliases }),
+    ...(skills === undefined ? {} : { skills }),
   };
 }
 
@@ -139,11 +148,37 @@ function parseEdge(value: unknown, context: string): SemanticEdge {
   };
 }
 
+function parseStructuralConfig(value: unknown): StructuralConfig {
+  const input = record(value, "Project config.structural");
+  const result: StructuralConfig = {};
+  if (input.luaHostAliases !== undefined) {
+    const raw = record(input.luaHostAliases, "Project config.structural.luaHostAliases");
+    const aliases: Record<string, string> = {};
+    for (const [key, val] of Object.entries(raw)) {
+      aliases[key] = string(val, `Project config.structural.luaHostAliases.${key}`);
+    }
+    result.luaHostAliases = aliases;
+  }
+  if (input.protoSenders !== undefined) {
+    result.protoSenders = stringArray(input.protoSenders, "Project config.structural.protoSenders");
+  }
+  if (input.protoHandlers !== undefined) {
+    result.protoHandlers = stringArray(input.protoHandlers, "Project config.structural.protoHandlers");
+  }
+  if (input.configReaders !== undefined) {
+    result.configReaders = stringArray(input.configReaders, "Project config.structural.configReaders");
+  }
+  return result;
+}
+
 export function parseConfig(value: unknown): ProjectConfig {
   const input = record(value, "Project config");
   schema(input.schemaVersion, "Project config");
   const source = record(input.source, "Project config.source");
   const maintenance = record(input.maintenance, "Project config.maintenance");
+  const structural = input.structural === undefined
+    ? undefined
+    : parseStructuralConfig(input.structural);
   return {
     schemaVersion: SCHEMA_VERSION,
     projectId: string(input.projectId, "Project config.projectId"),
@@ -162,6 +197,7 @@ export function parseConfig(value: unknown): ProjectConfig {
         "Project config.maintenance.fullAuditChangeRatio",
       ),
     },
+    ...(structural === undefined ? {} : { structural }),
   };
 }
 

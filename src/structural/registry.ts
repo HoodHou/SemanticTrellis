@@ -1,7 +1,10 @@
 import { extname } from "node:path";
+import { CsvConfigLanguageAdapter } from "../adapters/config/csv-adapter.js";
 import { CSharpLanguageAdapter } from "../adapters/csharp/csharp-adapter.js";
+import { ErlangLanguageAdapter } from "../adapters/erlang/erlang-adapter.js";
 import { LuaLanguageAdapter } from "../adapters/lua/lua-adapter.js";
 import { MarkdownLanguageAdapter } from "../adapters/markdown/markdown-adapter.js";
+import { ProtoLanguageAdapter } from "../adapters/proto/proto-adapter.js";
 import { PythonLanguageAdapter } from "../adapters/python/python-adapter.js";
 import { StrellisJsonLanguageAdapter } from "../adapters/strellis-json/strellis-json-adapter.js";
 import { TypeScriptLanguageAdapter } from "../adapters/typescript/typescript-adapter.js";
@@ -32,9 +35,12 @@ export class LanguageRegistry {
 
 export function createDefaultLanguageRegistry(): LanguageRegistry {
   return new LanguageRegistry([
+    new CsvConfigLanguageAdapter(),
     new CSharpLanguageAdapter(),
+    new ErlangLanguageAdapter(),
     new LuaLanguageAdapter(),
     new MarkdownLanguageAdapter(),
+    new ProtoLanguageAdapter(),
     new PythonLanguageAdapter(),
     new StrellisJsonLanguageAdapter(),
     new TypeScriptLanguageAdapter(),

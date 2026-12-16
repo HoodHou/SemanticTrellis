@@ -47,8 +47,16 @@ const MAX_ROUNDS = 10;
 const MAX_EXPRESSION_DEPTH = 12;
 
 /** Most files cannot name a host type at all and are not analysed. */
-export function mentionsHostTypes(source: string): boolean {
-  return HOST_MENTION.test(source);
+export function mentionsHostTypes(
+  source: string,
+  globalAliases?: Readonly<Record<string, string>>,
+): boolean {
+  if (HOST_MENTION.test(source)) return true;
+  if (globalAliases === undefined) return false;
+  for (const alias of Object.keys(globalAliases)) {
+    if (alias.length > 0 && source.includes(alias)) return true;
+  }
+  return false;
 }
 
 const NOTHING = Symbol("nothing");
@@ -188,6 +196,11 @@ export interface HostTypes {
    * null when the call is not known to go into the host.
    */
   hostTarget(call: LocatedNode, parts: readonly string[]): string | null;
+  /**
+   * The qualified host type name that an expression chain names (for example
+   * `CS.Game.BattleUnit` or a local/global alias holding it), or null.
+   */
+  hostValue(call: LocatedNode, parts: readonly string[]): string | null;
 }
 
 /**
@@ -195,12 +208,14 @@ export interface HostTypes {
  *
  * `nodes` are the collected nodes of the file in document order, with the
  * kinds of `HOST_ANALYSIS_KINDS` among them. `functionNames` gives the dotted
- * name of each function that has one.
+ * name of each function that has one. Optional `globalAliases` map project-wide
+ * Lua globals (such as `NetMgr` -> `"Game.NetManager"`) to C# host types.
  */
 export function readHostTypes(
   source: string,
   nodes: readonly LocatedNode[],
   functionNames: ReadonlyMap<LocatedNode, string>,
+  globalAliases?: Readonly<Record<string, string>>,
 ): HostTypes {
   const enclosing = nearestContainers(
     nodes.filter((located) =>
@@ -348,8 +363,12 @@ export function readHostTypes(
           if (declared.get(current)?.has(expression.name)) return UNKNOWN;
           if (current === null) break;
         }
-        // Any other global is not followed; see the note at the top.
-        return expression.name === HOST_ROOT ? "" : UNKNOWN;
+        // Configured global host aliases (for example `NetMgr -> Game.NetManager`).
+        if (expression.name === HOST_ROOT) return "";
+        const aliased = globalAliases?.[expression.name];
+        return typeof aliased === "string" && aliased.trim().length > 0
+          ? aliased.trim().replace(/^CS\./, "")
+          : UNKNOWN;
       }
       case "member": {
         const table = evaluate(expression.table, scope, environment);
@@ -442,6 +461,11 @@ export function readHostTypes(
       const name = parts.at(-1) ?? "";
       // A type directly under the root is in no namespace.
       return value === "" ? name : `${value}.${name}`;
+    },
+    hostValue(call, parts) {
+      if (parts.length === 0) return null;
+      const value = evaluate(chain(parts), scopeOf(call), environment);
+      return typeof value === "string" && value.length > 0 ? value : null;
     },
   };
 }

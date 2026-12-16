@@ -88,6 +88,24 @@ describe("MCP query mode", () => {
     expect(full.getInstructions()).toContain("Never apply a patch without validation");
   });
 
+  it("explains literal search and accepts an explicit regular expression for alternatives", async () => {
+    const root = await fixture();
+    const query = await connect(root, { mode: "query" });
+    const name = "semantic_trellis_grep";
+    const tool = (await query.listTools()).tools.find((item) => item.name === name);
+    expect(tool?.description).toContain("fixed: false");
+    expect(tool?.inputSchema.properties).toMatchObject({
+      maxHitsPerGroup: { default: 6 },
+      maxHitCharacters: { default: 6_000 },
+      maxSourceCharacters: { default: 8_000 },
+    });
+    const pattern = "value|caller";
+    const literal = await query.callTool({ name, arguments: { pattern } });
+    const alternatives = await query.callTool({ name, arguments: { pattern, fixed: false } });
+    expect(JSON.parse(textOf(literal)).totalHits).toBe(0);
+    expect(JSON.parse(textOf(alternatives)).totalHits).toBeGreaterThan(0);
+  });
+
   it("returns each result once, as text, with the data of the full server", async () => {
     const root = await fixture();
     const full = await connect(root);

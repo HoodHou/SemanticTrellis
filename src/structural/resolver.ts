@@ -43,9 +43,39 @@ const IMPORT_TARGET_KINDS = new Set<StructuralSymbol["kind"]>([
   "enum",
   "delegate",
 ]);
+const HOTFIX_TARGET_KINDS = new Set<StructuralSymbol["kind"]>([
+  "method",
+  "function",
+  "property",
+  "constructor",
+  "operator",
+  "delegate",
+]);
+const PROTO_TARGET_KINDS = new Set<StructuralSymbol["kind"]>([
+  "record",
+  "type",
+  "class",
+  "struct",
+  "enum",
+  "variable",
+  "field",
+  "function",
+  "method",
+]);
+const CONFIG_TARGET_KINDS = new Set<StructuralSymbol["kind"]>([
+  "sheet",
+  "table",
+  "module",
+  "file",
+  "record",
+  "class",
+]);
+
 const CROSS_LAYER_TARGET_KINDS = new Set<StructuralSymbol["kind"]>([
   "file",
   "module",
+  "record",
+  "type",
   "heading",
   "table",
   "sheet",
@@ -62,12 +92,18 @@ function add(map: Map<string, StructuralSymbol[]>, key: string, symbol: Structur
 const SCRIPT_EXTENSIONS = new Set(["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]);
 const languageFamilies = new Map<string, string>();
 
-/** The language a path is written in; TypeScript and JavaScript are one. */
+/** The language a path is written in; TypeScript and JavaScript are one, as are .erl/.hrl. */
 function languageFamily(path: string): string {
   let family = languageFamilies.get(path);
   if (family === undefined) {
     const extension = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
-    family = SCRIPT_EXTENSIONS.has(extension) ? "script" : extension === "pyi" ? "py" : extension;
+    family = SCRIPT_EXTENSIONS.has(extension)
+      ? "script"
+      : extension === "pyi"
+        ? "py"
+        : extension === "hrl"
+          ? "erl"
+          : extension;
     // Paths repeat for every reference of a file; a small bound keeps the
     // memory of a long-running process flat.
     if (languageFamilies.size >= 4_096) languageFamilies.clear();
@@ -117,6 +153,12 @@ function namesReceiver(reference: StructuralReference): boolean {
 }
 
 function validTarget(reference: StructuralReference, symbol: StructuralSymbol): boolean {
+  if (reference.kind === "sends_proto" || reference.kind === "handles_proto") {
+    return PROTO_TARGET_KINDS.has(symbol.kind);
+  }
+  if (reference.kind === "reads_config") {
+    return CONFIG_TARGET_KINDS.has(symbol.kind);
+  }
   const language = qualifierLanguage(reference.targetQualifier);
   if (
     language === null
@@ -128,6 +170,8 @@ function validTarget(reference: StructuralReference, symbol: StructuralSymbol): 
   switch (reference.kind) {
     case "call":
       return CALL_TARGET_KINDS.has(symbol.kind);
+    case "hotfixes":
+      return HOTFIX_TARGET_KINDS.has(symbol.kind);
     case "invoke":
       // A Lua class is a table. A call written with a receiver, `view:Scale()`,
       // calls a method of that receiver and never a class named `Scale`.
@@ -137,7 +181,8 @@ function validTarget(reference: StructuralReference, symbol: StructuralSymbol): 
       return CONSTRUCT_TARGET_KINDS.has(symbol.kind);
     case "extends":
     case "implements":
-      return TYPE_TARGET_KINDS.has(symbol.kind);
+      return TYPE_TARGET_KINDS.has(symbol.kind) ||
+        (reference.kind === "implements" && languageFamily(symbol.path) === "erl" && symbol.kind === "module");
     case "import":
       return IMPORT_TARGET_KINDS.has(symbol.kind);
     case "references":
@@ -306,6 +351,12 @@ function scopedTarget(reference: StructuralReference, lookup: SymbolLookup): Sel
 }
 
 function moduleCandidates(sourcePath: string, target: string): string[] {
+  if (sourcePath.endsWith(".erl") || sourcePath.endsWith(".hrl")) {
+    const cleaned = target.replace(/\\/g, "/").replace(/^\/+/, "");
+    const dir = dirname(sourcePath).replace(/\\/g, "/");
+    const relative = dir === "." ? cleaned : posix.normalize(posix.join(dir, cleaned));
+    return [...new Set([relative, cleaned, `include/${cleaned}`])];
+  }
   if (sourcePath.endsWith(".lua")) {
     const modulePath = target.replace(/\\/g, "/").replace(/\./g, "/").replace(/^\/+/, "");
     return [`${modulePath}.lua`, `${modulePath}/init.lua`];
@@ -356,11 +407,44 @@ function crossLayerTargetName(reference: StructuralReference): string {
 }
 
 function resolveCrossLayerTarget(reference: StructuralReference, lookup: SymbolLookup): Selection {
+  const expectedLanguage = qualifierLanguage(reference.targetQualifier);
   const raw = crossLayerTargetName(reference);
+  if (expectedLanguage === "config") {
+    // Match exact table name or common game config naming variants:
+    // `buff` -> `Buff`, `BuffTable`, `data_buff`, `cfg_buff`, `Table_Buff`.
+    const stem = raw.toLowerCase();
+    const pascal = stem.length > 0 ? `${stem[0]!.toUpperCase()}${stem.slice(1)}` : stem;
+    const probes = [...new Set([
+      raw,
+      stem,
+      pascal,
+      `${pascal}Table`,
+      `${pascal}Config`,
+      `${pascal}Cfg`,
+      `data_${stem}`,
+      `cfg_${stem}`,
+      `config_${stem}`,
+      `Table_${pascal}`,
+    ])];
+    const matches: StructuralSymbol[] = [];
+    const seen = new Set<string>();
+    for (const probe of probes) {
+      for (const symbol of lookup.symbolsByName(probe)) {
+        if (!CONFIG_TARGET_KINDS.has(symbol.kind) || symbol.kind === "file" || seen.has(symbol.id)) continue;
+        seen.add(symbol.id);
+        matches.push(symbol);
+      }
+    }
+    const sheets = matches.filter((s) => s.kind === "sheet" || s.kind === "table");
+    const pool = sheets.length > 0 ? sheets : matches;
+    if (pool.length === 1) return { target: pool[0] ?? null, ambiguous: false };
+    if (pool.length > 1) return { target: null, ambiguous: true };
+    return { target: null, ambiguous: false };
+  }
   const hashIndex = raw.indexOf("#");
   const pathPart = (hashIndex >= 0 ? raw.slice(0, hashIndex) : raw).replace(/^\.\/+/, "");
   const anchor = hashIndex >= 0 ? raw.slice(hashIndex + 1) : "";
-  if (pathPart.length > 0 && lookup.hasFile(pathPart)) {
+  if (expectedLanguage === null && pathPart.length > 0 && lookup.hasFile(pathPart)) {
     if (anchor.length > 0) {
       const slug = headingSlug(anchor);
       const headings = lookup.headings(pathPart).filter((symbol) =>
@@ -373,13 +457,15 @@ function resolveCrossLayerTarget(reference: StructuralReference, lookup: SymbolL
     }
     return { target: lookup.fileSymbol(pathPart) ?? null, ambiguous: false };
   }
+  const matchesLanguage = (symbol: StructuralSymbol): boolean =>
+    expectedLanguage === null || languageFamily(symbol.path) === expectedLanguage;
   const named = lookup.symbolsByName(raw).filter((symbol) =>
-    CROSS_LAYER_TARGET_KINDS.has(symbol.kind) && symbol.kind !== "file",
+    CROSS_LAYER_TARGET_KINDS.has(symbol.kind) && symbol.kind !== "file" && matchesLanguage(symbol),
   );
   if (named.length === 1) return { target: named[0] ?? null, ambiguous: false };
   if (named.length > 1) return { target: null, ambiguous: true };
   const qualified = lookup.symbolsByQualifiedName(raw).filter((symbol) =>
-    CROSS_LAYER_TARGET_KINDS.has(symbol.kind),
+    CROSS_LAYER_TARGET_KINDS.has(symbol.kind) && matchesLanguage(symbol),
   );
   if (qualified.length === 1) return { target: qualified[0] ?? null, ambiguous: false };
   if (qualified.length > 1) return { target: null, ambiguous: true };
@@ -643,6 +729,14 @@ function resolveReference(
 ): ReferenceResolution {
   let target: StructuralSymbol | null = null;
   let ambiguous = false;
+  if (
+    reference.kind === "sends_proto" ||
+    reference.kind === "handles_proto" ||
+    reference.kind === "reads_config"
+  ) {
+    const named = selectUnique(reference, lookup.symbolsByName(reference.targetName));
+    return { target: named.target, ambiguous: named.ambiguous, unknownReceiver: false };
+  }
   if (reference.kind === "references") {
     const selected = resolveCrossLayerTarget(reference, lookup);
     target = selected.target;
@@ -832,6 +926,23 @@ export function resolutionLookupKeys(
       const raw = crossLayerTargetName(written);
       names.add(raw);
       qualifiedNames.add(raw);
+      if (qualifierLanguage(written.targetQualifier) === "config") {
+        const stem = raw.toLowerCase();
+        const pascal = stem.length > 0 ? `${stem[0]!.toUpperCase()}${stem.slice(1)}` : stem;
+        for (const variant of [
+          stem,
+          pascal,
+          `${pascal}Table`,
+          `${pascal}Config`,
+          `${pascal}Cfg`,
+          `data_${stem}`,
+          `cfg_${stem}`,
+          `config_${stem}`,
+          `Table_${pascal}`,
+        ]) {
+          names.add(variant);
+        }
+      }
       continue;
     }
     // A call on the receiver of a Lua class asks for the method in the class,

@@ -38,6 +38,8 @@ export const semanticNodeSchema = z.object({
   tags: z.array(z.string()),
   status: z.enum(["proposed", "approved", "deprecated"]),
   locked: z.boolean(),
+  aliases: z.array(z.string()).optional(),
+  skills: z.array(z.string()).optional(),
 });
 
 export const semanticEdgeSchema = z.object({
@@ -275,7 +277,13 @@ export const compactTraceSymbolSchema = compactSymbolSchema.extend({
   through: z.array(compactSymbolSchema).optional(),
   omittedThrough: z.number().int().positive().optional(),
   // `lines` is given only when the text is not the whole symbol.
-  source: sourceSnippetSchema.partial({ lines: true }).optional(),
+  source: sourceSnippetSchema.partial({ lines: true }).extend({
+    directives: z.array(z.object({ line: z.number().int().positive(), text: z.string() })).optional(),
+    assignments: z.array(z.object({
+      line: z.number().int().positive(),
+      text: z.string(),
+    })).optional(),
+  }).optional(),
 });
 
 export const compactSourceSchema = sourceSnippetSchema.extend({
@@ -321,6 +329,7 @@ export const structuralGrepOutputSchema = z.object({
     z.object({
       symbol: z.string(),
       inDegree: z.number().int().nonnegative(),
+      callables: z.array(z.string()).optional(),
       curatedNodeIds: z.array(z.string()).optional(),
       // Given only when hits were cut; otherwise the group has `hits.length`.
       totalHits: z.number().int().nonnegative().optional(),
@@ -337,6 +346,21 @@ export const structuralGrepOutputSchema = z.object({
   ),
 });
 
+const compactCuratedSchema = z.object({
+  nodes: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    kind: z.string(),
+    locked: z.literal(true).optional(),
+  })).optional(),
+  invariants: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    summary: z.string(),
+  })).optional(),
+  skills: z.array(z.string()).optional(),
+});
+
 export const fileSymbolsOutputSchema = z.object({
   path: z.string(),
   // Set when the outline was cut: the symbols after the listed ones, counted
@@ -346,6 +370,7 @@ export const fileSymbolsOutputSchema = z.object({
   nextOffset: z.number().int().positive().optional(),
   symbols: z.array(compactFileSymbolSchema),
   sourceContexts: z.array(compactSourceSchema),
+  curated: compactCuratedSchema.optional(),
   refreshed: compactRefreshSchema.optional(),
 });
 
@@ -372,7 +397,17 @@ const traceMentionsSchema = searchedPatternSchema.extend({
 
 export const structuralTraceOutputSchema = z.object({
   trace: z.object({
+    dispatchCandidate: z.object({
+      site: z.object({ symbol: z.string(), line: z.number().int().positive(), text: z.string() }),
+      target: compactSourceSchema,
+      quotedMembers: z.array(compactSourceSchema),
+    }).optional(),
     query: z.string(),
+    queries: z.array(z.object({
+      query: z.string(),
+      focus: z.array(z.number().int().nonnegative()),
+      omitted: z.number().int().positive().optional(),
+    })).optional(),
     direction: z.enum(["incoming", "outgoing", "both"]),
     depth: z.number().int().nonnegative(),
     found: z.boolean(),
@@ -408,6 +443,7 @@ export const structuralTraceOutputSchema = z.object({
     }).optional(),
     suggestions: z.array(compactSymbolSchema.extend({ score: z.number() })),
   }),
+  curated: compactCuratedSchema.optional(),
   refreshed: compactRefreshSchema.optional(),
 });
 
@@ -430,6 +466,104 @@ export const structuralAskOutputSchema = structuralSymbolSearchOutputSchema.exte
     score: z.number(),
     matchedFields: z.array(z.string()),
   })),
+  curated: compactCuratedSchema.optional(),
+});
+
+export const queryConfigOutputSchema = z.object({
+  table: z.string().nullable(),
+  rowId: z.string().nullable(),
+  query: z.string().nullable(),
+  tables: z.array(z.object({
+    tableName: z.string(),
+    path: z.string(),
+    rowCount: z.number().int().nonnegative(),
+    fields: z.array(z.string()),
+    foreignKeys: z.array(z.string()),
+  })),
+  rows: z.array(z.object({
+    tableName: z.string(),
+    path: z.string(),
+    rowId: z.string(),
+    line: z.number().int().positive(),
+    row: z.record(z.string(), z.unknown()),
+  })),
+  codeReaders: z.array(z.object({
+    path: z.string(),
+    ownerSymbolId: z.string(),
+    ownerName: z.string(),
+    line: z.number().int().positive(),
+  })),
+});
+
+export const bridgesOutputSchema = z.object({
+  kinds: z.array(z.enum(STRUCTURAL_REFERENCE_KINDS)),
+  targetFilter: z.string().nullable(),
+  entries: z.array(z.object({
+    kind: z.enum(STRUCTURAL_REFERENCE_KINDS),
+    path: z.string(),
+    ownerSymbolId: z.string(),
+    ownerName: z.string(),
+    targetName: z.string(),
+    targetQualifier: z.string().nullable(),
+    line: z.number().int().positive(),
+  })),
+});
+
+export const impactOutputSchema = z.object({
+  changedFiles: z.array(z.string()),
+  indexedChangedFiles: z.array(z.string()),
+  reviewTier: z.enum(["must-review", "verify", "fast"]),
+  reasons: z.array(z.string()),
+  totalUpstreamCallers: z.number().int().nonnegative(),
+  upstreamCallers: z.array(z.object({
+    fromSymbolId: z.string(),
+    fromName: z.string(),
+    fromPath: z.string(),
+    toSymbolId: z.string(),
+    toName: z.string(),
+    kind: z.enum(STRUCTURAL_REFERENCE_KINDS),
+    line: z.number().int().positive(),
+  })),
+  hotfixRisks: z.array(z.object({
+    direction: z.enum(["csharp-target-hotfixed", "lua-hotfix-edited"]),
+    luaPath: z.string(),
+    luaSymbol: z.string(),
+    targetName: z.string(),
+    targetQualifier: z.string().nullable(),
+    line: z.number().int().positive(),
+  })),
+  protocolTouches: z.array(z.object({
+    kind: z.enum(["sends_proto", "handles_proto", "proto_definition"]),
+    path: z.string(),
+    ownerName: z.string(),
+    protocol: z.string(),
+    line: z.number().int().positive(),
+  })),
+  configTouches: z.array(z.object({
+    kind: z.enum(["reads_config", "config_table_modified"]),
+    path: z.string(),
+    tableName: z.string(),
+    ownerName: z.string().optional(),
+    codeReaderCount: z.number().int().nonnegative().optional(),
+  })),
+  curatedContext: z.object({
+    nodes: z.array(z.object({
+      id: z.string(),
+      name: z.string(),
+      kind: z.string(),
+      locked: z.boolean(),
+      summary: z.string(),
+      aliases: z.array(z.string()).optional(),
+      skills: z.array(z.string()).optional(),
+    })),
+    invariants: z.array(z.object({
+      id: z.string(),
+      name: z.string(),
+      summary: z.string(),
+      locked: z.boolean(),
+    })),
+    skills: z.array(z.string()),
+  }).nullable(),
 });
 
 export const projectionRefreshMetricsSchema = z.object({

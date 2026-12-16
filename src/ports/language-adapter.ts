@@ -1,3 +1,4 @@
+import type { StructuralConfig } from "../domain/model.js";
 import type { FileContribution } from "../domain/structural.js";
 
 export interface LanguageExtractionInput {
@@ -6,6 +7,7 @@ export interface LanguageExtractionInput {
   size?: number | undefined;
   mtimeMs?: number | undefined;
   source: string;
+  structural?: StructuralConfig | undefined;
 }
 
 export interface LanguageAdapter {

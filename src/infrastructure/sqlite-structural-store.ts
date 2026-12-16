@@ -5,6 +5,9 @@ import {
   STRUCTURAL_SCHEMA_VERSION,
   isLowerCaseTestPath,
   receiverPath,
+  type ConfigRowMatch,
+  type ConfigRowQueryOptions,
+  type ConfigTableSummary,
   type FileContribution,
   type StructuralDiagnostic,
   type StructuralEdge,
@@ -145,7 +148,21 @@ CREATE INDEX refs_file ON refs(file_id, ordinal);
 CREATE INDEX refs_owner ON refs(owner_key) WHERE target_key IS NOT NULL;
 CREATE INDEX refs_target ON refs(target_key) WHERE target_key IS NOT NULL;
 CREATE INDEX refs_target_name ON refs(target_name, file_id);
+CREATE INDEX refs_kind_target ON refs(kind, target_name);
 CREATE INDEX refs_imports ON refs(file_id) WHERE kind = 'import';
+
+CREATE TABLE config_rows (
+  id INTEGER PRIMARY KEY,
+  file_id INTEGER NOT NULL,
+  table_name TEXT NOT NULL,
+  table_lower TEXT NOT NULL,
+  row_id TEXT NOT NULL,
+  line_number INTEGER NOT NULL,
+  row_json TEXT NOT NULL,
+  search_text TEXT NOT NULL
+);
+CREATE INDEX config_rows_file ON config_rows(file_id);
+CREATE INDEX config_rows_table_id ON config_rows(table_lower, row_id);
 
 CREATE TABLE ref_links (
   name TEXT NOT NULL,
@@ -228,11 +245,24 @@ CREATE TRIGGER source_words_text AFTER INSERT ON source_words BEGIN
 END;
 `;
 
+const CONFIG_ROWS_FTS_SCHEMA = `
+CREATE VIRTUAL TABLE config_rows_fts USING fts5(
+  search_text,
+  content='',
+  contentless_delete=1,
+  tokenize='trigram'
+);
+`;
+
 /** A term that is a word: the vocabulary holds these and no CJK term. */
 const SOURCE_WORD_TERM = /^[A-Za-z0-9_]+$/;
 
 /** The trigram index over the vocabulary cannot answer for a shorter text. */
 const SOURCE_WORD_MIN_CHARACTERS = 3;
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
 
 function sourceTermToken(term: string): string {
   const points: string[] = [];
@@ -449,6 +479,14 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
   }
 
   private wordsIndexed: boolean | undefined;
+  private configRowsFtsIndexed: boolean | undefined;
+
+  private hasConfigRowsFts(): boolean {
+    this.configRowsFtsIndexed ??= this.get(
+      "SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'config_rows_fts'",
+    ) !== undefined;
+    return this.configRowsFtsIndexed;
+  }
 
   /** False when this SQLite build cannot hold the vocabulary of source words. */
   private hasSourceWords(): boolean {
@@ -757,6 +795,17 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
         line: diagnostic.line_number as number,
         column: diagnostic.column_number as number,
       }));
+      const configRows = this.all(
+        `SELECT table_name, row_id, line_number, row_json, search_text
+           FROM config_rows WHERE file_id = ? ORDER BY id`,
+        fileId,
+      ).map((item) => ({
+        tableName: item.table_name as string,
+        rowId: item.row_id as string,
+        line: item.line_number as number,
+        rowJson: item.row_json as string,
+        searchText: item.search_text as string,
+      }));
       return {
         path,
         hash: file.hash,
@@ -767,6 +816,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
         symbols: this.symbolRowsOfFile(fileId).map(symbolFromRow),
         references: this.referencesOfFile(fileId, path),
         diagnostics,
+        ...(configRows.length > 0 ? { configRows } : {}),
       };
     });
   }
@@ -1026,6 +1076,181 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     return degrees;
   }
 
+  referencesByKind(
+    kinds: readonly StructuralReferenceKind[],
+    targetFilter?: string | null,
+    limit = 200,
+  ): StructuralReference[] {
+    if (kinds.length === 0) return [];
+    const bounded = Math.max(1, Math.min(2_000, Math.floor(limit)));
+    const needle = targetFilter?.trim().toLowerCase() ?? "";
+    const rows = needle.length === 0
+      ? this.all(
+        `SELECT r.ref_id, r.owner_prefixed, o.value AS owner_id, f.path, r.kind, r.target_name,
+                r.target_qualifier, r.argument_count, r.line_number, r.column_number
+           FROM refs r
+           JOIN symbol_ids o ON o.id = r.owner_key
+           JOIN files f ON f.id = r.file_id
+          WHERE r.kind IN (SELECT value FROM json_each(?))
+          ORDER BY f.path, r.line_number, r.ordinal
+          LIMIT ?`,
+        JSON.stringify([...new Set(kinds)]),
+        bounded,
+      )
+      : this.all(
+        `SELECT r.ref_id, r.owner_prefixed, o.value AS owner_id, f.path, r.kind, r.target_name,
+                r.target_qualifier, r.argument_count, r.line_number, r.column_number
+           FROM refs r
+           JOIN symbol_ids o ON o.id = r.owner_key
+           JOIN files f ON f.id = r.file_id
+          WHERE r.kind IN (SELECT value FROM json_each(?))
+            AND (lower(r.target_name) LIKE ? ESCAPE '\\'
+                 OR lower(coalesce(r.target_qualifier, '')) LIKE ? ESCAPE '\\')
+          ORDER BY f.path, r.line_number, r.ordinal
+          LIMIT ?`,
+        JSON.stringify([...new Set(kinds)]),
+        `%${escapeLike(needle)}%`,
+        `%${escapeLike(needle)}%`,
+        bounded,
+      );
+    return rows.map((row) => {
+      const owner = row.owner_id as string;
+      return {
+        id: row.owner_prefixed === 1 ? `${owner}${row.ref_id as string}` : row.ref_id as string,
+        path: row.path as string,
+        ownerSymbolId: owner,
+        kind: row.kind as StructuralReferenceKind,
+        targetName: row.target_name as string,
+        targetQualifier: (row.target_qualifier ?? null) as string | null,
+        argumentCount: (row.argument_count ?? null) as number | null,
+        line: row.line_number as number,
+        column: row.column_number as number,
+      };
+    });
+  }
+
+  configTables(tableFilter?: string | null, limit = 100): ConfigTableSummary[] {
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+    const needle = tableFilter?.trim().toLowerCase() ?? "";
+    const rows = needle.length === 0
+      ? this.all(
+        `SELECT c.file_id, f.path, c.table_name, count(*) AS row_count
+           FROM config_rows c
+           JOIN files f ON f.id = c.file_id
+          GROUP BY c.file_id, c.table_name
+          ORDER BY c.table_name, f.path
+          LIMIT ?`,
+        bounded,
+      )
+      : this.all(
+        `SELECT c.file_id, f.path, c.table_name, count(*) AS row_count
+           FROM config_rows c
+           JOIN files f ON f.id = c.file_id
+          WHERE c.table_lower LIKE ? ESCAPE '\\'
+          GROUP BY c.file_id, c.table_name
+          ORDER BY c.table_name, f.path
+          LIMIT ?`,
+        `%${escapeLike(needle)}%`,
+        bounded,
+      );
+    return rows.map((row) => {
+      const fileId = row.file_id as number;
+      const tableName = row.table_name as string;
+      const fields = this.all(
+        `SELECT s.name FROM symbols s
+           JOIN symbols p ON p.key = s.parent_key AND p.file_id = s.file_id
+          WHERE s.file_id = ? AND s.kind = 'field' AND p.name = ?
+          ORDER BY s.ordinal
+          LIMIT 200`,
+        fileId,
+        tableName,
+      ).map((item) => item.name as string);
+      const foreignKeys = this.all(
+        `SELECT DISTINCT r.target_name
+           FROM refs r
+           JOIN symbols o ON o.key = r.owner_key AND o.file_id = r.file_id
+          WHERE r.file_id = ? AND r.kind = 'references'
+            AND r.target_qualifier LIKE 'config::%'
+            AND o.name = ?
+          ORDER BY r.target_name`,
+        fileId,
+        tableName,
+      ).map((item) => item.target_name as string);
+      return {
+        tableName,
+        path: row.path as string,
+        rowCount: row.row_count as number,
+        fields,
+        foreignKeys,
+      };
+    });
+  }
+
+  queryConfigRows(options: ConfigRowQueryOptions): ConfigRowMatch[] {
+    const bounded = Math.max(1, Math.min(200, Math.floor(options.limit ?? 20)));
+    const tableNeedle = options.table?.trim().toLowerCase() ?? "";
+    const rowId = options.rowId?.trim() ?? "";
+    const rawQuery = options.query?.trim().toLowerCase() ?? "";
+    const terms = rawQuery.split(/\s+/).filter(Boolean);
+
+    const conditions: string[] = [];
+    const params: SqliteValue[] = [];
+
+    if (tableNeedle.length > 0) {
+      conditions.push("c.table_lower LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLike(tableNeedle)}%`);
+    }
+    if (rowId.length > 0) {
+      conditions.push("c.row_id = ?");
+      params.push(rowId);
+    }
+
+    const ftsTerms = terms.filter((term) => [...term].length >= 3);
+    if (ftsTerms.length > 0 && this.hasConfigRowsFts()) {
+      const matchExpr = ftsTerms
+        .map((term) => `"${term.replace(/"/g, '""')}"`)
+        .join(" AND ");
+      conditions.push("c.id IN (SELECT rowid FROM config_rows_fts WHERE config_rows_fts MATCH ?)");
+      params.push(matchExpr);
+    }
+    for (const term of terms) {
+      if (ftsTerms.includes(term) && this.hasConfigRowsFts()) continue;
+      conditions.push("lower(c.search_text) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLike(term)}%`);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.all(
+      `SELECT c.table_name, f.path, c.row_id, c.line_number, c.row_json
+         FROM config_rows c
+         JOIN files f ON f.id = c.file_id
+         ${where}
+        ORDER BY c.table_name, c.id
+        LIMIT ?`,
+      ...params,
+      bounded,
+    );
+
+    return rows.map((row) => {
+      let parsed: Record<string, unknown> = {};
+      try {
+        const value = JSON.parse(row.row_json as string) as unknown;
+        if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+          parsed = value as Record<string, unknown>;
+        }
+      } catch {
+        parsed = {};
+      }
+      return {
+        tableName: row.table_name as string,
+        path: row.path as string,
+        rowId: row.row_id as string,
+        line: row.line_number as number,
+        row: parsed,
+      };
+    });
+  }
+
   // ------------------------------------------------------------------ search
 
   termFrequencies(terms: readonly string[], pathPrefix: string | null): TermFrequencies {
@@ -1249,6 +1474,16 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     );
   }
 
+  private deleteConfigRows(fileId: number): void {
+    if (this.hasConfigRowsFts()) {
+      this.run(
+        "DELETE FROM config_rows_fts WHERE rowid IN (SELECT id FROM config_rows WHERE file_id = ?)",
+        fileId,
+      );
+    }
+    this.run("DELETE FROM config_rows WHERE file_id = ?", fileId);
+  }
+
   touchFile(path: string, sourceSize: number, sourceMtimeMs: number): void {
     this.transaction(() => {
       this.run(
@@ -1299,6 +1534,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
         fileId = prior;
         this.deleteSourceTerms(fileId);
         this.deleteSymbolText(fileId);
+        this.deleteConfigRows(fileId);
         this.run("DELETE FROM symbols WHERE file_id = ?", fileId);
         this.run("DELETE FROM refs WHERE file_id = ?", fileId);
       this.run("DELETE FROM ref_links WHERE file_id = ?", fileId);
@@ -1397,6 +1633,29 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
           diagnostic.column,
         );
       });
+      if ((contribution.configRows?.length ?? 0) > 0) {
+        const useConfigFts = this.hasConfigRowsFts();
+        for (const entry of contribution.configRows ?? []) {
+          const rowIdNum = this.run(
+            `INSERT INTO config_rows(file_id, table_name, table_lower, row_id, line_number, row_json, search_text)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            fileId,
+            entry.tableName,
+            entry.tableName.toLowerCase(),
+            entry.rowId,
+            entry.line,
+            entry.rowJson,
+            entry.searchText,
+          );
+          if (useConfigFts) {
+            this.run(
+              "INSERT INTO config_rows_fts(rowid, search_text) VALUES (?, ?)",
+              rowIdNum,
+              entry.searchText.toLowerCase(),
+            );
+          }
+        }
+      }
 
       if (options.trackDefinitions) {
         const bases = new Map<string, string>();
@@ -1422,6 +1681,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       }
       this.deleteSourceTerms(fileId);
       this.deleteSymbolText(fileId);
+      this.deleteConfigRows(fileId);
       this.run("DELETE FROM symbols WHERE file_id = ?", fileId);
       this.run("DELETE FROM refs WHERE file_id = ?", fileId);
       this.run("DELETE FROM ref_links WHERE file_id = ?", fileId);
@@ -1894,7 +2154,12 @@ function initialize(database: SqliteDatabase): void {
         }
       }
       database.exec(SCHEMA);
-      for (const optional of [SYMBOL_TEXT_SCHEMA, SOURCE_TERMS_SCHEMA, SOURCE_WORDS_SCHEMA]) {
+      for (const optional of [
+        SYMBOL_TEXT_SCHEMA,
+        SOURCE_TERMS_SCHEMA,
+        SOURCE_WORDS_SCHEMA,
+        CONFIG_ROWS_FTS_SCHEMA,
+      ]) {
         try {
           database.exec(optional);
         } catch {

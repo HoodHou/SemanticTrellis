@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { resolve } from "node:path";
 import * as z from "zod/v4";
 import {
+  analyzeProjectImpact,
   applyValidatedCurationPatch,
   auditProject,
   buildStructuralIndex,
@@ -15,6 +16,8 @@ import {
   listUnsupportedArtifacts,
   previewAgentBootstrap,
   projectStatus,
+  queryProjectConfig,
+  queryStructuralBridges,
   registerArtifactProjection,
   startAgentBootstrap,
   submitBootstrapChunkSummaries,
@@ -24,7 +27,7 @@ import {
   validateCurationPatch,
 } from "../application/index.js";
 import { graphNeighborhood, searchGraph } from "../domain/query.js";
-import { STRUCTURAL_SYMBOL_KINDS } from "../domain/structural.js";
+import { STRUCTURAL_REFERENCE_KINDS, STRUCTURAL_SYMBOL_KINDS } from "../domain/structural.js";
 import { loadGraph, loadReviewQueue } from "../infrastructure/project-store.js";
 import { VERSION } from "../version.js";
 import {
@@ -32,8 +35,10 @@ import {
   AGENT_GREP_HIT_CHARACTERS,
   AGENT_GREP_HITS_PER_GROUP,
   AGENT_GREP_LIMIT,
+  AGENT_GREP_SOURCE_CHARACTERS,
   AGENT_SOURCE_CHARACTERS,
   AGENT_SYMBOL_SEARCH_LIMIT,
+  AGENT_TRACE_ADDITIONAL_NAMES,
   AGENT_TRACE_DEPTH,
   AGENT_TRACE_SOURCE_CHARACTERS,
   AGENT_TRACE_SYMBOLS,
@@ -50,15 +55,18 @@ import {
   agentBootstrapStatusSchema,
   asGraphPatch,
   auditOutputSchema,
+  bridgesOutputSchema,
   chunkSummarySubmissionSchema,
   directionInputSchema,
   fileSymbolsOutputSchema,
   fileSemanticSummarySchema,
   graphOutputSchema,
   graphPatchSchema,
+  impactOutputSchema,
   projectionRegistrationOutputSchema,
   projectionStatusOutputSchema,
   projectionValidationOutputSchema,
+  queryConfigOutputSchema,
   reviewContextOutputSchema,
   reviewQueueOutputSchema,
   searchOutputSchema,
@@ -82,13 +90,13 @@ import {
 // next to these tools otherwise uses them as one more search and reads every
 // file itself.
 const READING =
-  "Use trace for a named symbol's callers, callees, and source, ask to find by meaning, grep for text.";
+  "Use trace for a named symbol's callers, callees, and source. Grep text. Ask by meaning.";
 
 // How to ask. What a session costs an agent grows with the requests it makes
 // far more than with the size of a result, and an agent that is not told sends
 // one call and waits for it.
-const ASKING = "Send together every call you can already write, not one at a time.";
-const ANSWERING = "Answer once the returned source is enough.";
+const ASKING = "Send all independent calls at once. Prefer defaults.";
+const ANSWERING = "Stay on the requested path. Skip steps already shown. Cite briefly.";
 
 const INSTRUCTIONS = [
   "One fixed repository. Never apply a patch without validation and user approval.",
@@ -112,6 +120,9 @@ export const QUERY_TOOLS: readonly string[] = [
   "semantic_trellis_file_symbols",
   "semantic_trellis_symbol_search",
   "semantic_trellis_graph",
+  "semantic_trellis_query_config",
+  "semantic_trellis_bridges",
+  "semantic_trellis_impact",
 ];
 
 export type McpServerMode = "full" | "query";
@@ -120,11 +131,14 @@ export interface McpServerOptions {
   /**
    * `full`, the default, registers every tool and returns each result as text
    * and as structured content. `query` registers only the read tools,
-   * declares no output schema, and returns each result once, as text: an
-   * agent that only reads then pays for six tools instead of all of them and
-   * for one copy of each result instead of two.
+   * declares no output schema, and returns each result once, as text.
    */
   mode?: McpServerMode | undefined;
+  /**
+   * When false, read tools use the stored structural index without checking
+   * or repairing stale files (for read-only pooled replicas).
+   */
+  repairStale?: boolean | undefined;
 }
 
 type ToolResult = Awaited<ReturnType<typeof safe>>;
@@ -181,6 +195,7 @@ export function createSemanticTrellisMcpServer(
 ): McpServer {
   const root = resolve(repositoryRoot);
   const query = options.mode === "query";
+  const repairStale = options.repairStale !== false;
   const server = new McpServer(
     {
       name: "semantic-trellis",
@@ -692,7 +707,7 @@ export function createSemanticTrellisMcpServer(
     {
       title: "Symbol-Aware Structural Grep",
       description:
-        "Search source and group hits by symbol. Test matches drop when a production hit exists.",
+        "Find entry points by literal text or ID. Prefer just `pattern`. Use fixed: false for regex such as A|B. A header can list `callables` as name:line. Production hits suppress test matches.",
       inputSchema: z.object({
         pattern: z.string().min(1),
         fixed: z.boolean().default(true),
@@ -704,7 +719,7 @@ export function createSemanticTrellisMcpServer(
         maxHitCharacters: z.number().int().min(0).max(400_000).default(AGENT_GREP_HIT_CHARACTERS),
         contextLines: z.number().int().min(0).max(20).default(0),
         includeBody: z.boolean().default(false),
-        maxSourceCharacters: z.number().int().min(0).max(200_000).default(AGENT_SOURCE_CHARACTERS),
+        maxSourceCharacters: z.number().int().min(0).max(200_000).default(AGENT_GREP_SOURCE_CHARACTERS),
       }),
       outputSchema: structuralGrepOutputSchema,
       annotations: {
@@ -737,6 +752,7 @@ export function createSemanticTrellisMcpServer(
         contextLines,
         includeBody,
         maxSourceCharacters,
+        repairStale,
       })),
   );
 
@@ -762,7 +778,8 @@ export function createSemanticTrellisMcpServer(
     // The budget of an outline is not an input of the tool. A model that is
     // shown one sets it by guess, and a guess that is too low costs a call.
     async ({ file, offset, includeBody, maxSourceCharacters }) =>
-      safe(async () => agentFileSymbols(root, file, { offset, includeBody, maxSourceCharacters })),
+      safe(async () =>
+        agentFileSymbols(root, file, { offset, includeBody, maxSourceCharacters, repairStale })),
   );
 
   registerTool(
@@ -770,9 +787,10 @@ export function createSemanticTrellisMcpServer(
     {
       title: "Trace Structural References",
       description:
-        "Follow a call chain two hops from one symbol name or id: callers upward, callees downward, and their source. Reuse returned source before tracing a symbol again. Each symbol comes once, with its source and what it is `referencedBy`, as `symbol:line`. A class or table also lists its `members`; a symbol without resolved callers lists the lines that mention it, and a method with a common name how its `owner` is used.",
+        "Follow a call chain with source. Use `query` alone for two hops. Add only missing endpoints in `also` (max 7). Reuse shown source, assignments and directives. `referencedBy` lists callers as symbol:line. Classes list `members`. Check mentions and `dispatchCandidate` against source.",
       inputSchema: z.object({
         query: z.string().min(1),
+        also: z.array(z.string().min(1)).max(AGENT_TRACE_ADDITIONAL_NAMES).optional(),
         direction: directionInputSchema,
         depth: z.number().int().min(0).max(8).default(AGENT_TRACE_DEPTH),
         limit: z.number().int().min(1).max(5_000).default(AGENT_TRACE_SYMBOLS),
@@ -786,13 +804,15 @@ export function createSemanticTrellisMcpServer(
         openWorldHint: false,
       },
     },
-    async ({ query, direction, depth, limit, includeBody, maxSourceCharacters }) =>
+    async ({ query, also, direction, depth, limit, includeBody, maxSourceCharacters }) =>
       safe(async () => agentTrace(root, query, {
+        also,
         direction,
         depth,
         limit,
         includeBody,
         maxSourceCharacters,
+        repairStale,
       })),
   );
 
@@ -815,7 +835,7 @@ export function createSemanticTrellisMcpServer(
       },
     },
     async ({ query, limit, pathPrefix }) =>
-      safe(async () => agentSymbolSearch(root, query, { limit, pathPrefix })),
+      safe(async () => agentSymbolSearch(root, query, { limit, pathPrefix, repairStale })),
   );
 
   registerTool(
@@ -846,7 +866,113 @@ export function createSemanticTrellisMcpServer(
         includeBody,
         fullBody,
         maxSourceCharacters,
+        repairStale,
       })),
+  );
+
+  registerTool(
+    "semantic_trellis_query_config",
+    {
+      title: "Query Configuration Tables",
+      description: "Query config schemas, rows by ID or text, FKs, and code readers.",
+      inputSchema: z.object({
+        table: z.string().optional(),
+        rowId: z.string().optional(),
+        query: z.string().optional(),
+        limit: z.number().int().min(1).max(200).default(20),
+      }),
+      outputSchema: queryConfigOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ table, rowId, query: textQuery, limit }) =>
+      safe(async () => {
+        const result = await queryProjectConfig(root, {
+          table,
+          rowId,
+          query: textQuery,
+          limit,
+          repairStale,
+        });
+        return {
+          table: result.table,
+          rowId: result.rowId,
+          query: result.query,
+          tables: result.tables,
+          rows: result.rows,
+          codeReaders: result.codeReaders,
+        };
+      }),
+  );
+
+  registerTool(
+    "semantic_trellis_bridges",
+    {
+      title: "Query Cross-Boundary Bridges",
+      description: "List hotfixes, sends_proto, handles_proto, and reads_config anchors.",
+      inputSchema: z.object({
+        kinds: z.array(z.enum(STRUCTURAL_REFERENCE_KINDS)).optional(),
+        target: z.string().optional(),
+        limit: z.number().int().min(1).max(500).default(100),
+      }),
+      outputSchema: bridgesOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ kinds, target, limit }) =>
+      safe(async () => {
+        const result = await queryStructuralBridges(root, {
+          kinds,
+          target,
+          limit,
+          repairStale,
+        });
+        return {
+          kinds: result.kinds,
+          targetFilter: result.targetFilter,
+          entries: result.entries,
+        };
+      }),
+  );
+
+  registerTool(
+    "semantic_trellis_impact",
+    {
+      title: "Analyze Change Impact",
+      description: "Pre-review impact: callers, hotfixes, protocols, configs, locked nodes, invariants.",
+      inputSchema: z.object({
+        files: z.array(z.string().min(1)).min(1).max(500),
+        maxCallers: z.number().int().min(1).max(200).default(40),
+      }),
+      outputSchema: impactOutputSchema,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ files, maxCallers }) =>
+      safe(async () => {
+        const result = await analyzeProjectImpact(root, { files, maxCallers, repairStale });
+        return {
+          changedFiles: result.changedFiles,
+          indexedChangedFiles: result.indexedChangedFiles,
+          reviewTier: result.reviewTier,
+          reasons: result.reasons,
+          totalUpstreamCallers: result.totalUpstreamCallers,
+          upstreamCallers: result.upstreamCallers,
+          hotfixRisks: result.hotfixRisks,
+          protocolTouches: result.protocolTouches,
+          configTouches: result.configTouches,
+          curatedContext: result.curatedContext,
+        };
+      }),
   );
 
   registerTool(

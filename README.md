@@ -228,8 +228,23 @@ tool returns for the same input, from the same code:
 
 ```bash
 strellis trace Session.Submit --agent
+strellis trace Session.Submit --also Bridge.submit --agent
 strellis grep "LOGIN_FAILED" --agent; strellis ask "retry after reconnect" --agent
 ```
+
+For a protocol number or UI label, start with `strellis grep` in agent
+mode. A matching file header can list functions to trace. Look for numeric
+assignments in the returned source before searching again. Follow only the
+missing steps of the requested path. See the
+[read limits and result fields](docs/integrations/mcp.md#searching-text).
+
+In a three-question regression test with Codex CLI, the latest local
+build and ordinary search both covered all 36 facts. With trace guidance,
+the local build used 54 model requests and 1.43 million tokens over nine
+sessions, compared with 62 requests and 1.76 million tokens for ordinary
+search. Five of nine pairs improved on both time and tokens. See
+[ADR 0056](docs/adr/0056-evidence-for-agent-reads.md) for the other
+controls and the separate test with tool choice left to the agent.
 
 In an agent test on the 4,279-file C# and Lua repository, a session with the
 skill named in the prompt cost what it costs with the MCP server and its

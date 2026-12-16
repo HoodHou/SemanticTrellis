@@ -1,3 +1,4 @@
+import type { CuratedPathContext } from "../domain/query.js";
 import type {
   FileSymbolsResult,
   StructuralSymbolSource,
@@ -124,6 +125,37 @@ function compactFileSymbol(symbol: StructuralSymbol): CompactFileSymbol {
   };
 }
 
+function compactCurated(context: CuratedPathContext | undefined) {
+  if (context === undefined) return {};
+  if (context.nodes.length === 0 && context.invariants.length === 0 && context.skills.length === 0) {
+    return {};
+  }
+  return {
+    curated: {
+      ...(context.nodes.length > 0
+        ? {
+          nodes: context.nodes.map((n) => ({
+            id: n.id,
+            name: n.name,
+            kind: n.kind,
+            ...(n.locked ? { locked: true as const } : {}),
+          })),
+        }
+        : {}),
+      ...(context.invariants.length > 0
+        ? {
+          invariants: context.invariants.map((inv) => ({
+            id: inv.id,
+            name: inv.name,
+            summary: inv.summary,
+          })),
+        }
+        : {}),
+      ...(context.skills.length > 0 ? { skills: context.skills } : {}),
+    },
+  };
+}
+
 export function compactFileSymbols(result: FileSymbolsResult) {
   return {
     // The one file the request resolved to; a base name is answered by its path.
@@ -139,6 +171,7 @@ export function compactFileSymbols(result: FileSymbolsResult) {
       : {}),
     symbols: result.symbols.map(compactFileSymbol),
     sourceContexts: result.sourceContexts.map(compactSource),
+    ...compactCurated(result.curatedContext),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
   };
@@ -185,7 +218,13 @@ export interface CompactTraceSymbol {
   /** Further such members that are not listed. */
   omittedThrough?: number;
   /** `lines` is given only when the text is not the whole symbol. */
-  source?: { lines?: [number, number]; text: string; truncated?: true };
+  source?: {
+    lines?: [number, number];
+    text: string;
+    truncated?: true;
+    assignments?: StructuralSymbolSource["assignments"];
+    directives?: StructuralSymbolSource["directives"];
+  };
 }
 
 const spaces = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -277,10 +316,11 @@ export function compactTrace(result: TraceResult) {
     return output;
   };
   const through = new Map(result.through.map((path) => [path.symbolId, path]));
-  const sources = new Map(result.sourceContexts.map((source) => [source.symbolId, source.context]));
+  const sources = new Map(result.sourceContexts.map((source) => [source.symbolId, source]));
   const focus = new Set(trace.focus.map((symbol) => symbol.id));
   const symbols = traceReadingOrder(trace).map(({ symbol }): CompactTraceSymbol => {
-    const context = sources.get(symbol.id);
+    const source = sources.get(symbol.id);
+    const context = source?.context;
     const fromDeclaration = context !== undefined && context.startLine <= symbol.span.startLine;
     const whole = fromDeclaration && context.endLine === symbol.span.endLine && !context.truncated;
     // A source that starts at the declaration and holds all of it says the
@@ -305,6 +345,8 @@ export function compactTrace(result: TraceResult) {
           source: {
             ...(whole ? {} : { lines: [context.startLine, context.endLine] as [number, number] }),
             text: context.text,
+            ...(source?.assignments && { assignments: source.assignments }),
+            ...(source?.directives && { directives: source.directives }),
             ...(context.truncated ? { truncated: true as const } : {}),
           },
         }),
@@ -316,11 +358,13 @@ export function compactTrace(result: TraceResult) {
   return {
     trace: {
       query: trace.query,
+      ...(trace.queries && { queries: trace.queries }),
       direction: trace.direction,
       depth: trace.depth,
       found: trace.found,
       ambiguous: trace.ambiguous,
       symbols,
+      ...(result.dispatch && { dispatchCandidate: result.dispatch }),
       // Symbols the trace reached that are farther from the focus than the
       // ones listed; absent when every symbol is listed.
       ...(result.omittedSymbols > 0 ? { omittedSymbols: result.omittedSymbols } : {}),
@@ -340,6 +384,7 @@ export function compactTrace(result: TraceResult) {
         score: suggestion.score,
       })),
     },
+    ...compactCurated(result.curatedContext),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
   };
@@ -358,6 +403,7 @@ export function compactGrep(result: StructuralGrepResult) {
     groups: result.groups.map((group) => ({
       symbol: group.symbolId,
       inDegree: group.inDegree,
+      ...(group.callables && { callables: group.callables }),
       ...(group.curatedNodeIds.length === 0 ? {} : { curatedNodeIds: group.curatedNodeIds }),
       // The hit count of a group is the length of `hits` unless some were cut.
       ...(group.truncatedHits === 0
@@ -417,6 +463,7 @@ export function compactAsk(result: StructuralAskResult) {
     sourceContexts: result.sourceContexts.map(compactSource),
     calleeCruxes: result.calleeCruxes.map(compactSource),
     curatedNodes: result.curatedNodes,
+    ...compactCurated(result.curatedContext),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
   };
