@@ -225,6 +225,20 @@ describe("structural readers", () => {
     });
   });
 
+  it("resolves grouped trace names in the same order with either reader", async () => {
+    const request = {
+      query: "checkout",
+      also: ["missing", "OrderBook:total", "sumTotals", "src/domain/order.ts#function:sumTotals"],
+      limit: 6,
+    };
+    await withStore((reader) => {
+      for (const direction of ["incoming", "outgoing", "both"] as const) {
+        expect(traceStructuralGraph(reader, request, direction, 2))
+          .toEqual(traceStructuralGraph(memory, request, direction, 2));
+      }
+    });
+  });
+
   it("returns the same callee cruxes and file symbols", async () => {
     await withStore((reader) => {
       for (const query of ["checkout", "apply discount", "verify checkout"]) {

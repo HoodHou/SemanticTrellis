@@ -1,4 +1,4 @@
-export const STRUCTURAL_SCHEMA_VERSION = 14 as const;
+export const STRUCTURAL_SCHEMA_VERSION = 15 as const;
 
 export const STRUCTURAL_SYMBOL_KINDS = [
   "file",
@@ -35,6 +35,10 @@ export const STRUCTURAL_REFERENCE_KINDS = [
   "extends",
   "implements",
   "references",
+  "hotfixes",
+  "sends_proto",
+  "handles_proto",
+  "reads_config",
 ] as const;
 
 export type StructuralReferenceKind = (typeof STRUCTURAL_REFERENCE_KINDS)[number];
@@ -43,6 +47,7 @@ export type StructuralReferenceKind = (typeof STRUCTURAL_REFERENCE_KINDS)[number
 export const STRUCTURAL_DOCUMENT_LANGUAGES: ReadonlySet<string> = new Set([
   "markdown",
   "strellis-json",
+  "csv-config",
 ]);
 
 export function isStructuralDocumentLanguage(language: string): boolean {
@@ -152,6 +157,37 @@ export interface StructuralDiagnostic {
   column: number;
 }
 
+export interface ConfigRowEntry {
+  tableName: string;
+  rowId: string;
+  line: number;
+  rowJson: string;
+  searchText: string;
+}
+
+export interface ConfigTableSummary {
+  tableName: string;
+  path: string;
+  rowCount: number;
+  fields: string[];
+  foreignKeys: string[];
+}
+
+export interface ConfigRowMatch {
+  tableName: string;
+  path: string;
+  rowId: string;
+  line: number;
+  row: Record<string, unknown>;
+}
+
+export interface ConfigRowQueryOptions {
+  table?: string | undefined;
+  rowId?: string | undefined;
+  query?: string | undefined;
+  limit?: number | undefined;
+}
+
 export interface FileContribution {
   path: string;
   hash: string;
@@ -162,6 +198,8 @@ export interface FileContribution {
   symbols: StructuralSymbol[];
   references: StructuralReference[];
   diagnostics: StructuralDiagnostic[];
+  /** Optional configuration data rows stored outside the symbol table. */
+  configRows?: ConfigRowEntry[] | undefined;
 }
 
 export interface StructuralEdge {
@@ -261,6 +299,8 @@ export function traceDirectionOf(word: string): TraceDirection | null {
 
 export interface StructuralTrace {
   query: string;
+  /** For a grouped trace, positions in focus for each requested name. */
+  queries?: Array<{ query: string; focus: number[]; omitted?: number }>;
   direction: TraceDirection;
   depth: number;
   found: boolean;
@@ -298,6 +338,8 @@ export interface StructuralGrepHit {
 }
 
 export interface StructuralGrepGroup {
+  /** Sample trace targets in a file whose opening comment matched, as name:line. */
+  callables?: string[];
   path: string;
   symbolId: string;
   symbolName: string;

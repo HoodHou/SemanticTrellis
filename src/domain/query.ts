@@ -17,6 +17,118 @@ export interface GraphSearchHit {
   matchedFields: string[];
 }
 
+export interface CuratedPathNode {
+  id: string;
+  name: string;
+  kind: SemanticNode["kind"];
+  locked: boolean;
+  summary: string;
+  aliases?: string[] | undefined;
+  skills?: string[] | undefined;
+}
+
+export interface CuratedPathInvariant {
+  id: string;
+  name: string;
+  summary: string;
+  locked: boolean;
+}
+
+export interface CuratedPathContext {
+  nodes: CuratedPathNode[];
+  invariants: CuratedPathInvariant[];
+  skills: string[];
+}
+
+/**
+ * Resolves the curated architecture ownership, governing invariants, and bound
+ * skills for a set of repository-relative file paths. Returns null when no
+ * curated node covers any of the paths so uncurated repositories stay silent.
+ */
+export function curatedContextForPaths(
+  graph: CuratedGraph,
+  paths: Iterable<string>,
+): CuratedPathContext | null {
+  const pathSet = new Set<string>();
+  for (const path of paths) {
+    const cleaned = path.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (cleaned.length > 0) pathSet.add(cleaned);
+  }
+  if (pathSet.size === 0 || graph.nodes.length === 0) return null;
+
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const directNodes: SemanticNode[] = [];
+  const directIds = new Set<string>();
+  for (const node of graph.nodes) {
+    if (node.status === "deprecated") continue;
+    const matched = node.sources.some((source) => pathSet.has(source.path.replace(/\\/g, "/")));
+    if (matched) {
+      directNodes.push(node);
+      directIds.add(node.id);
+    }
+  }
+  if (directNodes.length === 0) return null;
+
+  const invariantMap = new Map<string, SemanticNode>();
+  for (const node of directNodes) {
+    if (node.kind === "invariant") invariantMap.set(node.id, node);
+  }
+  // Collect invariant nodes directly connected to any owning node by an edge.
+  for (const edge of graph.edges) {
+    if (edge.status === "deprecated") continue;
+    if (directIds.has(edge.from)) {
+      const target = byId.get(edge.to);
+      if (target !== undefined && target.kind === "invariant" && target.status !== "deprecated") {
+        invariantMap.set(target.id, target);
+      }
+    }
+    if (directIds.has(edge.to)) {
+      const source = byId.get(edge.from);
+      if (source !== undefined && source.kind === "invariant" && source.status !== "deprecated") {
+        invariantMap.set(source.id, source);
+      }
+    }
+  }
+
+  const skillSet = new Set<string>();
+  const collectSkills = (node: SemanticNode): void => {
+    for (const skill of node.skills ?? []) {
+      const trimmed = skill.trim();
+      if (trimmed.length > 0) skillSet.add(trimmed);
+    }
+  };
+  for (const node of directNodes) collectSkills(node);
+  for (const inv of invariantMap.values()) collectSkills(inv);
+
+  const nodes: CuratedPathNode[] = directNodes
+    .filter((node) => node.kind !== "invariant")
+    .sort((left, right) => Number(right.locked) - Number(left.locked) || left.id.localeCompare(right.id))
+    .map((node) => ({
+      id: node.id,
+      name: node.name,
+      kind: node.kind,
+      locked: node.locked,
+      summary: node.summary,
+      ...(node.aliases && node.aliases.length > 0 ? { aliases: node.aliases } : {}),
+      ...(node.skills && node.skills.length > 0 ? { skills: node.skills } : {}),
+    }));
+
+  const invariants: CuratedPathInvariant[] = [...invariantMap.values()]
+    .sort((left, right) => Number(right.locked) - Number(left.locked) || left.id.localeCompare(right.id))
+    .map((inv) => ({
+      id: inv.id,
+      name: inv.name,
+      summary: inv.summary,
+      locked: inv.locked,
+    }));
+
+  return {
+    nodes,
+    invariants,
+    skills: [...skillSet].sort(),
+  };
+}
+
 function edgesFor(
   graph: CuratedGraph,
   nodeId: string,
@@ -129,6 +241,7 @@ export function searchGraph(
     kind: node.kind.toLowerCase(),
     summary: node.summary.toLowerCase(),
     tags: node.tags.map((tag) => tag.toLowerCase()),
+    aliases: (node.aliases ?? []).map((alias) => alias.toLowerCase()),
     sources: node.sources.map((source) => source.path.toLowerCase()),
   }));
   const documentFrequency = new Map(
@@ -140,6 +253,7 @@ export function searchGraph(
         document.kind.includes(term) ||
         document.summary.includes(term) ||
         document.tags.some((tag) => tag.includes(term)) ||
+        document.aliases.some((alias) => alias.includes(term)) ||
         document.sources.some((source) => source.includes(term)),
       ).length,
     ]),
@@ -164,6 +278,9 @@ export function searchGraph(
     if (document.id === normalized || document.name === normalized) {
       score += 100;
       fields.add(document.id === normalized ? "id" : "name");
+    } else if (document.aliases.some((alias) => alias === normalized)) {
+      score += 90;
+      fields.add("aliases");
     } else {
       if (document.id.includes(normalized)) {
         score += 35;
@@ -173,6 +290,10 @@ export function searchGraph(
         score += 45;
         fields.add("name");
       }
+      if (document.aliases.some((alias) => alias.includes(normalized))) {
+        score += 42;
+        fields.add("aliases");
+      }
     }
 
     for (const term of terms) {
@@ -181,6 +302,11 @@ export function searchGraph(
       if (document.name.includes(term)) {
         score += 12 * weight;
         fields.add("name");
+        matched = true;
+      }
+      if (document.aliases.some((alias) => includes(alias, term))) {
+        score += 14 * weight;
+        fields.add("aliases");
         matched = true;
       }
       if (document.id.includes(term)) {

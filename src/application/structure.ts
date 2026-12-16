@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { readFile, stat } from "node:fs/promises";
 import { posix, resolve } from "node:path";
-import type { FileRecord, SourcePolicy } from "../domain/model.js";
+import type { FileRecord, SourcePolicy, StructuralConfig } from "../domain/model.js";
 import {
   isStructuralDocumentLanguage,
   type FileContribution,
@@ -106,8 +106,40 @@ const WRITE_BATCH_FILES = 64;
 /** Source characters parsed into one batch before it is committed early. */
 const WRITE_BATCH_CHARACTERS = 1024 * 1024;
 
-function directoryAllowed(path: string, excluded: ReadonlySet<string>): boolean {
-  return !path.split("/").some((segment) => excluded.has(segment.toLowerCase()));
+function structuralConfigDigest(structural: StructuralConfig | undefined): string | null {
+  if (structural === undefined) return null;
+  const hasEntries =
+    (structural.luaHostAliases !== undefined && Object.keys(structural.luaHostAliases).length > 0) ||
+    (structural.protoSenders?.length ?? 0) > 0 ||
+    (structural.protoHandlers?.length ?? 0) > 0 ||
+    (structural.configReaders?.length ?? 0) > 0;
+  if (!hasEntries) return null;
+  const canonical = JSON.stringify({
+    luaHostAliases: structural.luaHostAliases === undefined
+      ? undefined
+      : Object.fromEntries(
+        Object.entries(structural.luaHostAliases).sort(([a], [b]) => a.localeCompare(b)),
+      ),
+    protoSenders: structural.protoSenders === undefined ? undefined : [...structural.protoSenders].sort(),
+    protoHandlers: structural.protoHandlers === undefined ? undefined : [...structural.protoHandlers].sort(),
+    configReaders: structural.configReaders === undefined ? undefined : [...structural.configReaders].sort(),
+  });
+  return digestBytes(Buffer.from(canonical, "utf8")).slice(0, 12);
+}
+
+const STRUCTURAL_CONFIG_ADAPTERS = new Set(["lua", "erlang", "csharp"]);
+
+function effectiveExtractorVersion(
+  adapter: LanguageAdapter,
+  configDigest: string | null,
+): string {
+  return configDigest !== null && STRUCTURAL_CONFIG_ADAPTERS.has(adapter.id)
+    ? `${adapter.version}+cfg:${configDigest}`
+    : adapter.version;
+}
+
+function effectiveIndexFingerprint(configDigest: string | null): string {
+  return configDigest === null ? INDEX_FINGERPRINT : `${INDEX_FINGERPRINT}\ncfg:${configDigest}`;
 }
 
 function indexedMetrics(reader: StructuralIndexReader, durationMs: number): StructuralBuildMetrics {
@@ -577,7 +609,8 @@ async function checkBeside(root: string, tree: WatchedTree): Promise<void> {
     if (store === null) return;
     try {
       const header = store.header();
-      if (!header.complete || header.extractorFingerprint !== INDEX_FINGERPRINT) {
+      const expected = await expectedIndexFingerprint(root);
+      if (!header.complete || header.extractorFingerprint !== expected) {
         tree.leftToRead = true;
         return;
       }
@@ -704,13 +737,23 @@ async function staleWithoutGitWatched(
  * `exact` is for a caller that asked for a refresh: it does not settle for
  * what an earlier walk of a large tree without Git found.
  */
+async function expectedIndexFingerprint(root: string): Promise<string> {
+  try {
+    const config = await loadConfig(root);
+    return effectiveIndexFingerprint(structuralConfigDigest(config.structural));
+  } catch {
+    return INDEX_FINGERPRINT;
+  }
+}
+
 async function probeStaleness(
   root: string,
   reader: StructuralIndexReader,
   exact = false,
 ): Promise<StalenessProbe> {
   const header = reader.header();
-  if (!header.complete || header.extractorFingerprint !== INDEX_FINGERPRINT) {
+  const expected = await expectedIndexFingerprint(root);
+  if (!header.complete || header.extractorFingerprint !== expected) {
     freshTrees.delete(root);
     return { stale: true };
   }
@@ -966,6 +1009,10 @@ class PendingWrites {
   }
 }
 
+function directoryAllowed(path: string, excluded: ReadonlySet<string>): boolean {
+  return !path.split("/").some((segment) => excluded.has(segment.toLowerCase()));
+}
+
 async function refreshFile(
   root: string,
   store: StructuralIndexWriter,
@@ -978,13 +1025,16 @@ async function refreshFile(
   counters: BuildCounters,
   pacer: YieldPacer,
   beforeDocumentChange: (() => void) | null,
+  structural?: StructuralConfig,
+  configDigest: string | null = null,
 ): Promise<void> {
   counters.filesSupported += 1;
+  const expectedVersion = effectiveExtractorVersion(adapter, configDigest);
   const prior = store.file(file.path);
   if (
     prior !== null &&
     prior.hash === file.hash &&
-    prior.extractorVersion === adapter.version
+    prior.extractorVersion === expectedVersion
   ) {
     if (prior.sourceSize !== file.size || prior.sourceMtimeMs !== (file.mtimeMs ?? 0)) {
       const mtimeMs = file.mtimeMs ?? 0;
@@ -1000,7 +1050,11 @@ async function refreshFile(
     size: parsed.size,
     mtimeMs: parsed.mtimeMs,
     source: parsed.source,
+    ...(structural === undefined ? {} : { structural }),
   });
+  if (contribution.extractorVersion !== expectedVersion) {
+    contribution = { ...contribution, extractorVersion: expectedVersion };
+  }
   const document = isStructuralDocumentLanguage(contribution.language);
   if (!document && catalog !== null) {
     contribution = withCrossLayerReferences(contribution, parsed.source, catalog());
@@ -1197,12 +1251,14 @@ async function refreshStructuralIndex(
   const pending = new PendingWrites(store);
   try {
     const previous = store.header();
+    const configDigest = structuralConfigDigest(config.structural);
+    const expectedFingerprint = effectiveIndexFingerprint(configDigest);
     // An empty index resolves every file, so definition changes need no tracking.
     const trackDefinitions = store.fileCount() > 0;
     // The rules of resolution changed, or an adapter did. A file that is
     // parsed again is resolved anyway; every other file may now resolve to
     // other targets although nothing it references changed.
-    if (trackDefinitions && previous.extractorFingerprint !== INDEX_FINGERPRINT) {
+    if (trackDefinitions && previous.extractorFingerprint !== expectedFingerprint) {
       store.markAllForResolution();
     }
     const snapshotFiles = new Map((snapshot?.files ?? []).map((file) => [file.path, file]));
@@ -1288,6 +1344,8 @@ async function refreshStructuralIndex(
         counters,
         pacer,
         beforeDocumentChange,
+        config.structural,
+        configDigest,
       );
     }
     // The catalog below is read from the stored documents.
@@ -1323,6 +1381,8 @@ async function refreshStructuralIndex(
         counters,
         pacer,
         null,
+        config.structural,
+        configDigest,
       );
     }
     pending.flush();
@@ -1347,7 +1407,7 @@ async function refreshStructuralIndex(
       repositoryRevision: repositoryState?.revision ?? null,
       untrackedPaths: (repositoryState?.untrackedPaths ?? [])
         .filter((path) => store.file(path) !== null),
-      extractorFingerprint: INDEX_FINGERPRINT,
+      extractorFingerprint: expectedFingerprint,
       sourceTreeStamp: scan.tree?.digest ?? null,
     };
     if (!sameHeader(store.header(), header)) {

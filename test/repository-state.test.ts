@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { parseGitPorcelain } from "../src/infrastructure/repository-state.js";
+import { CsvConfigLanguageAdapter } from "../src/adapters/config/csv-adapter.js";
 import { CSharpLanguageAdapter } from "../src/adapters/csharp/csharp-adapter.js";
+import { ErlangLanguageAdapter } from "../src/adapters/erlang/erlang-adapter.js";
 import { LuaLanguageAdapter } from "../src/adapters/lua/lua-adapter.js";
 import { MarkdownLanguageAdapter } from "../src/adapters/markdown/markdown-adapter.js";
+import { ProtoLanguageAdapter } from "../src/adapters/proto/proto-adapter.js";
 import { PythonLanguageAdapter } from "../src/adapters/python/python-adapter.js";
 import { StrellisJsonLanguageAdapter } from "../src/adapters/strellis-json/strellis-json-adapter.js";
 import { TypeScriptLanguageAdapter } from "../src/adapters/typescript/typescript-adapter.js";
@@ -34,9 +37,12 @@ describe("git porcelain parsing", () => {
 describe("extractor fingerprint", () => {
   it("matches the installed language adapters", () => {
     const actual = [
+      new CsvConfigLanguageAdapter(),
       new CSharpLanguageAdapter(),
+      new ErlangLanguageAdapter(),
       new LuaLanguageAdapter(),
       new MarkdownLanguageAdapter(),
+      new ProtoLanguageAdapter(),
       new PythonLanguageAdapter(),
       new StrellisJsonLanguageAdapter(),
       new TypeScriptLanguageAdapter(),

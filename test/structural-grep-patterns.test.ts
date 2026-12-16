@@ -100,6 +100,20 @@ afterAll(async () => {
 });
 
 describe("regular-expression grep", () => {
+  it("reports the lines present in budgeted CRLF excerpts for a body and for a hit", async () => {
+    const first = "export function beta(): string {";
+    const budget = first.length + 5;
+    const expected = { startLine: 1, endLine: 2, text: first + "\n  co", truncated: true };
+    const body = await grepStructure(root, "function beta", {
+      fixed: true, includeBody: true, maxSourceCharacters: budget,
+    });
+    expect(body.groups[0]?.sourceContext).toEqual(expected);
+    const hit = await grepStructure(root, "function beta", {
+      fixed: true, contextLines: 3, maxSourceCharacters: budget,
+    });
+    expect(hit.groups[0]?.hits[0]?.context).toEqual(expected);
+  });
+
   it.each(PATTERNS)("finds exactly the per-line matches of %s (ignore case: %s)", async (pattern, ignoreCase) => {
     const result = await grepStructure(root, pattern, {
       fixed: false,

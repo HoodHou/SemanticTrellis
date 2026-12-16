@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { parse, type Range, type SgNode } from "@ast-grep/napi";
+import type { StructuralConfig } from "../../domain/model.js";
 import type {
   FileContribution,
   SourceSpan,
@@ -31,8 +32,38 @@ import {
   type HostTypes,
 } from "./host-types.js";
 
-const VERSION = "ast-grep-napi-0.45.1-lua-0.0.7-v5";
+const VERSION = "ast-grep-napi-0.45.1-lua-0.0.7-v6";
 const EXTENSIONS = new Set([".lua"]);
+
+const DEFAULT_PROTO_SENDERS = new Set([
+  "SendProto",
+  "SendMsg",
+  "SendNetMsg",
+  "SendPacket",
+  "SendReq",
+  "RequestProto",
+  "send_proto",
+  "send_msg",
+]);
+const DEFAULT_PROTO_HANDLERS = new Set([
+  "RegisterProto",
+  "RegisterHandler",
+  "AddProtoHandler",
+  "BindProto",
+  "ListenProto",
+  "OnProto",
+  "register_proto",
+  "register_handler",
+]);
+const DEFAULT_CONFIG_READERS = new Set([
+  "ConfigManager.Get",
+  "ConfigMgr.Get",
+  "CfgMgr.Get",
+  "DataMgr.Get",
+  "TableMgr.Get",
+  "GetConfig",
+  "GetCfg",
+]);
 
 const FUNCTION_DECLARATION_KIND = "function_declaration";
 const FUNCTION_DEFINITION_KIND = "function_definition";
@@ -395,11 +426,71 @@ function argumentValues(node: SgNode): SgNode[] {
   return argumentsNode.isNamed() ? [argumentsNode] : [];
 }
 
+function extractProtoAnchor(node: SgNode | undefined): string | null {
+  if (node === undefined) return null;
+  const str = stringValue(node);
+  if (str !== null && str.trim().length > 0) return str.trim();
+  const kind = String(node.kind());
+  if (kind === "number") return node.text().trim();
+  const parts = indexParts(node);
+  if (parts !== null && parts.length > 0) return parts.at(-1) ?? null;
+  return null;
+}
+
+function extractHotfixMethods(secondArg: SgNode | undefined): Array<{ name: string; range: Range }> {
+  if (secondArg === undefined) return [];
+  const single = stringValue(secondArg);
+  if (single !== null && single.trim().length > 0) {
+    return [{ name: single.trim(), range: secondArg.range() }];
+  }
+  if (String(secondArg.kind()) !== "table_constructor") return [];
+  const methods: Array<{ name: string; range: Range }> = [];
+  for (const field of secondArg.children()) {
+    if (String(field.kind()) !== "field") continue;
+    const nameNode = safeField(field, "name");
+    if (nameNode === null) continue;
+    const key = stringValue(nameNode) ?? (String(nameNode.kind()) === "identifier" ? nameNode.text().trim() : null);
+    if (key !== null && key.length > 0) {
+      methods.push({ name: key, range: nameNode.range() });
+    }
+  }
+  return methods;
+}
+
+function extractConfigTableFromCall(
+  target: { name: string; qualifier: string | null; parts: string[] },
+  values: readonly SgNode[],
+  configReaders: ReadonlySet<string>,
+): string | null {
+  const fullName = target.parts.join(".");
+  if (
+    configReaders.has(fullName) ||
+    (target.qualifier !== null && configReaders.has(target.qualifier)) ||
+    configReaders.has(target.name)
+  ) {
+    const first = values[0] === undefined ? null : stringValue(values[0]);
+    if (first !== null && first.trim().length > 0) return first.trim();
+  }
+  // Common Lua generated config module access: `data_skill.get(...)` / `cfg_item.get(...)` / `Table_Skill.Get(...)`
+  const head = target.parts[0];
+  if (head !== undefined && target.parts.length >= 2) {
+    if (/^(?:data|cfg|config|Table)_([A-Za-z0-9_]+)$/.test(head)) return head;
+    if ((head === "Cfg" || head === "Config" || head === "Tables") && target.parts.length >= 3) {
+      return target.parts[1] ?? null;
+    }
+  }
+  return null;
+}
+
 function collectReferences(
   byKind: NodesByKind,
   hostTypes: HostTypes | null,
   classNames: ReadonlySet<string>,
+  structural?: StructuralConfig,
 ): ReferenceCandidate[] {
+  const protoSenders = new Set([...DEFAULT_PROTO_SENDERS, ...(structural?.protoSenders ?? [])]);
+  const protoHandlers = new Set([...DEFAULT_PROTO_HANDLERS, ...(structural?.protoHandlers ?? [])]);
+  const configReaders = new Set([...DEFAULT_CONFIG_READERS, ...(structural?.configReaders ?? [])]);
   const references: ReferenceCandidate[] = [];
   const selfTypes = new Map<number, string | null>();
   for (const located of byKind.get(CALL_KIND) ?? []) {
@@ -419,6 +510,71 @@ function collectReferences(
         });
         continue;
       }
+    }
+    // `xlua.hotfix(CS.Game.BattleUnit, "ApplyDamage", fn)` or table form
+    // `xlua.hotfix(CS.Game.BattleUnit, { ApplyDamage = fn, Reset = fn2 })`.
+    const fullTargetName = target.parts.join(".");
+    if (fullTargetName === "xlua.hotfix" || target.qualifier === "xlua.hotfix" || target.name === "hotfix") {
+      const classArg = values[0];
+      const classParts = classArg === undefined ? null : indexParts(classArg);
+      const resolvedHost = classParts !== null
+        ? (hostTypes?.hostValue(located, classParts) ??
+          (classParts[0] === "CS" && classParts.length > 1 ? classParts.slice(1).join(".") : null))
+        : null;
+      if (resolvedHost !== null) {
+        for (const method of extractHotfixMethods(values[1])) {
+          references.push({
+            range: method.range,
+            kind: "hotfixes",
+            targetName: method.name,
+            targetQualifier: `${HOST_LANGUAGE}::${resolvedHost}.${method.name}`,
+            argumentCount: null,
+          });
+        }
+      }
+    }
+    // Protocol send/handle anchors (`sends_proto` / `handles_proto`)
+    if (
+      protoSenders.has(fullTargetName) ||
+      protoSenders.has(target.name) ||
+      (target.qualifier !== null && protoSenders.has(target.qualifier))
+    ) {
+      const protoAnchor = extractProtoAnchor(values[0]);
+      if (protoAnchor !== null) {
+        references.push({
+          range,
+          kind: "sends_proto",
+          targetName: protoAnchor,
+          targetQualifier: `proto::${protoAnchor}`,
+          argumentCount: null,
+        });
+      }
+    } else if (
+      protoHandlers.has(fullTargetName) ||
+      protoHandlers.has(target.name) ||
+      (target.qualifier !== null && protoHandlers.has(target.qualifier))
+    ) {
+      const protoAnchor = extractProtoAnchor(values[0]);
+      if (protoAnchor !== null) {
+        references.push({
+          range,
+          kind: "handles_proto",
+          targetName: protoAnchor,
+          targetQualifier: `proto::${protoAnchor}`,
+          argumentCount: null,
+        });
+      }
+    }
+    // Configuration table read anchors (`reads_config`)
+    const configTable = extractConfigTableFromCall(target, values, configReaders);
+    if (configTable !== null) {
+      references.push({
+        range,
+        kind: "reads_config",
+        targetName: configTable,
+        targetQualifier: `config::${configTable}`,
+        argumentCount: null,
+      });
     }
     // A call on a value that holds a type of the host is qualified with that
     // type and with the host's language, so it resolves to the C# declaration
@@ -578,13 +734,14 @@ export class LuaLanguageAdapter implements LanguageAdapter {
       callArity: null,
       partial: false,
     };
-    const host = mentionsHostTypes(input.source);
+    const globalAliases = input.structural?.luaHostAliases;
+    const host = mentionsHostTypes(input.source, globalAliases);
     const nodes = locateAll(root, host ? HOST_COLLECT_RULE : COLLECT_RULE);
     const byKind = groupByKind(nodes);
     const declarations = collectDeclarations(nodes, byKind);
     const built = buildSymbols(input.path, input.source, fileSymbol, declarations);
     const hostTypes = host
-      ? readHostTypes(input.source, nodes, functionNames(declarations))
+      ? readHostTypes(input.source, nodes, functionNames(declarations), globalAliases)
       : null;
     return {
       path: input.path,
@@ -598,7 +755,12 @@ export class LuaLanguageAdapter implements LanguageAdapter {
         input.path,
         fileSymbol,
         built.scopes,
-        collectReferences(byKind, hostTypes, new Set(declarations.filter((d) => d.kind === "class").map((d) => d.name))),
+        collectReferences(
+          byKind,
+          hostTypes,
+          new Set(declarations.filter((d) => d.kind === "class").map((d) => d.name)),
+          input.structural,
+        ),
       )],
       diagnostics: parseDiagnostics(input.path, input.source, nodes),
     };

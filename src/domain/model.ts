@@ -38,6 +38,10 @@ export interface SemanticNode {
   tags: string[];
   status: ApprovalStatus;
   locked: boolean;
+  /** Optional controlled domain glossary aliases (e.g. Chinese/English synonyms). */
+  aliases?: string[] | undefined;
+  /** Optional governing skill names linked to this semantic node. */
+  skills?: string[] | undefined;
 }
 
 export interface SemanticEdge {
@@ -67,11 +71,23 @@ export interface MaintenancePolicy {
   fullAuditChangeRatio: number;
 }
 
+export interface StructuralConfig {
+  /** Global Lua identifier -> C# qualified type name (e.g. `{ NetMgr: "Game.NetManager" }`). */
+  luaHostAliases?: Record<string, string> | undefined;
+  /** Function/method names that emit a protocol message (`sends_proto`). */
+  protoSenders?: string[] | undefined;
+  /** Function/method names that register or handle a protocol message (`handles_proto`). */
+  protoHandlers?: string[] | undefined;
+  /** Function/table prefixes that read a configuration table (`reads_config`). */
+  configReaders?: string[] | undefined;
+}
+
 export interface ProjectConfig {
   schemaVersion: typeof SCHEMA_VERSION;
   projectId: string;
   source: SourcePolicy;
   maintenance: MaintenancePolicy;
+  structural?: StructuralConfig | undefined;
 }
 
 export interface FileRecord {

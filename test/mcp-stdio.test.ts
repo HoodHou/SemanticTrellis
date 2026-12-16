@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { bootstrapProject, initializeProject } from "../src/application/index.js";
+import { QUERY_TOOLS } from "../src/mcp/server.js";
 
 const temporaryRoots: string[] = [];
 
@@ -78,7 +79,7 @@ describe("MCP stdio entry point", () => {
     await client.connect(transport);
     try {
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(6);
+      expect(tools).toHaveLength(QUERY_TOOLS.length);
       expect(tools.every((tool) => tool.outputSchema === undefined)).toBe(true);
 
       const symbols = await client.callTool({

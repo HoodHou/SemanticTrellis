@@ -8,6 +8,7 @@ import {
   agentGrep,
   agentSymbolSearch,
   agentTrace,
+  analyzeProjectImpact,
   askProject,
   auditProject,
   buildStructuralIndex,
@@ -19,13 +20,19 @@ import {
   initializeProject,
   previewAgentBootstrap,
   projectStatus,
+  queryProjectConfig,
+  queryStructuralBridges,
   searchProjectSymbols,
   startAgentBootstrap,
   syncProject,
   traceProjectStructure,
 } from "../application/index.js";
 import type { AuditIssue } from "../domain/model.js";
-import { traceDirectionOf } from "../domain/structural.js";
+import {
+  STRUCTURAL_REFERENCE_KINDS,
+  traceDirectionOf,
+  type StructuralReferenceKind,
+} from "../domain/structural.js";
 import { VERSION } from "../version.js";
 
 const HELP = `SemanticTrellis ${VERSION}
@@ -44,10 +51,13 @@ Usage:
   strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--max-hit-characters N] [--json | --agent]
   strellis symbols <file> [repository] [--offset N] [--max-symbol-characters N] [--include-body] [--json | --agent]
   strellis trace <symbol or text> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--json]
-  strellis trace <symbol> [repository] --agent [--direction incoming|outgoing|both] [--depth N] [--limit N] [--no-body]
+  strellis trace <symbol> [repository] --agent [--also <symbol>]... [--direction incoming|outgoing|both] [--depth N] [--limit N] [--no-body]
   strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--json | --agent]
   strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--json | --agent]
-  strellis mcp [repository] [--mode query]
+  strellis query-config [repository] [--table <name>] [--id <rowId>] [--query <text>] [--limit N] [--no-refresh] [--json]
+  strellis bridges [repository] [--kinds <kind,kind>] [--target <text>] [--limit N] [--no-refresh] [--json]
+  strellis impact --files <path,path> [repository] [--max-callers N] [--no-refresh] [--json]
+  strellis mcp [repository] [--mode query] [--no-refresh]
   strellis version
   strellis help
 
@@ -100,17 +110,34 @@ interface ParsedArguments {
   options: Map<string, string>;
 }
 
-function parseArguments(values: string[], valueOptions: Set<string> = new Set()): ParsedArguments {
+function parseArguments(
+  values: string[],
+  valueOptions: Set<string> = new Set(),
+  repeated?: Map<string, string[]>,
+): ParsedArguments {
   const positionals: string[] = [];
   const flags = new Set<string>();
   const options = new Map<string, string>();
+  let endOfOptions = false;
   for (let index = 0; index < values.length; index += 1) {
     const value = values[index];
     if (value === undefined) continue;
-    if (valueOptions.has(value)) {
+    if (endOfOptions) {
+      positionals.push(value);
+      continue;
+    }
+    if (value === "--") {
+      endOfOptions = true;
+      continue;
+    }
+    const collected = repeated?.get(value);
+    if (valueOptions.has(value) || collected) {
       const optionValue = values[index + 1];
-      if (optionValue === undefined) throw new Error(`${value} requires a value.`);
-      options.set(value, optionValue);
+      if (optionValue === undefined || (collected && optionValue.startsWith("--"))) {
+        throw new Error(`${value} requires a value.`);
+      }
+      if (collected) collected.push(optionValue);
+      else options.set(value, optionValue);
       index += 1;
     } else if (value.startsWith("-")) {
       flags.add(value);
@@ -436,13 +463,16 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         return 0;
       }
       case "trace": {
+        const also: string[] = [];
         const parsed = parseArguments(
           rest,
           new Set(["--direction", "--depth", "--limit", "--max-source-characters"]),
+          new Map([["--also", also]]),
         );
         const query = parsed.positionals[0];
         if (query === undefined) throw new Error("trace requires a symbol ID, a name, or a text.");
         const agent = parsed.flags.has("--agent");
+        if (also.length > 0 && !agent) throw new Error("--also requires --agent.");
         // An agent trace goes both ways unless told otherwise, as the MCP tool does.
         const direction = traceDirectionOf(
           parsed.options.get("--direction") ?? (agent ? "both" : "incoming"),
@@ -450,6 +480,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         if (direction === null) throw new Error("--direction must be incoming, outgoing, or both.");
         if (agent) {
           io.out(JSON.stringify(await agentTrace(rootFrom(parsed.positionals[1]), query, {
+            also,
             direction,
             depth: optionalInteger(parsed, "--depth"),
             limit: optionalInteger(parsed, "--limit"),
@@ -675,10 +706,92 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         }
         return 0;
       }
+      case "query-config": {
+        const parsed = parseArguments(rest, new Set(["--table", "--id", "--query", "--limit"]));
+        const result = await queryProjectConfig(rootFrom(parsed.positionals[0]), {
+          table: parsed.options.get("--table"),
+          rowId: parsed.options.get("--id"),
+          query: parsed.options.get("--query"),
+          limit: positiveInteger(parsed.options.get("--limit"), 20, "--limit"),
+          refresh: parsed.flags.has("--refresh"),
+          repairStale: !parsed.flags.has("--no-refresh"),
+        });
+        if (parsed.flags.has("--json") || parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(result, null, parsed.flags.has("--agent") ? undefined : 2));
+        } else {
+          io.out(`Config tables: ${result.tables.length}, matched rows: ${result.rows.length}.`);
+          for (const table of result.tables) {
+            io.out(
+              `  ${table.tableName} (${table.rowCount} rows, ${table.fields.length} fields) · ${table.path}` +
+                (table.foreignKeys.length > 0 ? ` · FK: ${table.foreignKeys.join(", ")}` : ""),
+            );
+          }
+          for (const row of result.rows) {
+            io.out(`  ${row.tableName}#${row.rowId} (${row.path}:L${row.line}) ${JSON.stringify(row.row)}`);
+          }
+        }
+        return 0;
+      }
+      case "bridges": {
+        const parsed = parseArguments(rest, new Set(["--kinds", "--target", "--limit"]));
+        const rawKinds = parsed.options.get("--kinds");
+        const validKinds = new Set<string>(STRUCTURAL_REFERENCE_KINDS);
+        const kinds = rawKinds === undefined
+          ? undefined
+          : rawKinds.split(",").map((k) => k.trim()).filter((k): k is StructuralReferenceKind => validKinds.has(k));
+        const result = await queryStructuralBridges(rootFrom(parsed.positionals[0]), {
+          kinds,
+          target: parsed.options.get("--target"),
+          limit: positiveInteger(parsed.options.get("--limit"), 100, "--limit"),
+          refresh: parsed.flags.has("--refresh"),
+          repairStale: !parsed.flags.has("--no-refresh"),
+        });
+        if (parsed.flags.has("--json") || parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(result, null, parsed.flags.has("--agent") ? undefined : 2));
+        } else {
+          io.out(`Bridges: ${result.entries.length} entries.`);
+          for (const entry of result.entries) {
+            io.out(
+              `  [${entry.kind}] ${entry.ownerName} (${entry.path}:L${entry.line}) -> ${entry.targetQualifier ?? entry.targetName}`,
+            );
+          }
+        }
+        return 0;
+      }
+      case "impact": {
+        const parsed = parseArguments(rest, new Set(["--files", "--max-callers"]));
+        const rawFiles = parsed.options.get("--files");
+        const files = rawFiles === undefined
+          ? []
+          : rawFiles.split(",").map((f) => f.trim()).filter(Boolean);
+        if (files.length === 0) throw new Error("impact requires --files <path,path>.");
+        const result = await analyzeProjectImpact(rootFrom(parsed.positionals[0]), {
+          files,
+          maxCallers: positiveInteger(parsed.options.get("--max-callers"), 40, "--max-callers"),
+          refresh: parsed.flags.has("--refresh"),
+          repairStale: !parsed.flags.has("--no-refresh"),
+        });
+        if (parsed.flags.has("--json") || parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(result, null, parsed.flags.has("--agent") ? undefined : 2));
+        } else {
+          io.out(`Impact review tier: ${result.reviewTier} (${result.indexedChangedFiles.length}/${result.changedFiles.length} indexed files).`);
+          for (const reason of result.reasons) io.out(`  - ${reason}`);
+          for (const risk of result.hotfixRisks) {
+            io.out(`  [hotfix:${risk.direction}] ${risk.luaPath}:L${risk.line} -> ${risk.targetName}`);
+          }
+          for (const caller of result.upstreamCallers) {
+            io.out(`  [caller:${caller.kind}] ${caller.fromName} (${caller.fromPath}:L${caller.line}) -> ${caller.toName}`);
+          }
+        }
+        return 0;
+      }
       case "mcp": {
         const { parseStdioArguments, serveSemanticTrellisStdio } = await import("../mcp/stdio.js");
         const parsed = parseStdioArguments(rest);
-        serveSemanticTrellisStdio(rootFrom(parsed.repository), { mode: parsed.mode });
+        serveSemanticTrellisStdio(rootFrom(parsed.repository), {
+          mode: parsed.mode,
+          ...(parsed.noRefresh ? { repairStale: false } : {}),
+        });
         return 0;
       }
       default:

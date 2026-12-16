@@ -247,7 +247,9 @@ export function withCrossLayerReferences(
   source: string,
   catalog: CrossLayerCatalog,
 ): FileContribution {
-  const kept = contribution.references.filter((reference) => reference.kind !== "references");
+  const kept = contribution.references.filter(
+    (reference) => reference.kind !== "references" || reference.targetQualifier !== null,
+  );
   const references = [...kept, ...literalReferences(contribution, source, catalog)];
   if (sameReferences(contribution.references, references)) return contribution;
   return { ...contribution, references };

@@ -199,6 +199,34 @@ describe("source of a trace", () => {
 });
 
 describe("MCP trace", () => {
+  it("returns the same grouped trace in both server modes and keeps caller line evidence", async () => {
+    const root = await repository();
+    const full = await connect(root);
+    const query = await connect(root, { mode: "query" });
+    const args = { query: "longCaller", also: ["target", "leaf"], depth: 1, limit: 4 };
+    const request = { name: "semantic_trellis_trace", arguments: args };
+    const first = await full.callTool(request);
+    expect(first.isError).not.toBe(true);
+    const second = await query.callTool(request);
+    const body = JSON.parse((second.content as Array<{ text: string }>)[0]!.text);
+    expect(body.trace).toEqual((first.structuredContent as { trace: unknown }).trace);
+    expect(body.trace.queries.map((q: { focus: number[] }) => q.focus)).toEqual([[0], [1], [2]]);
+    expect(body.trace.symbols).toHaveLength(4);
+    expect(body.trace.symbols[1].referencedBy.call).toContain(`longCaller:${CALL_LINE}`);
+    expect(body.trace.symbols[2].referencedBy.call).toContain("target:4");
+    expect(body.trace.omittedSymbols).toBeGreaterThan(0);
+  });
+
+  it("rejects an oversized list of related endpoints in query mode", async () => {
+    const root = await repository();
+    const client = await connect(root, { mode: "query" });
+    const result = await client.callTool({
+      name: "semantic_trellis_trace",
+      arguments: { query: "target", also: Array(8).fill("leaf") },
+    });
+    expect(result.isError).toBe(true);
+  });
+
   it("returns the chain and its source in one call unless told otherwise", async () => {
     const root = await repository();
     const client = await connect(root);
@@ -300,7 +328,7 @@ describe("MCP trace", () => {
     const root = await repository();
     const full = await connect(root);
     const query = await connect(root, { mode: "query" });
-    const asking = "Send together every call you can already write, not one at a time.";
+    const asking = "Send all independent calls at once. Prefer defaults.";
     // A host that was measured shows its model 247 characters of a server's
     // instructions and then three dots.
     const shown = 247;
@@ -309,7 +337,7 @@ describe("MCP trace", () => {
     const reader = query.getInstructions() ?? "";
     expect(reader.length).toBeLessThanOrEqual(shown);
     expect(reader).toContain(asking);
-    expect(reader).toContain("Answer once the returned source is enough.");
+    expect(reader).toContain("Stay on the requested path. Skip steps already shown.");
 
     // Full mode is longer: the approval rule, the tools, and how to ask come
     // first, and the cut falls behind them.

@@ -17,13 +17,17 @@ import type {
   SymbolOutline,
 } from "../ports/structural-index.js";
 import { BoundedBest } from "../structural/bounded-best.js";
+import { isCallableKind } from "../structural/queries.js";
 import { SOURCE_LONG_RUN_TERM, isSourceWord } from "../structural/source-evidence.js";
 import { sourceNeedsOf } from "../structural/source-needs.js";
 import { buildStructuralIndex, withStructuralIndex } from "./structure.js";
+import { RETAINED_SOURCE_FILES, sourceExcerpt } from "./source-excerpt.js";
 
 export interface StructuralGrepOptions {
   fixed?: boolean;
   ignoreCase?: boolean;
+  /** Prefer named callables, numeric dispatch sites and descriptive file headers. */
+  preferDefinitions?: boolean;
   pathPrefix?: string;
   symbolKinds?: readonly string[];
   limit?: number;
@@ -51,7 +55,6 @@ const TERM_FILE_PAGE = 1_024;
 // asked. Finding the files of thousands of words takes tens of milliseconds,
 // and a text that common has its hits in a large part of the repository.
 const HOLDING_WORDS = 1_024;
-const RETAINED_SOURCE_FILES = 16;
 // The characters of a matching line that a hit carries. A line of minified or
 // generated source can be a whole file, and every match on it is a hit.
 export const HIT_TEXT_CHARACTERS = 240;
@@ -121,6 +124,46 @@ function grepRank(group: StructuralGrepGroup): number {
   if (isTestPath(group.path)) score *= 0.25;
   if (isSyntheticTestCallback(group)) score *= 0.2;
   return score;
+}
+
+// A search for a protocol number often finds comments in widely called code
+// before the handler or its registration. Rank these before the bounded
+// collector drops groups. Keep every original match, including substrings.
+function entryRanker(pattern: string, ignoreCase: boolean) {
+  if (/^\d{2,32}$/.test(pattern)) {
+    const code = new RegExp("(?:^|\\D)" + pattern + "(?!\\d)");
+    return (symbol: SymbolOutline, line: string, start: number): number => {
+      if (/\d/.test(line.charAt(start - 1)) || /\d/.test(line.charAt(start + pattern.length))) return -1;
+      const callable = isCallableKind(symbol.kind);
+      if (callable && code.test(symbol.name)) return 2;
+      if (/^\s*(?:\/\/|--|#|\/\*|\*)/.test(line)) return 0;
+      const before = line.slice(Math.max(0, start - 48), start);
+      if (callable && /[(,]\s*$/.test(before)) return 1;
+      // A named constant or enum member can be the only link between a
+      // numeric search and the command name used at all its call sites.
+      // A key inside a generated row (e.g. "[42] = {id=42}") is not a
+      // declaration of a command. Check the entire left hand side.
+      return start <= HIT_TEXT_CHARACTERS &&
+        /^\s*[a-zA-Z_$][\w.$\s]*=\s*$/.test(line.slice(0, start)) ? 1 : 0;
+    };
+  }
+  if (!/^[a-zA-Z_$][\w$]*(?:[.:][\w$]+)*$/.test(pattern)) return undefined;
+  const name = new RegExp("(?:^|[.:])" + escapeRegExp(pattern) + "$", ignoreCase ? "i" : "");
+  return (symbol: SymbolOutline): number =>
+    isCallableKind(symbol.kind) && name.test(symbol.name) ? 2 : 0;
+}
+
+// A file described by its opening comment may use other words in its
+// function names. Offer a short index of trace targets with that hit.
+function headerCallables(symbols: readonly SymbolOutline[]): string[] {
+  const names: string[] = [];
+  for (const symbol of symbols) {
+    if (isCallableKind(symbol.kind)) {
+      names.push(symbol.name + ":" + symbol.startLine);
+      if (names.length === 24) break;
+    }
+  }
+  return names;
 }
 
 // Constructs that can match a line break or look beyond the line they are on:
@@ -202,22 +245,15 @@ function takeContext(
   if (remainingCharacters <= 0) return { context: undefined, used: 0 };
   const startLine = Math.max(1, requestedStartLine);
   const endLine = Math.min(lines.length, Math.max(startLine, requestedEndLine));
-  const complete = lines.slice(startLine - 1, endLine).join("\n");
-  const text = complete.slice(0, remainingCharacters);
-  return {
-    context: {
-      startLine,
-      endLine,
-      text,
-      truncated: text.length < complete.length,
-    },
-    used: text.length,
-  };
+  const context = sourceExcerpt(lines, startLine, endLine, remainingCharacters);
+  return { context, used: context.text.length };
 }
 
 /** A group plus what is needed to rank it and to read its source later. */
 interface RankedGroup {
   group: StructuralGrepGroup;
+  entryRank: number;
+  callables?: string[];
   hash: string;
   bodyStartLine: number;
   bodyEndLine: number;
@@ -235,6 +271,7 @@ class GroupBucket {
   constructor(limit: number) {
     // At most `limit` groups can be returned, because each contributes a hit.
     this.best = new BoundedBest<RankedGroup>(limit, (left, right) =>
+      right.entryRank - left.entryRank ||
       grepRank(right.group) - grepRank(left.group) ||
       right.group.inDegree - left.group.inDegree ||
       right.group.totalHits - left.group.totalHits ||
@@ -364,6 +401,10 @@ export async function grepIndex(
   const preserveTests = (prefix !== null && isTestPath(prefix)) || kinds?.has("callback") === true;
   const production = new GroupBucket(limit);
   const tests = new GroupBucket(limit);
+  // Some clients send every search as a regex, including a single literal.
+  const literal = options.preferDefinitions && (fixed || escapeRegExp(pattern) === pattern);
+  const entryRank = literal ? entryRanker(pattern, ignoreCase) : undefined;
+  const headers = literal && pattern.length >= 2 && /\p{L}/u.test(pattern);
   let sequence = 0;
   let filesSearched = 0;
 
@@ -413,6 +454,7 @@ export async function grepIndex(
         if (ranked === undefined) {
           const declared = symbols.find((candidate) => candidate.id === symbol.id) ?? symbol;
           ranked = {
+            entryRank: entryRank ? -1 : 0,
             group: {
               path: file.path,
               symbolId: symbol.id,
@@ -432,6 +474,9 @@ export async function grepIndex(
           groups.set(symbol.id, ranked);
         }
         ranked.group.totalHits += 1;
+        if (entryRank !== undefined && ranked.entryRank < 2) {
+          ranked.entryRank = Math.max(ranked.entryRank, entryRank(symbol, text, match.index));
+        }
         if (ranked.group.hits.length < maxHitsPerGroup) {
           const shown = hitText(text, match.index, match[0].length);
           ranked.group.hits.push({
@@ -449,6 +494,14 @@ export async function grepIndex(
     if (groups.size === 0) return;
     const inDegree = index.inDegrees([...groups.keys()]);
     for (const ranked of groups.values()) {
+      if (headers && symbols && groups.size > 1 && ranked.group.symbolKind === "file" &&
+        ranked.group.hits[0]?.line === 1 && /^\s*(?:--|\/\/|#|\/\*)/.test(lines[0] ?? "")) {
+        const callables = headerCallables(symbols);
+        if (callables.length) {
+          ranked.entryRank = 1;
+          ranked.callables = callables;
+        }
+      }
       ranked.group.inDegree = inDegree.get(ranked.group.symbolId) ?? 0;
       ranked.sequence = sequence;
       sequence += 1;
@@ -487,6 +540,7 @@ export async function grepIndex(
 
   const selected = production.groups > 0 ? production : tests;
   const selectedGroups: StructuralGrepGroup[] = [];
+  let header: { group: StructuralGrepGroup; callables: string[] } | undefined;
   let remainingHits = limit;
   let remainingSourceCharacters = Math.max(
     0,
@@ -556,6 +610,17 @@ export async function grepIndex(
       }
     }
     selectedGroups.push(output);
+    if (!header && ranked.callables) header = { group: output, callables: ranked.callables };
+  }
+  // Hints use only room left after the actual hits, including for a caller
+  // that asks for a very small result. At most one outline per search.
+  if (header) {
+    let room = Math.min(remainingHitCharacters, 720);
+    for (const name of header.callables) {
+      if (name.length > room) break;
+      (header.group.callables ??= []).push(name);
+      room -= name.length;
+    }
   }
   const totalHits = selected.totalHits;
   const storedHits = selectedGroups.reduce((total, group) => total + group.hits.length, 0);

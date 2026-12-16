@@ -1,3 +1,4 @@
+import { curatedContextForPaths, type CuratedPathContext } from "../domain/query.js";
 import type {
   SourceContext,
   StructuralBuildMetrics,
@@ -6,6 +7,7 @@ import type {
   StructuralTrace,
   TraceDirection,
 } from "../domain/structural.js";
+import { loadGraph } from "../infrastructure/project-store.js";
 import type { StructuralIndexReader } from "../ports/structural-index.js";
 import {
   callPathMembers,
@@ -25,10 +27,13 @@ import {
   type DeclaredMembers,
   type OwnerUse,
 } from "../structural/queries.js";
-import { cjkBigrams } from "../structural/source-evidence.js";
+import { cjkBigrams, isSourceWord } from "../structural/source-evidence.js";
+import { NumericAssignments, type AssignmentLine } from "../structural/numeric-assignments.js";
 import { readVerifiedSource } from "../infrastructure/source-cache.js";
+import { RETAINED_SOURCE_FILES, sourceExcerpt } from "./source-excerpt.js";
 import { grepIndex, isStaleSourceError, type LineSpan } from "./structural-grep.js";
 import { withStructuralIndex } from "./structure.js";
+import { dispatchEvidence, type DispatchEvidence } from "./dispatch-evidence.js";
 
 export interface StructuralSourceOptions {
   includeBody?: boolean;
@@ -42,6 +47,9 @@ export interface StructuralSymbolSource {
   symbolId: string;
   path: string;
   context: SourceContext;
+  /** Matching numeric assignments in the same verified file, when requested. */
+  assignments?: AssignmentLine[];
+  directives?: AssignmentLine[];
 }
 
 export interface FileSymbolsOptions extends StructuralSourceOptions {
@@ -79,6 +87,7 @@ export interface FileSymbolsResult {
   /** Those symbols counted by their kind; empty when none is left out. */
   omittedKinds: Partial<Record<StructuralSymbolKind, number>>;
   sourceContexts: StructuralSymbolSource[];
+  curatedContext?: CuratedPathContext | undefined;
   build: StructuralBuildMetrics;
 }
 
@@ -188,6 +197,7 @@ export interface TraceTextAnchor {
 }
 
 export interface TraceResult {
+  dispatch?: DispatchEvidence;
   /** For a followed chain, `depth` is the number of levels that are listed. */
   trace: StructuralTrace;
   /**
@@ -229,19 +239,18 @@ export interface TraceResult {
    */
   anchor: TraceTextAnchor | null;
   sourceContexts: StructuralSymbolSource[];
+  curatedContext?: CuratedPathContext | undefined;
   build: StructuralBuildMetrics;
 }
 
 function contextForSymbol(
-  source: string,
+  lines: readonly string[],
   symbol: StructuralSymbol,
   remainingCharacters: number,
   maxLinesPerSymbol?: number,
   query?: string,
   aroundLine?: number,
-): { value: StructuralSymbolSource | null; used: number } {
-  if (remainingCharacters <= 0) return { value: null, used: 0 };
-  const lines = source.split(/\r?\n/);
+): StructuralSymbolSource {
   const symbolStartLine = Math.max(1, symbol.span.startLine);
   const symbolEndLine = Math.min(
     lines.length,
@@ -267,7 +276,7 @@ function contextForSymbol(
     const known = aroundLine !== undefined && aroundLine >= symbolStartLine && aroundLine <= symbolEndLine;
     let bestOffset = known ? aroundLine - symbolStartLine : 0;
     let bestScore = 0;
-    for (let offset = 0; !known && offset <= symbolEndLine - symbolStartLine; offset += 1) {
+    for (let offset = 0; !known && rawQuery.length > 0 && offset <= symbolEndLine - symbolStartLine; offset += 1) {
       const text = (lines[symbolStartLine - 1 + offset] ?? "").toLowerCase();
       let score = normalizedQuery.length > 0 && text.includes(normalizedQuery) ? 1_000 : 0;
       for (const term of terms) {
@@ -286,24 +295,9 @@ function contextForSymbol(
     startLine = symbolStartLine + startOffset;
     endLine = startLine + lineLimit - 1;
   }
-  const complete = lines.slice(startLine - 1, endLine).join("\n");
-  const text = complete.slice(0, remainingCharacters);
-  return {
-    value: {
-      symbolId: symbol.id,
-      path: symbol.path,
-      context: {
-        startLine,
-        endLine,
-        text,
-        truncated:
-          startLine !== symbolStartLine ||
-          endLine !== symbolEndLine ||
-          text.length < complete.length,
-      },
-    },
-    used: text.length,
-  };
+  const context = sourceExcerpt(lines, startLine, endLine, remainingCharacters);
+  context.truncated ||= startLine !== symbolStartLine || endLine !== symbolEndLine;
+  return { symbolId: symbol.id, path: symbol.path, context };
 }
 
 /** The indexed source hash of each file that declares one of the symbols. */
@@ -339,33 +333,73 @@ function sourceBudget(maxSourceCharacters: number | undefined): number {
 /** Source for each request in order, until the character budget is used up. */
 async function collectSourceContexts(
   root: string,
-  requests: Iterable<SourceRequest>,
+  requests: readonly SourceRequest[],
   maxSourceCharacters: number | undefined,
   hashes: ReadonlyMap<string, string>,
+  shareFirst = 0,
+  includeAssignments = false,
 ): Promise<StructuralSymbolSource[]> {
   let remaining = sourceBudget(maxSourceCharacters);
-  const sources = new Map<string, string>();
-  const output: StructuralSymbolSource[] = [];
-  for (const request of requests) {
-    if (remaining <= 0) break;
+  const assignments = includeAssignments ? new NumericAssignments(remaining) : undefined;
+  let annotated = 0;
+  // A trace or outline can ask for hundreds of symbols in the same file.
+  const sources = new Map<string, string[]>();
+  const read = async (request: SourceRequest, budget: number): Promise<StructuralSymbolSource | null> => {
     const { symbol } = request;
-    let source = sources.get(symbol.path);
-    if (source === undefined) {
+    let lines = sources.get(symbol.path);
+    if (lines === undefined) {
       const hash = hashes.get(symbol.path);
-      if (hash === undefined) continue;
-      source = await readVerifiedSource(root, symbol.path, hash);
-      sources.set(symbol.path, source);
+      if (hash === undefined) return null;
+      lines = (await readVerifiedSource(root, symbol.path, hash)).split(/\r?\n/);
+      if (sources.size >= RETAINED_SOURCE_FILES) sources.clear();
+      sources.set(symbol.path, lines);
     }
-    const taken = contextForSymbol(
-      source,
-      symbol,
-      remaining,
-      request.maxLines,
-      request.around,
-      request.aroundLine,
-    );
-    if (taken.value !== null) output.push(taken.value);
-    remaining -= taken.used;
+    return contextForSymbol(lines, symbol, budget, request.maxLines, request.around, request.aroundLine);
+  };
+
+  // Reserve room for every requested definition. If later definitions are
+  // short, finish the clipped ones before spending the rest on neighbors.
+  const output: StructuralSymbolSource[] = [];
+  const clipped: Array<{ request: SourceRequest; source: StructuralSymbolSource }> = [];
+  for (const [i, request] of requests.entries()) {
+    if (remaining <= 0) break;
+    const budget = Math.ceil(remaining / Math.max(1, shareFirst - i));
+    const source = await read(request, budget);
+    if (source) {
+      output.push(source);
+      remaining -= source.context.text.length;
+      if (i + 1 < shareFirst && source.context.truncated && source.context.text.length === budget) {
+        clipped.push({ request, source });
+      }
+    }
+    if (i + 1 < shareFirst) continue;
+    for (const entry of clipped) {
+      if (remaining <= 0) break;
+      const previous = entry.source.context.text.length;
+      const extended = await read(entry.request, previous + remaining);
+      if (!extended) continue;
+      entry.source.context = extended.context;
+      remaining -= extended.context.text.length - previous;
+    }
+    clipped.length = 0;
+    // Finish all requested definitions before using any of the shared
+    // budget for lines that explain numbers in those definitions.
+    while (assignments && remaining > 0 && annotated < output.length) {
+      const entry = output[annotated++];
+      if (!entry) continue;
+      const lines = sources.get(entry.path);
+      if (!lines) continue;
+      const matches = assignments.take(lines, entry.context, remaining);
+      if (matches.length) {
+        entry.assignments = matches;
+        for (const match of matches) remaining -= match.text.length;
+      }
+      const directives = assignments.directives(lines, entry.context, remaining);
+      if (directives.length) {
+        entry.directives = directives;
+        for (const match of directives) remaining -= match.text.length;
+      }
+    }
   }
   return output;
 }
@@ -390,6 +424,11 @@ export async function getSymbolSourceContexts(
 }
 
 export interface TraceSourceOptions {
+  includeDispatch?: boolean;
+  /** Include bounded lines assigning numbers to names in returned source. */
+  includeAssignments?: boolean;
+  /** Additional symbol names to resolve in the same snapshot and walk. */
+  also?: readonly string[] | undefined;
   includeBody?: boolean;
   maxSourceCharacters?: number;
   /** The most lines of a focus symbol to return; the whole symbol when undefined. */
@@ -534,6 +573,52 @@ function qualifierOf(symbol: StructuralSymbol): string | null {
   const owner = symbol.qualifiedName.slice(0, -end.length);
   const qualifier = owner.slice(owner.lastIndexOf(".") + 1);
   return IDENTIFIER.test(qualifier) ? qualifier : null;
+}
+
+/**
+ * In a group one name can have resolved callers while another is called
+ * through an interface. Keep a small sample of receiver calls to one
+ * uncommon method with no incoming edges. A name alone is never an edge.
+ */
+async function groupedCallMentions(
+  root: string,
+  index: StructuralIndexReader,
+  trace: StructuralTrace,
+  limit: number,
+): Promise<TraceMentions | null> {
+  if (!trace.queries || !trace.depth || trace.direction === "outgoing" || limit < 1) return null;
+  const candidates = trace.focus.filter(s =>
+    s.kind === "method" && s.name.length <= 128 && IDENTIFIER.test(s.name) && isSourceWord(s.name));
+  if (!candidates.length) return null;
+  const target = index.snapshot(() => {
+    const degrees = index.inDegrees(candidates.map(s => s.id));
+    return candidates.find(s => {
+      if (degrees.get(s.id)) return false;
+      const files = index.sourceTermFilePage([s.name], null, 25).length;
+      return files > 1 && files < 25;
+    });
+  });
+  if (!target) return null;
+  const pattern = "[.:]" + target.name + "[ \\t]*\\(";
+  const found = await grepIndex(root, pattern, index, {
+    word: target.name,
+    fixed: false,
+    oncePerLine: true,
+    limit: Math.min(3, limit),
+    maxHitsPerGroup: 2,
+    accept: line => !/^\s*(?:--|#|\/\/|\/\*|\*|(?:local\s+)?function\b)/.test(line),
+  });
+  if (!found.groups.length || found.totalHits > 12) return null;
+  return {
+    pattern,
+    total: found.totalHits,
+    groups: found.groups.map(g => ({
+      symbolId: g.symbolId,
+      path: g.path,
+      totalHits: g.totalHits,
+      hits: g.hits.map(h => ({ line: h.line, text: h.text.slice(0, MENTION_TEXT_CHARACTERS) })),
+    })),
+  };
 }
 
 /**
@@ -840,7 +925,20 @@ async function getTraceSourceContexts(
       aroundLine: anchor?.line ?? step.line ?? undefined,
     });
   }
-  return collectSourceContexts(root, requests, options.maxSourceCharacters, hashes);
+  return collectSourceContexts(
+    root, requests, options.maxSourceCharacters, hashes,
+    trace.queries ? trace.focus.length : 0, options.includeAssignments,
+  );
+}
+
+function sourceLength(sources: readonly StructuralSymbolSource[]): number {
+  let size = 0;
+  for (const source of sources) {
+    size += source.context.text.length;
+    for (const line of source.assignments ?? []) size += line.text.length;
+    for (const line of source.directives ?? []) size += line.text.length;
+  }
+  return size;
 }
 
 /**
@@ -858,7 +956,7 @@ function chainWithinSource(
   maxSourceCharacters: number | undefined,
   levels: number,
 ): { trace: StructuralTrace; dropped: number } {
-  const used = sourceContexts.reduce((total, source) => total + source.context.text.length, 0);
+  const used = sourceLength(sourceContexts);
   // The budget was not used up, so no symbol went without source for it.
   if (used < sourceBudget(maxSourceCharacters)) return { trace, dropped: 0 };
   const steps = traceReadingOrder(trace);
@@ -890,6 +988,18 @@ function chainWithinSource(
  * ends and says how many symbols of which kinds are left; `offset` goes on
  * from there.
  */
+async function loadCuratedContext(
+  root: string,
+  paths: Iterable<string>,
+): Promise<CuratedPathContext | undefined> {
+  try {
+    const graph = await loadGraph(root);
+    return curatedContextForPaths(graph, paths) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function getFileSymbols(
   root: string,
   file: string,
@@ -923,6 +1033,7 @@ export async function getFileSymbols(
           hashes: symbolSourceHashes(index, listed.symbols),
         };
       });
+      const curatedContext = await loadCuratedContext(root, [path]);
       return {
         file,
         path,
@@ -932,6 +1043,7 @@ export async function getFileSymbols(
         omittedSymbols: page.omitted,
         omittedKinds,
         sourceContexts: await getSymbolSourceContexts(root, page.symbols, options, hashes),
+        ...(curatedContext === undefined ? {} : { curatedContext }),
         build,
       };
     },
@@ -969,16 +1081,19 @@ export async function traceProjectStructure(
     async (index, build) => {
       const levels = Math.max(0, Math.floor(depth));
       const followed = options.followChain === true && levels > 0;
-      const room = options.maxSymbols ?? (followed ? FOLLOWED_SYMBOLS : undefined);
+      const room = options.maxSymbols ?? (followed || options.also?.length ? FOLLOWED_SYMBOLS : undefined);
       const chainRoom = options.maxChainSymbols ?? CHAIN_SYMBOLS;
+      const request = options.also?.length
+        ? { query, also: options.also, limit: room ?? FOLLOWED_SYMBOLS }
+        : query;
       const reach = (given: readonly string[] | null) => index.snapshot(() => {
         const whole = given !== null
           // A trace that starts from a text takes its levels and is not
           // followed past them.
           ? traceStructuralSymbols(index, query, given, direction, depth)
           : followed
-            ? followStructuralChain(index, query, direction, room ?? FOLLOWED_SYMBOLS, chainRoom, levels)
-            : traceStructuralGraph(index, query, direction, depth);
+            ? followStructuralChain(index, request, direction, room ?? FOLLOWED_SYMBOLS, chainRoom, levels)
+            : traceStructuralGraph(index, request, direction, depth);
         const nearest = room === undefined
           ? { trace: whole, omittedSymbols: 0 }
           : followed && given === null
@@ -1010,7 +1125,7 @@ export async function traceProjectStructure(
       // The query names no symbol. The source may still hold it as text.
       let anchored: Awaited<ReturnType<typeof anchorsInText>> = null;
       const maxAnchors = Math.floor(options.maxAnchors ?? ANCHORS);
-      if (!reached.found && maxAnchors > 0) {
+      if (!reached.found && typeof request === "string" && maxAnchors > 0) {
         try {
           anchored = await anchorsInText(
             root,
@@ -1091,9 +1206,25 @@ export async function traceProjectStructure(
           if (!isStaleSourceError(error)) throw error;
         }
       }
+      if (options.includeDispatch && options.includeBody && !mentions && !chain &&
+        index.fileCount() <= (options.maxMentionFiles ?? MENTION_SEARCH_FILES)) {
+        try {
+          mentions = await groupedCallMentions(root, index, trace, options.maxMentions ?? MENTIONS_LISTED);
+        } catch (error) {
+          if (!isStaleSourceError(error)) throw error;
+        }
+      }
       const listed = new Set(trace.symbols.map((symbol) => symbol.id));
+      const dispatch = options.includeDispatch && options.includeBody && !chain
+        ? await dispatchEvidence(root, index, trace, hashes, Math.min(1_200, sourceBudget(options.maxSourceCharacters) - sourceLength(sourceContexts)))
+        : undefined;
+      const curatedContext = await loadCuratedContext(
+        root,
+        trace.symbols.map((symbol) => symbol.path),
+      );
       return {
         trace,
+        ...(dispatch && { dispatch }),
         omittedSymbols,
         members: listedMembers(
           held,
@@ -1106,6 +1237,7 @@ export async function traceProjectStructure(
         through: reached.through.filter((path) => listed.has(path.symbolId)),
         anchor: anchored?.anchor ?? null,
         sourceContexts,
+        ...(curatedContext === undefined ? {} : { curatedContext }),
         build,
       };
     },

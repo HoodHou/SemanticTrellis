@@ -125,9 +125,13 @@ directories for ten times as long as that walk took, and repeats it sooner
 when a directory that holds source changed. A missing or different extractor
 fingerprint forces one rebuild.
 
-The current structural cache schema is version 14, stored in the database's
+The current structural cache schema is version 15, stored in the database's
 `user_version`. A database of another version is emptied and rebuilt, and a
-file that is not a database is replaced. Version 14 stores numbers and runs
+file that is not a database is replaced. Version 15 adds the `refs_kind_target`
+index on `(kind, target_name)` for cross-boundary bridges (`hotfixes`,
+`sends_proto`, `handles_proto`, `reads_config`), plus `config_rows` and an
+optional `config_rows_fts` trigram index that store unbounded configuration rows
+outside the symbol table (see ADRs 0058 and 0059); version 14 stores numbers and runs
 that start with a digit among the words of a file, marks a file that holds a
 run too long to be a word, and adds the vocabulary of those words; version 13
 added the words of each

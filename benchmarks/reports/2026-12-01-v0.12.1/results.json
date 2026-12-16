@@ -1,0 +1,1359 @@
+{
+  "versions": {
+    "0.12.0": "2c87d3a5f561a05d69688be9a5c97566b9d26133",
+    "0.12.1": "8e3c4317aaa6a623c9a9aefc24064a8a1fa2e3bb"
+  },
+  "corpusRevision": "4617cd050616ac8ed51f0d74ff917fbe0f369f43",
+  "pairs": 6,
+  "rounds": 7,
+  "questions": [
+    [
+      "iter_workbook",
+      "src/battlewiki/configuration/spreadsheetml.py",
+      "iter_workbook"
+    ],
+    [
+      "read sparse spreadsheet cells",
+      "src/battlewiki/configuration/spreadsheetml.py",
+      "row_cells"
+    ],
+    [
+      "validate brackets and quotes",
+      "src/battlewiki/configuration/validation.py",
+      "check_structured_balance"
+    ]
+  ],
+  "machine": {
+    "platform": "win32",
+    "release": "10.0.19045",
+    "arch": "x64",
+    "cpu": "AMD Ryzen 7 7700X 8-Core Processor             ",
+    "logicalCpus": 16,
+    "memoryBytes": 34072928256,
+    "node": "v24.13.0",
+    "git": "git version 2.53.0.windows.2",
+    "rg": "ripgrep 15.1.0 (rev af60c2de9d)"
+  },
+  "trials": [
+    {
+      "pair": 1,
+      "version": "0.12.0",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 1843.538
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 271780,
+      "buildMs": 1856.184,
+      "times": {
+        "freshProbe": [
+          37.538,
+          37.726,
+          38.868,
+          38.375,
+          38.437,
+          37.512,
+          38.025
+        ],
+        "storedRead": [
+          1.87,
+          2.041,
+          1.821,
+          2.071,
+          2.271,
+          1.957,
+          2.435
+        ],
+        "ask": [
+          38.839,
+          40.752,
+          40.201,
+          42.451,
+          40.842,
+          38.993,
+          41.969
+        ],
+        "trace": [
+          36.64,
+          39.741,
+          36.671,
+          38.141,
+          38.778,
+          38.272,
+          38.969
+        ],
+        "grep": [
+          39.204,
+          38.595,
+          39.911,
+          39.804,
+          40.802,
+          39.239,
+          41.063
+        ],
+        "grepCli": [
+          187.216,
+          188.024,
+          185.82,
+          188.822,
+          186.641,
+          185.641,
+          190.141
+        ],
+        "rg": [
+          34.639,
+          33.23,
+          35.168,
+          35.093,
+          33.826,
+          36.047,
+          31.116
+        ]
+      },
+      "nextReadMs": 37.299,
+      "editMs": 195.372,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": false,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 1,
+      "version": "0.12.1",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 2014.123
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 237284,
+      "buildMs": 2027.689,
+      "times": {
+        "freshProbe": [
+          41.639,
+          40.276,
+          40.248,
+          38.406,
+          40.048,
+          40.187,
+          40.244
+        ],
+        "storedRead": [
+          1.931,
+          2.323,
+          2.285,
+          1.817,
+          1.888,
+          2.163,
+          1.848
+        ],
+        "ask": [
+          40.784,
+          41.482,
+          41.398,
+          41.252,
+          40.394,
+          41.609,
+          41.833
+        ],
+        "trace": [
+          38.186,
+          37.352,
+          40.768,
+          39.399,
+          39.484,
+          40.061,
+          39.534
+        ],
+        "grep": [
+          40.194,
+          42.34,
+          43.087,
+          42.444,
+          41.489,
+          42.472,
+          39.891
+        ],
+        "grepCli": [
+          182.487,
+          178.165,
+          185.526,
+          188.953,
+          195.024,
+          183.802,
+          187.211
+        ],
+        "rg": [
+          51.131,
+          38.292,
+          34.731,
+          35.087,
+          36.505,
+          35.887,
+          38.955
+        ]
+      },
+      "nextReadMs": 303.406,
+      "editMs": 190.642,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": true,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 2,
+      "version": "0.12.1",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 2021.188
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 260712,
+      "buildMs": 2035.134,
+      "times": {
+        "freshProbe": [
+          42.205,
+          44.489,
+          38.339,
+          41.184,
+          40.148,
+          40.892,
+          40.189
+        ],
+        "storedRead": [
+          2.205,
+          2.371,
+          1.843,
+          2.096,
+          1.858,
+          1.918,
+          1.909
+        ],
+        "ask": [
+          45.446,
+          43.855,
+          47.387,
+          42.926,
+          41.205,
+          41.516,
+          43.534
+        ],
+        "trace": [
+          43.513,
+          42.591,
+          44.296,
+          38.824,
+          39.497,
+          40.746,
+          40.739
+        ],
+        "grep": [
+          46.264,
+          43.842,
+          44.574,
+          41.401,
+          41.046,
+          40.922,
+          43.73
+        ],
+        "grepCli": [
+          194.717,
+          205.016,
+          203.693,
+          202.869,
+          191.136,
+          184.511,
+          195.074
+        ],
+        "rg": [
+          32.838,
+          33.508,
+          34.969,
+          40.075,
+          35.297,
+          36.02,
+          39.468
+        ]
+      },
+      "nextReadMs": 302.017,
+      "editMs": 195.292,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": true,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 2,
+      "version": "0.12.0",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 1818.84
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 247232,
+      "buildMs": 1831.21,
+      "times": {
+        "freshProbe": [
+          37.968,
+          39.217,
+          38.783,
+          39.36,
+          39.853,
+          37.148,
+          37.3
+        ],
+        "storedRead": [
+          2.365,
+          2.193,
+          2.171,
+          1.844,
+          1.929,
+          1.896,
+          2.103
+        ],
+        "ask": [
+          41.146,
+          40.021,
+          42.796,
+          38.838,
+          39.606,
+          39.73,
+          39
+        ],
+        "trace": [
+          47.565,
+          36.418,
+          40.89,
+          39.792,
+          37.864,
+          37.89,
+          38.132
+        ],
+        "grep": [
+          40.11,
+          40.045,
+          45.09,
+          40.26,
+          39.75,
+          41.022,
+          40.058
+        ],
+        "grepCli": [
+          182.114,
+          191.864,
+          184.907,
+          188.876,
+          205.716,
+          189.197,
+          182.832
+        ],
+        "rg": [
+          37.527,
+          37.611,
+          31.573,
+          37.78,
+          32.31,
+          34.515,
+          42.603
+        ]
+      },
+      "nextReadMs": 38.951,
+      "editMs": 188.086,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": false,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 3,
+      "version": "0.12.0",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 1839.769
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 247008,
+      "buildMs": 1852.746,
+      "times": {
+        "freshProbe": [
+          38.302,
+          40.73,
+          37.813,
+          36.824,
+          39.027,
+          38.354,
+          40.001
+        ],
+        "storedRead": [
+          2.106,
+          2.148,
+          1.827,
+          1.795,
+          1.929,
+          1.891,
+          1.91
+        ],
+        "ask": [
+          39.718,
+          40.866,
+          39.777,
+          38.79,
+          38.712,
+          45.191,
+          39.998
+        ],
+        "trace": [
+          36.462,
+          38.754,
+          41.756,
+          38.204,
+          38.978,
+          42.899,
+          39.576
+        ],
+        "grep": [
+          39.919,
+          41.353,
+          42.791,
+          41.183,
+          39.962,
+          41.678,
+          40.505
+        ],
+        "grepCli": [
+          183.66,
+          185.722,
+          183.251,
+          190.058,
+          195.523,
+          185.283,
+          182.612
+        ],
+        "rg": [
+          34.285,
+          52.331,
+          37.341,
+          34.809,
+          35.22,
+          36.356,
+          34.516
+        ]
+      },
+      "nextReadMs": 37.248,
+      "editMs": 193.055,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": false,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 3,
+      "version": "0.12.1",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 1791.134
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 245096,
+      "buildMs": 1805.124,
+      "times": {
+        "freshProbe": [
+          43.572,
+          40.984,
+          39.074,
+          38.652,
+          40.376,
+          39.583,
+          38.785
+        ],
+        "storedRead": [
+          1.881,
+          2.361,
+          1.819,
+          1.786,
+          1.905,
+          2.227,
+          1.832
+        ],
+        "ask": [
+          41.803,
+          41.261,
+          41.646,
+          41.467,
+          41.51,
+          41.536,
+          41
+        ],
+        "trace": [
+          41.658,
+          38.72,
+          39.941,
+          38.021,
+          38.452,
+          38.094,
+          37.902
+        ],
+        "grep": [
+          42.697,
+          41.419,
+          42.155,
+          41.29,
+          42.82,
+          39.976,
+          39.826
+        ],
+        "grepCli": [
+          180.584,
+          182.961,
+          189.817,
+          185.126,
+          203.287,
+          196.875,
+          180.524
+        ],
+        "rg": [
+          35.962,
+          38.366,
+          38.65,
+          34.108,
+          34.327,
+          36.609,
+          44.452
+        ]
+      },
+      "nextReadMs": 286.31,
+      "editMs": 193.059,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": true,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 4,
+      "version": "0.12.1",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 1815.245
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 250864,
+      "buildMs": 1829.501,
+      "times": {
+        "freshProbe": [
+          39.434,
+          39.963,
+          38.414,
+          41.879,
+          40.608,
+          44.324,
+          39.426
+        ],
+        "storedRead": [
+          2.023,
+          2.085,
+          1.944,
+          2.051,
+          1.886,
+          1.807,
+          1.863
+        ],
+        "ask": [
+          41.741,
+          42.373,
+          40.266,
+          43.326,
+          41.948,
+          40.784,
+          41.149
+        ],
+        "trace": [
+          40.673,
+          40.741,
+          39.204,
+          38.277,
+          39.475,
+          38.142,
+          39.051
+        ],
+        "grep": [
+          40.925,
+          44.738,
+          39.804,
+          42.813,
+          46.078,
+          44.812,
+          43.339
+        ],
+        "grepCli": [
+          223.443,
+          214.32,
+          214.712,
+          224.678,
+          237.791,
+          229.066,
+          218.066
+        ],
+        "rg": [
+          36.039,
+          35.937,
+          32.944,
+          29.467,
+          36.198,
+          39.89,
+          44.151
+        ]
+      },
+      "nextReadMs": 322.716,
+      "editMs": 221.907,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": true,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 4,
+      "version": "0.12.0",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 2036.19
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 277756,
+      "buildMs": 2049.8,
+      "times": {
+        "freshProbe": [
+          40.382,
+          38.748,
+          38.287,
+          38.829,
+          38.466,
+          38.613,
+          38.703
+        ],
+        "storedRead": [
+          1.935,
+          2.205,
+          1.884,
+          1.96,
+          1.948,
+          1.821,
+          2.271
+        ],
+        "ask": [
+          39.541,
+          39.599,
+          40.525,
+          39.894,
+          38.547,
+          41.386,
+          40.323
+        ],
+        "trace": [
+          36.909,
+          41.034,
+          37.768,
+          38.823,
+          37.492,
+          40.254,
+          38.644
+        ],
+        "grep": [
+          39.099,
+          39.42,
+          40.427,
+          40.686,
+          41.288,
+          42.052,
+          43.098
+        ],
+        "grepCli": [
+          199.017,
+          181.776,
+          182.359,
+          190.902,
+          184.632,
+          187.848,
+          193.55
+        ],
+        "rg": [
+          33.547,
+          35.752,
+          31.059,
+          36.548,
+          37.396,
+          35.578,
+          35.877
+        ]
+      },
+      "nextReadMs": 37.974,
+      "editMs": 186.581,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": false,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 5,
+      "version": "0.12.0",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 1798.85
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 246312,
+      "buildMs": 1811.347,
+      "times": {
+        "freshProbe": [
+          38.218,
+          38.531,
+          38.774,
+          38.453,
+          37.968,
+          37.739,
+          37.336
+        ],
+        "storedRead": [
+          2.307,
+          2.162,
+          2.239,
+          2.033,
+          1.85,
+          1.852,
+          1.808
+        ],
+        "ask": [
+          39.978,
+          41.389,
+          39.862,
+          41.689,
+          40.028,
+          38.739,
+          39.7
+        ],
+        "trace": [
+          38.32,
+          38.147,
+          42.012,
+          38.22,
+          38.786,
+          37.452,
+          37.733
+        ],
+        "grep": [
+          40.51,
+          39.218,
+          38.385,
+          38.655,
+          40.658,
+          40.138,
+          39.855
+        ],
+        "grepCli": [
+          181.479,
+          183.932,
+          185.197,
+          191.168,
+          183.293,
+          190.565,
+          183.529
+        ],
+        "rg": [
+          34.538,
+          34.471,
+          32.912,
+          34.429,
+          34.678,
+          38.385,
+          42.897
+        ]
+      },
+      "nextReadMs": 36.984,
+      "editMs": 191.904,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": false,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 5,
+      "version": "0.12.1",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 1795.871
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 279988,
+      "buildMs": 1808.238,
+      "times": {
+        "freshProbe": [
+          39.677,
+          39.981,
+          38.901,
+          40.203,
+          40.27,
+          37.602,
+          39.266
+        ],
+        "storedRead": [
+          2.032,
+          2.18,
+          1.922,
+          1.869,
+          1.885,
+          1.757,
+          1.819
+        ],
+        "ask": [
+          43.393,
+          43.422,
+          40.44,
+          40.822,
+          41.534,
+          40.272,
+          43.158
+        ],
+        "trace": [
+          38.881,
+          42.802,
+          39.296,
+          39.994,
+          39.642,
+          38.747,
+          39.14
+        ],
+        "grep": [
+          41.758,
+          41.895,
+          42.323,
+          40.907,
+          42.055,
+          39.956,
+          40.027
+        ],
+        "grepCli": [
+          185.157,
+          188.583,
+          192.294,
+          190.916,
+          182.486,
+          197.254,
+          184.425
+        ],
+        "rg": [
+          37.882,
+          38.89,
+          34.468,
+          32.288,
+          32.249,
+          34.975,
+          33.5
+        ]
+      },
+      "nextReadMs": 291.342,
+      "editMs": 198.133,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": true,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 6,
+      "version": "0.12.1",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 1830.668
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 246588,
+      "buildMs": 1843.195,
+      "times": {
+        "freshProbe": [
+          42.208,
+          45.211,
+          49.182,
+          48.432,
+          40.784,
+          40.898,
+          45.758
+        ],
+        "storedRead": [
+          2.043,
+          3.33,
+          1.983,
+          2.019,
+          1.972,
+          1.889,
+          2.098
+        ],
+        "ask": [
+          42.71,
+          44.763,
+          45.805,
+          49.147,
+          44.16,
+          41.337,
+          42.673
+        ],
+        "trace": [
+          41.768,
+          40.275,
+          40.746,
+          43.644,
+          41.882,
+          40.625,
+          40.198
+        ],
+        "grep": [
+          43.224,
+          43.927,
+          41.257,
+          44.695,
+          43.285,
+          46.046,
+          41.789
+        ],
+        "grepCli": [
+          183.051,
+          190.722,
+          180.742,
+          202.604,
+          193.292,
+          198.292,
+          196.197
+        ],
+        "rg": [
+          34.706,
+          36.359,
+          33.818,
+          46.422,
+          35.338,
+          32.575,
+          35.496
+        ]
+      },
+      "nextReadMs": 313.099,
+      "editMs": 196.201,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": true,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    },
+    {
+      "pair": 6,
+      "version": "0.12.0",
+      "trackedFiles": 962,
+      "metrics": {
+        "discoveryMode": "git",
+        "filesDiscovered": 613,
+        "filesSupported": 613,
+        "parsedFiles": 613,
+        "reusedFiles": 0,
+        "removedFiles": 0,
+        "resolvedFiles": 613,
+        "symbols": 9466,
+        "references": 17441,
+        "diagnostics": 0,
+        "diagnosticFiles": 0,
+        "edges": 5721,
+        "resolvedReferences": 5721,
+        "unresolvedReferences": 10955,
+        "ambiguousReferences": 765,
+        "unknownReceiverReferences": 6692,
+        "durationMs": 1812.267
+      },
+      "dbBytes": 13828096,
+      "buildPeakRssKiB": 246836,
+      "buildMs": 1825.634,
+      "times": {
+        "freshProbe": [
+          38.81,
+          43.602,
+          37.949,
+          37.615,
+          37.541,
+          38.289,
+          41.237
+        ],
+        "storedRead": [
+          2.089,
+          2.061,
+          1.837,
+          1.849,
+          2.023,
+          2.007,
+          1.968
+        ],
+        "ask": [
+          40.329,
+          40.837,
+          42.391,
+          40.524,
+          41.269,
+          39.062,
+          40.399
+        ],
+        "trace": [
+          38.082,
+          38.83,
+          37.743,
+          39.883,
+          38.216,
+          37.491,
+          37.994
+        ],
+        "grep": [
+          40.261,
+          40.096,
+          43.144,
+          39.879,
+          39.885,
+          39.325,
+          39.257
+        ],
+        "grepCli": [
+          183.685,
+          182.637,
+          186.593,
+          190.704,
+          186.313,
+          191.401,
+          193.951
+        ],
+        "rg": [
+          36.686,
+          37.922,
+          35.2,
+          35.846,
+          34.812,
+          32.834,
+          44.574
+        ]
+      },
+      "nextReadMs": 39.268,
+      "editMs": 193.829,
+      "evidence": {
+        "expectedCallEdge": true,
+        "grepHits": 4,
+        "cliOutputBytes": 627,
+        "cliHits": 4,
+        "rgHits": 4,
+        "rgOutputBytes": 243,
+        "queryRanks": [
+          1,
+          1,
+          null
+        ],
+        "newFileOnNextRead": false,
+        "trackedEditVisible": true,
+        "editParsedFiles": 1
+      }
+    }
+  ]
+}

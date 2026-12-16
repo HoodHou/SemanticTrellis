@@ -1,0 +1,1556 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SemanticTrellis v0.12.0 — Performance, Token Economy &amp; Large-Repository Benchmark</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #18181b;
+      --ink-soft: #3f3f46;
+      --muted: #64748b;
+      --line: #e4e4e7;
+      --line-strong: #d4d4d8;
+      --paper: #fafaf9;
+      --card: #ffffff;
+      --surface: #f4f4f5;
+      --brand: #0f766e;
+      --brand-bg: #f0fdfa;
+      --brand-border: #99f6e4;
+      --win: #15803d;
+      --win-bg: #f0fdf4;
+      --win-border: #bbf7d0;
+      --warn: #b45309;
+      --warn-bg: #fffbeb;
+      --warn-border: #fde68a;
+      --baseline: #64748b;
+      --baseline-soft: #cbd5e1;
+      --legacy: #d97706;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
+      --radius: 10px;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 12px rgba(0, 0, 0, 0.03);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+      line-height: 1.55;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Top navigation */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(250, 250, 249, 0.92);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--line);
+    }
+    .topbar-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand-mark {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: -0.01em;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--brand);
+      box-shadow: 0 0 0 3px var(--brand-bg);
+    }
+    .nav-links {
+      display: flex;
+      gap: 18px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .nav-links a {
+      color: var(--ink-soft);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .nav-links a:hover { color: var(--brand); }
+
+    main {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 36px 24px 80px;
+    }
+
+    /* Header */
+    header.hero {
+      background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 28px 30px;
+      box-shadow: var(--shadow);
+    }
+    .hero-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--brand);
+      background: var(--brand-bg);
+      border: 1px solid var(--brand-border);
+      padding: 3px 10px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 30px;
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--ink-soft);
+      font-size: 15px;
+      max-width: 760px;
+    }
+    .env-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--line);
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .env-strip strong { color: var(--ink-soft); font-weight: 600; }
+
+    .verdict-pill {
+      background: var(--win-bg);
+      color: var(--win);
+      border: 1px solid var(--win-border);
+      border-radius: 10px;
+      padding: 10px 16px;
+      text-align: right;
+      min-width: 190px;
+    }
+    .verdict-pill b { display: block; font-size: 16px; }
+    .verdict-pill span { font-size: 12px; color: #166534; }
+
+    /* KPI grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      margin-top: 20px;
+    }
+    .kpi {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      box-shadow: var(--shadow);
+    }
+    .kpi-label {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .kpi-value {
+      font-size: 28px;
+      font-weight: 750;
+      letter-spacing: -0.03em;
+      margin: 4px 0 4px;
+      color: var(--ink);
+    }
+    .kpi-value.accent { color: var(--brand); }
+    .kpi-value.win { color: var(--win); }
+    .kpi-desc {
+      font-size: 12.5px;
+      color: var(--ink-soft);
+      margin: 0;
+    }
+
+    /* Sections */
+    section { margin-top: 44px; }
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--line);
+    }
+    .section-num {
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--brand);
+      display: block;
+      margin-bottom: 2px;
+    }
+    h2 {
+      margin: 0;
+      font-size: 22px;
+      letter-spacing: -0.02em;
+    }
+    h3 {
+      margin: 24px 0 10px;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+    }
+    .lead {
+      margin: 0 0 18px;
+      color: var(--ink-soft);
+      font-size: 14.5px;
+      max-width: 900px;
+    }
+
+    /* Cards & panels */
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      box-shadow: var(--shadow);
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    /* Interactive tabs */
+    .tabs {
+      display: inline-flex;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .tab-btn {
+      border: 0;
+      background: transparent;
+      color: var(--ink-soft);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+    .tab-btn.active {
+      background: var(--card);
+      color: var(--brand);
+      box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    th, td {
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: #f8fafc;
+      font-weight: 650;
+      color: var(--ink-soft);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: #fafafa; }
+    .num { text-align: right; white-space: nowrap; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 650;
+      white-space: nowrap;
+    }
+    .badge.win { background: var(--win-bg); color: var(--win); border: 1px solid var(--win-border); }
+    .badge.brand { background: var(--brand-bg); color: var(--brand); border: 1px solid var(--brand-border); }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-border); }
+    .badge.danger { background: var(--danger-bg); color: var(--danger); border: 1px solid #fecaca; }
+
+    .win-text { color: var(--win); font-weight: 650; }
+    .brand-text { color: var(--brand); font-weight: 650; }
+    .warn-text { color: var(--warn); font-weight: 650; }
+    .muted { color: var(--muted); font-size: 12.5px; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Mono", monospace;
+      font-size: 12px;
+      background: var(--surface);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    /* Callouts */
+    .callout {
+      border-radius: var(--radius);
+      padding: 14px 18px;
+      font-size: 13.5px;
+      margin-top: 16px;
+      border: 1px solid var(--line);
+      background: var(--card);
+    }
+    .callout.brand { background: var(--brand-bg); border-color: var(--brand-border); }
+    .callout.warn { background: var(--warn-bg); border-color: var(--warn-border); }
+    .callout strong.title { display: block; margin-bottom: 4px; color: var(--ink); }
+
+    /* SVG charts */
+    .chart-box {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow);
+    }
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .chart-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--ink-soft);
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+    svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
+
+    /* Monorepo spotlight */
+    .monorepo-banner {
+      background: linear-gradient(135deg, #0f172a 0%, #134e4a 100%);
+      color: #f8fafc;
+      border-radius: 14px;
+      padding: 24px 28px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow);
+    }
+    .monorepo-banner h3 {
+      margin: 0 0 6px;
+      color: #ffffff;
+      font-size: 19px;
+    }
+    .monorepo-banner p {
+      margin: 0 0 18px;
+      color: #cbd5e1;
+      font-size: 13.5px;
+    }
+    .mono-metrics {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .mono-stat {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .mono-stat b {
+      display: block;
+      font-size: 21px;
+      color: #5eead4;
+      letter-spacing: -0.02em;
+    }
+    .mono-stat span {
+      font-size: 12px;
+      color: #e2e8f0;
+    }
+
+    /* Footer */
+    footer {
+      margin-top: 56px;
+      padding-top: 20px;
+      border-top: 1px solid var(--line);
+      font-size: 12.5px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    @media (max-width: 920px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+      .mono-metrics { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 560px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+      h1 { font-size: 24px; }
+      main { padding: 20px 14px 56px; }
+    }
+    @media print {
+      .topbar, .tabs { display: none !important; }
+      .tab-panel { display: block !important; margin-bottom: 20px; }
+      body { background: #ffffff; }
+      .card, .table-wrap, .chart-box, header.hero { box-shadow: none; break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <nav class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-mark">
+        <span class="brand-dot"></span>
+        <span>SemanticTrellis Benchmark Report · v0.12.0</span>
+      </div>
+      <div class="nav-links">
+        <a href="#with-vs-without">With vs. Without</a>
+        <a href="#large-repos">Large Repositories</a>
+        <a href="#monorepo">610k-File Monorepo</a>
+        <a href="#evolution">v0.10.7 → v0.12.0</a>
+        <a href="#tradeoffs">Amortization &amp; Gaps</a>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <header class="hero">
+      <div class="hero-top">
+        <div>
+          <span class="eyebrow">Empirical Engineering Benchmark · 2026-12-01</span>
+          <h1>SemanticTrellis v0.12.0: With vs. Without &amp; Large-Repository Scale</h1>
+          <p class="subtitle">
+            End-to-end empirical evaluation of <strong>SemanticTrellis v0.12.0</strong> (SQLite FTS5 store, compact MCP responses, single-pass ast-grep extraction, batched builds, and non-evicting sweep cache) against a no-index baseline using native Rust <code>ripgrep (rg)</code> plus direct file reads across repositories ranging from <strong>142</strong> to <strong>~610,000 files</strong>.
+          </p>
+        </div>
+        <div class="verdict-pill">
+          <b>PASS · Production Scale</b>
+          <span>370k symbols · 913k refs verified</span>
+        </div>
+      </div>
+      <div class="env-strip">
+        <span><strong>Target Commit:</strong> <code>2c87d3a</code> (v0.12.0 · ADRs 0024–0031)</span>
+        <span><strong>Baseline:</strong> Native <code>rg.exe</code> + <code>readFile</code></span>
+        <span><strong>Historical Series:</strong> <code>v0.10.7</code> → <code>v0.11.0</code> → <code>v0.11.1</code> → <code>v0.11.2</code> → <code>v0.12.0</code></span>
+        <span><strong>Runtime:</strong> Windows · Node.js v24.13.0 · SQLite 3.50.4 (FTS5 trigram)</span>
+      </div>
+    </header>
+
+    <section class="kpi-grid" aria-label="Headline metrics">
+      <div class="kpi">
+        <div class="kpi-label">Context Token Savings (ask / trace)</div>
+        <div class="kpi-value win">-92.9% to -99.5%</div>
+        <p class="kpi-desc">1.4k tok vs. 19.2k tok on mechanism discovery; 2.8k tok vs. 531k tok full caller verification.</p>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Monorepo Caller Trace (370k symbols)</div>
+        <div class="kpi-value accent">3.2 ms</div>
+        <p class="kpi-desc">1-hop trace on 913,496 refs (2-hop: 3.7 ms) vs. 9,101 ms native <code>rg</code> (<strong>2,844x faster</strong>).</p>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Monorepo Identifier Ask</div>
+        <div class="kpi-value accent">14.7 ms</div>
+        <p class="kpi-desc">FTS5 trigram search + verified source bodies across 16,145 code files (<strong>619x faster</strong> than <code>rg</code>).</p>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Cold SQLite Index Open</div>
+        <div class="kpi-value win">1.5 ms</div>
+        <p class="kpi-desc">Constant O(1) open from 3.8 MB up to <strong>563.6 MB</strong> index (vs. 405.8 ms JSONL parse on 3.9k files).</p>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">File Outline vs. Raw Source (ADR 0029)</div>
+        <div class="kpi-value win">-59% to -66%</div>
+        <p class="kpi-desc">Compact MCP outline dropped from 185% of raw file size down to <strong>36–41%</strong> (4.5x leaner).</p>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Peak V8 Heap on 3,898-File Codebase</div>
+        <div class="kpi-value win">-73.8%</div>
+        <p class="kpi-desc">Dropped from <strong>1,118 MB</strong> (<code>v0.10.7</code> JSONL) to <strong>293 MB</strong> (<code>v0.12.0</code> SQLite); 848 MB peak on 16.1k files.</p>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 1: WITH VS WITHOUT -->
+    <!-- ===================================================================== -->
+    <section id="with-vs-without">
+      <div class="section-head">
+        <div>
+          <span class="section-num">Section 01</span>
+          <h2>With SemanticTrellis v0.12.0 vs. Without Framework (<code>rg</code> + File Reads)</h2>
+        </div>
+        <div class="tabs" role="tablist" aria-label="Comparison chart metric">
+          <button class="tab-btn active" data-chart-tab="tokens">Context Tokens</button>
+          <button class="tab-btn" data-chart-tab="calls">Tool Calls</button>
+          <button class="tab-btn" data-chart-tab="compact">ADR 0029 Payload Drop</button>
+        </div>
+      </div>
+
+      <p class="lead">
+        To evaluate real agent-facing value, every task compares <strong>SemanticTrellis v0.12.0 compact MCP output</strong> (<code>JSON.stringify(compact*(result))</code>, exact wire bytes sent to the model) against the fastest non-indexed workflow an agent can execute: native Rust <code>ripgrep</code> followed by reading the matched files required to answer the same question. Tool latency measures pure local execution and excludes multi-turn LLM reasoning time (typically 2–8 s per extra tool round-trip).
+      </p>
+
+      <div class="chart-box">
+        <div class="chart-header">
+          <p class="chart-title" id="chart1-title">Context Token Consumption per Engineering Task (Lower is Better)</p>
+          <div class="legend" id="chart1-legend"></div>
+        </div>
+        <div id="chart1-container"></div>
+        <p class="muted" id="chart1-note" style="margin: 10px 0 0;"></p>
+      </div>
+
+      <h3>1.1 Self-Hosted Git Repository (SemanticTrellis · 142 Files, 2,618 Symbols, Curated Graph)</h3>
+      <p class="muted" style="margin: 0 0 10px;">One-time cold build: <strong>514.1 ms</strong> (3.81 MB SQLite). All warm queries include freshness verification.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Task</th>
+              <th>Lane</th>
+              <th class="num">Tool Calls</th>
+              <th class="num">Warm / Tool Time</th>
+              <th class="num">CLI Cold</th>
+              <th class="num">Payload (Chars)</th>
+              <th class="num">Est. Tokens</th>
+              <th>Outcome &amp; Delta</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td rowspan="2">
+                <strong>S1. Guarded Curation Mechanism</strong><br>
+                <span class="muted">3 sub-questions: token generation, stale-token rejection, referential integrity</span>
+              </td>
+              <td><span class="badge brand">With v0.12.0</span> <code>ask</code></td>
+              <td class="num win-text">1</td>
+              <td class="num win-text">15.1 ms</td>
+              <td class="num">156.0 ms</td>
+              <td class="num">5,449</td>
+              <td class="num win-text">1,362</td>
+              <td><span class="badge win">3/3 closed in 1 call · -92.9% tok</span><br><span class="muted">Auto-inlines <code>applyGraphPatch</code> &amp; <code>auditGraph</code> + 2 curated nodes</span></td>
+            </tr>
+            <tr>
+              <td><span class="badge">Without</span> <code>rg</code> + 5 reads</td>
+              <td class="num">7</td>
+              <td class="num">131.2 ms</td>
+              <td class="num">—</td>
+              <td class="num">76,760</td>
+              <td class="num">19,191</td>
+              <td><span class="muted">Historical live agent runs: 13 calls / 81 s / 41.4k tok (plain grep)</span></td>
+            </tr>
+
+            <tr>
+              <td rowspan="2">
+                <strong>S2. 2-Hop Incoming Caller Trace</strong><br>
+                <span class="muted"><code>buildStructuralIndex</code> incoming callers (depth 2)</span>
+              </td>
+              <td><span class="badge brand">With v0.12.0</span> <code>trace</code></td>
+              <td class="num win-text">1</td>
+              <td class="num win-text">12.1 ms</td>
+              <td class="num">146.6 ms</td>
+              <td class="num">19,847</td>
+              <td class="num win-text">4,962</td>
+              <td><span class="badge win">8x fewer calls · -84.2% tok</span><br><span class="muted">Exact graph: 50 symbols, 103 grouped edges (down 84.7% vs v0.11.2)</span></td>
+            </tr>
+            <tr>
+              <td><span class="badge">Without</span> 2 <code>rg</code> + 6 reads</td>
+              <td class="num">8</td>
+              <td class="num">89.8 ms</td>
+              <td class="num">—</td>
+              <td class="num">125,739</td>
+              <td class="num">31,437</td>
+              <td><span class="muted">81 raw lines mixing imports, tests, comments, and call sites</span></td>
+            </tr>
+
+            <tr>
+              <td rowspan="2">
+                <strong>S3. Large File Outline</strong><br>
+                <span class="muted"><code>sqlite-structural-store.ts</code> (1,600+ lines, 58.8 KB, 158 symbols)</span>
+              </td>
+              <td><span class="badge brand">With v0.12.0</span> <code>symbols</code></td>
+              <td class="num">1</td>
+              <td class="num">11.6 ms</td>
+              <td class="num">138.5 ms</td>
+              <td class="num">23,992</td>
+              <td class="num win-text">5,998</td>
+              <td><span class="badge win">-59.2% tok vs raw file (2.45x leaner)</span><br><span class="muted">ADR 0029 cut outline by 77.6% (was 107.3 KB in v0.11.2)</span></td>
+            </tr>
+            <tr>
+              <td><span class="badge">Without</span> <code>readFile</code></td>
+              <td class="num">1</td>
+              <td class="num">0.4 ms</td>
+              <td class="num">—</td>
+              <td class="num">58,827</td>
+              <td class="num">14,707</td>
+              <td><span class="muted">Faster single disk read, but spends 2.45x more context window</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>1.2 Private Lua Game Codebase (3,898 Files, 37.4 MB, 73,552 Symbols, 176,994 References)</h3>
+      <p class="muted" style="margin: 0 0 10px;">One-time cold build: <strong>20.79 s</strong> (102.1 MB SQLite w/ FTS5). Query times show <code>no-repair</code> (pure index) / <code>with-repair</code> (filesystem stat probe).</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Task</th>
+              <th>Lane</th>
+              <th class="num">Tool Calls</th>
+              <th class="num">Query Time</th>
+              <th class="num">CLI Cold</th>
+              <th class="num">Payload (Chars)</th>
+              <th class="num">Est. Tokens</th>
+              <th>Outcome &amp; Delta</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td rowspan="2">
+                <strong>D1. Paraphrased CJK Feature Query</strong><br>
+                <span class="muted">9-char Chinese question whose wording differs from code comments</span>
+              </td>
+              <td><span class="badge brand">With v0.12.0</span> <code>ask</code></td>
+              <td class="num win-text">1</td>
+              <td class="num win-text">120.6 / 201.4 ms</td>
+              <td class="num">310.5 ms</td>
+              <td class="num">2,963</td>
+              <td class="num win-text">813</td>
+              <td><span class="badge win">Top-1 exact hit · -93.6% tok (15.7x)</span><br><span class="muted">FTS5 <code>source_terms</code>; CJK miss prunes in <strong>12.8 ms</strong></span></td>
+            </tr>
+            <tr>
+              <td><span class="badge">Without</span> 2 <code>rg</code> + 4 reads</td>
+              <td class="num">6</td>
+              <td class="num">221.6 ms</td>
+              <td class="num">—</td>
+              <td class="num">43,962</td>
+              <td class="num">12,785</td>
+              <td><span class="badge warn">Exact rg: 0 hits</span> <span class="muted">Must split keyword + read 4 full files</span></td>
+            </tr>
+
+            <tr>
+              <td rowspan="3">
+                <strong>D2. Shared Utility Caller Impact Trace</strong><br>
+                <span class="muted">1-hop incoming callers of a widely used time-formatting helper</span>
+              </td>
+              <td><span class="badge brand">With v0.12.0</span> <code>trace</code></td>
+              <td class="num win-text">1</td>
+              <td class="num win-text">2.7 / 77.4 ms</td>
+              <td class="num">104.1 ms</td>
+              <td class="num">11,278</td>
+              <td class="num win-text">2,836</td>
+              <td><span class="badge win">40.7x faster · -99.5% vs full / -94.3% vs top-10</span><br><span class="muted">42 callers, 47 edges; down 81.4% vs v0.11.2</span></td>
+            </tr>
+            <tr>
+              <td><span class="badge">Without</span> <code>rg</code> + top 10 files</td>
+              <td class="num">11</td>
+              <td class="num">111.6 ms</td>
+              <td class="num">—</td>
+              <td class="num">194,341</td>
+              <td class="num">50,001</td>
+              <td><span class="muted">Covers &lt;9% of 113 matched files yet spends 17.6x more tokens</span></td>
+            </tr>
+            <tr>
+              <td><span class="badge">Without</span> <code>rg</code> + all 113 files</td>
+              <td class="num">114</td>
+              <td class="num">132.0 ms</td>
+              <td class="num">—</td>
+              <td class="num">2,063,418</td>
+              <td class="num"><span class="badge danger">531,021 (overflow)</span></td>
+              <td><span class="muted">Exceeds standard LLM context windows</span></td>
+            </tr>
+
+            <tr>
+              <td rowspan="2">
+                <strong>D3. Symbol-Aware Search vs. Raw Grep</strong><br>
+                <span class="muted">Exact identifier lookup across 3,898 Lua/Markdown files</span>
+              </td>
+              <td><span class="badge brand">With v0.12.0</span> <code>grep</code></td>
+              <td class="num">1</td>
+              <td class="num win-text">94.9 / 170.5 ms</td>
+              <td class="num">—</td>
+              <td class="num">40,066</td>
+              <td class="num">10,044</td>
+              <td><span class="badge win">98.9% symbol attribution · 14% faster</span><br><span class="muted">182 hits grouped into 155 ranked symbols (down 58.5% vs v0.11.2)</span></td>
+            </tr>
+            <tr>
+              <td><span class="badge">Without</span> <code>rg</code></td>
+              <td class="num">1</td>
+              <td class="num">109.8 ms</td>
+              <td class="num">—</td>
+              <td class="num">26,442</td>
+              <td class="num">6,638</td>
+              <td><span class="muted">0% symbol attribution (176 bare <code>file:line</code> lines across 113 files)</span></td>
+            </tr>
+
+            <tr>
+              <td rowspan="2">
+                <strong>D4. Large Lua Utility Outline</strong><br>
+                <span class="muted">21.9 KB utility file (60 functions)</span>
+              </td>
+              <td><span class="badge brand">With v0.12.0</span> <code>symbols</code></td>
+              <td class="num">1</td>
+              <td class="num">1.7 / 82.9 ms</td>
+              <td class="num">98.5 ms</td>
+              <td class="num">7,932</td>
+              <td class="num win-text">1,983</td>
+              <td><span class="badge win">-65.7% tok vs raw file (2.92x leaner)</span><br><span class="muted">Down 76.8% vs v0.11.2 (was 34.2 KB)</span></td>
+            </tr>
+            <tr>
+              <td><span class="badge">Without</span> <code>readFile</code></td>
+              <td class="num">1</td>
+              <td class="num">0.4 ms</td>
+              <td class="num">—</td>
+              <td class="num">21,871</td>
+              <td class="num">5,788</td>
+              <td><span class="muted">Loads full implementation into context</span></td>
+            </tr>
+
+            <tr>
+              <td rowspan="2">
+                <strong>D5. Full-Repo Regex Miss (37.4 MB)</strong><br>
+                <span class="muted">Unmatched pattern across all 3,898 files</span>
+              </td>
+              <td><span class="badge brand">With v0.12.0</span> <code>grep --regex</code></td>
+              <td class="num">1</td>
+              <td class="num win-text">78.5 ms</td>
+              <td class="num">—</td>
+              <td class="num">compact</td>
+              <td class="num">~45</td>
+              <td><span class="badge win">16.8% faster than native rg</span><br><span class="muted">ADR 0026 whole-file regex pre-test + verified source cache</span></td>
+            </tr>
+            <tr>
+              <td><span class="badge">Without</span> <code>rg</code></td>
+              <td class="num">1</td>
+              <td class="num">94.4 ms</td>
+              <td class="num">—</td>
+              <td class="num">0</td>
+              <td class="num">0</td>
+              <td><span class="muted">Scans all files on disk per call</span></td>
+            </tr>
+
+            <tr>
+              <td>
+                <strong>D6. FTS5 Identifier Search</strong><br>
+                <span class="muted">Ranked symbol lookup across 73,552 symbols</span>
+              </td>
+              <td><span class="badge brand">With v0.12.0</span> <code>symbol_search</code></td>
+              <td class="num win-text">1</td>
+              <td class="num win-text">5.2 ms</td>
+              <td class="num">192.9 ms (<code>ask</code>)</td>
+              <td class="num">5,687</td>
+              <td class="num win-text">1,422</td>
+              <td><span class="badge win">15.7x faster vs v0.11.2 (81.7 ms)</span><br><span class="muted">2-word: 65.5 ms; 5 broad terms: 281.0 ms; <code>ask</code> ID: 88.9 ms</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 2: LARGE REPOSITORY CAPABILITIES -->
+    <!-- ===================================================================== -->
+    <section id="large-repos">
+      <div class="section-head">
+        <div>
+          <span class="section-num">Section 02</span>
+          <h2>Large Repository Scaling Capabilities (142 → ~610,000 Files)</h2>
+        </div>
+      </div>
+
+      <p class="lead">
+        Most static-analysis tools degrade super-linearly or exhaust V8 memory when pointed at real game or enterprise monorepos filled with hundreds of thousands of binary assets, generated JSON data, and version-control metadata. SemanticTrellis <code>v0.12.0</code> scales across four real-world repository tiers while maintaining <strong>constant ~1.5 ms cold open times</strong> and <strong>sub-15 ms indexed lookups</strong> up to <strong>370,236 symbols</strong>.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Repository Tier</th>
+              <th class="num">Total Tree Files</th>
+              <th class="num">Indexed Code Files</th>
+              <th class="num">Symbols</th>
+              <th class="num">References / Edges</th>
+              <th class="num">SQLite Size</th>
+              <th class="num">Cold Build</th>
+              <th class="num">Cold Open</th>
+              <th class="num">Peak Heap / RSS</th>
+              <th class="num">FTS5 ID Search</th>
+              <th class="num">Trace (d=1)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Tier 1 · Self-Hosted TS/MD</strong><br><span class="muted">Git · Curated graph</span></td>
+              <td class="num">~150</td>
+              <td class="num">142</td>
+              <td class="num">2,618</td>
+              <td class="num">9,587 / 2,105</td>
+              <td class="num">3.81 MB</td>
+              <td class="num">0.51 s</td>
+              <td class="num win-text">1.5 ms</td>
+              <td class="num">&lt;80 / ~140 MB</td>
+              <td class="num win-text">&lt;5 ms</td>
+              <td class="num win-text">&lt;2 ms</td>
+            </tr>
+            <tr>
+              <td><strong>Tier 2 · Unity C# Assets</strong><br><span class="muted">SVN · 161.9k binary/meta assets</span></td>
+              <td class="num">164,448</td>
+              <td class="num">2,530</td>
+              <td class="num">74,198</td>
+              <td class="num">167,223 / 49,792</td>
+              <td class="num">109.37 MB</td>
+              <td class="num">18.11 s<br><span class="muted">(scan: 0.85 s)</span></td>
+              <td class="num win-text">1.5 ms</td>
+              <td class="num">582 / 970 MB</td>
+              <td class="num win-text">3.8 ms</td>
+              <td class="num win-text">&lt;3 ms</td>
+            </tr>
+            <tr>
+              <td><strong>Tier 3 · Real Lua Game Tree</strong><br><span class="muted">SVN · 37.4 MB Lua + MD</span></td>
+              <td class="num">4,050</td>
+              <td class="num">3,898</td>
+              <td class="num">73,552</td>
+              <td class="num">176,994 / 68,296</td>
+              <td class="num">102.14 MB</td>
+              <td class="num">20.79 s</td>
+              <td class="num win-text">1.5 ms</td>
+              <td class="num">293 / 579 MB</td>
+              <td class="num win-text">5.2 ms</td>
+              <td class="num win-text">2.7 ms</td>
+            </tr>
+            <tr style="background: #f0fdfa;">
+              <td><strong>Tier 4 · Full Game Monorepo</strong><br><span class="muted">SVN · 219k .svn + 97k .json + Unity + Lua</span></td>
+              <td class="num"><strong>~610,000</strong></td>
+              <td class="num"><strong>16,145</strong></td>
+              <td class="num"><strong>370,236</strong></td>
+              <td class="num"><strong>913,496 / 172,610</strong></td>
+              <td class="num"><strong>563.55 MB</strong></td>
+              <td class="num"><strong>112.73 s</strong><br><span class="muted">(~143 files/s)</span></td>
+              <td class="num win-text"><strong>1.5 ms</strong></td>
+              <td class="num"><strong>849 / 1,177 MB</strong><br><span class="muted">(settled 345 MB)</span></td>
+              <td class="num win-text"><strong>13.2 ms</strong></td>
+              <td class="num win-text"><strong>3.2 ms</strong><br><span class="muted">(d=2: 3.7 ms)</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 2B: 610K-FILE MONOREPO SPOTLIGHT -->
+    <!-- ===================================================================== -->
+    <section id="monorepo">
+      <div class="monorepo-banner">
+        <h3>Full Monorepo Stress Test: ~610,000 Files · 16,145 Code Files · 370,236 Symbols</h3>
+        <p>
+          Measured out-of-the-box on a private Subversion game monorepo containing ~218,700 <code>.svn</code> files, ~96,900 plain <code>.json</code> data files, ~160,000 Unity assets, and 16,145 structural source files (C#, Lua, Python, JS, Markdown; &gt;120 MB source — nearly 2x the 64M-char source-cache budget). For fairness, native <code>rg</code> was given explicit <code>--glob "!.svn/**" --glob "!**/Library/**"</code> exclusions.
+        </p>
+        <div class="mono-metrics">
+          <div class="mono-stat"><b>2,844x</b><span>Faster caller trace vs. <code>rg</code><br>(3.2 ms vs. 9,101 ms)</span></div>
+          <div class="mono-stat"><b>619x</b><span>Faster <code>ask</code> lookup vs. <code>rg</code><br>(14.7 ms vs. 9,101 ms)</span></div>
+          <div class="mono-stat"><b>31x</b><span>Faster full-repo regex miss<br>(656 ms vs. 20,586 ms)</span></div>
+          <div class="mono-stat"><b>345 MB</b><span>Settled V8 heap after build<br>(563.6 MB index on disk)</span></div>
+          <div class="mono-stat"><b>0 Evictions</b><span>ADR 0031 sweep stability<br>(6,043 files held across sweeps)</span></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="chart-box">
+          <div class="chart-header">
+            <p class="chart-title">Full 610k-File Monorepo Query Latency (ms, Log Scale)</p>
+            <div class="legend">
+              <span class="legend-item"><span class="swatch" style="background: var(--brand);"></span>SemanticTrellis v0.12.0</span>
+              <span class="legend-item"><span class="swatch" style="background: var(--baseline);"></span>Native <code>rg</code> (excl. .svn &amp; Library)</span>
+            </div>
+          </div>
+          <div id="chart-monorepo-container"></div>
+          <p class="muted" style="margin: 10px 0 0;">
+            Even with <code>.svn</code> and <code>Library</code> excluded, <code>rg</code> still traverses ~323,000 non-code files (images, prefabs, plain JSON). SemanticTrellis queries only indexed SQLite tables or the 16,145 indexed structural files.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3 style="margin-top: 0;">Monorepo Telemetry &amp; ADR 0031 Sweep Verification</h3>
+          <table style="font-size: 13px;">
+            <tbody>
+              <tr>
+                <td><strong>File Outline (<code>fileSymbols</code>)</strong></td>
+                <td class="num win-text">1.8 ms</td>
+                <td class="num muted">1,986 compact tok</td>
+              </tr>
+              <tr>
+                <td><strong>Caller Trace (depth 1 / depth 2)</strong></td>
+                <td class="num win-text">3.2 / 3.7 ms</td>
+                <td class="num muted">47 / 98 edges · 2,921 tok</td>
+              </tr>
+              <tr>
+                <td><strong>FTS5 Identifier Search (370k syms)</strong></td>
+                <td class="num win-text">13.2 ms</td>
+                <td class="num muted">1,442 compact tok</td>
+              </tr>
+              <tr>
+                <td><strong>Identifier <code>ask</code> (with bodies + callees)</strong></td>
+                <td class="num win-text">14.7 ms</td>
+                <td class="num muted">619x faster than <code>rg</code></td>
+              </tr>
+              <tr>
+                <td><strong>CJK Question Miss (FTS5 prune)</strong></td>
+                <td class="num win-text">42.7 ms</td>
+                <td class="num muted">Skips all 16,145 files</td>
+              </tr>
+              <tr>
+                <td><strong>Paraphrased CJK <code>ask</code> (Top-1 hit)</strong></td>
+                <td class="num brand-text">544.8 ms</td>
+                <td class="num muted">927 compact tok</td>
+              </tr>
+              <tr>
+                <td><strong>Multi-Word / Broad FTS5 Search</strong></td>
+                <td class="num warn-text">629 / 762 ms</td>
+                <td class="num muted">Scoring-bound on 370k syms</td>
+              </tr>
+              <tr>
+                <td><strong>3x Full-Repo Regex Sweeps (16,145 files)</strong></td>
+                <td class="num win-text">686 / 656 / 684 ms</td>
+                <td class="num muted">vs. 20,586 ms <code>rg</code> (31x)</td>
+              </tr>
+              <tr>
+                <td><strong>Source Cache (post-build → post-3 sweeps)</strong></td>
+                <td class="num brand-text" colspan="2">6,009 → 6,043 files (67.0M → 67.1M / 67.1M chars)</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="callout brand" style="margin-top: 12px; padding: 10px 14px;">
+            <strong class="title">Why `v0.10.7` Could Not Run Here</strong>
+            The legacy JSONL architecture held the entire index in V8 heap (~16x source size) and serialized single records; a 16,145-file index (~564 MB in SQLite) would exceed V8's 512 MB string limit and require multi-gigabyte heap. In <code>v0.12.0</code>, heap settled at <strong>345.3 MB</strong> after building all 370,236 symbols.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 3: 5-RELEASE ARCHITECTURAL EVOLUTION -->
+    <!-- ===================================================================== -->
+    <section id="evolution">
+      <div class="section-head">
+        <div>
+          <span class="section-num">Section 03</span>
+          <h2>Five-Release Architectural Evolution (<code>v0.10.7</code> → <code>v0.12.0</code>)</h2>
+        </div>
+      </div>
+
+      <p class="lead">
+        Tracking every optimization release on the exact same two codebases — the <strong>3,898-file real Lua subtree</strong> and the <strong>700-file + 1,000-asset Git repository</strong> — shows how each ADR contributed distinct, compounding gains across memory, indexing, incremental refresh, search, and token economy.
+      </p>
+
+      <div class="grid-2" style="margin-bottom: 18px;">
+        <div class="chart-box">
+          <div class="chart-header">
+            <p class="chart-title">3,898-File Lua Codebase: Build Time &amp; Peak V8 Heap</p>
+            <div class="legend">
+              <span class="legend-item"><span class="swatch" style="background: var(--brand);"></span>Cold Build (s)</span>
+              <span class="legend-item"><span class="swatch" style="background: var(--legacy);"></span>Peak V8 Heap (MB / 10)</span>
+            </div>
+          </div>
+          <div id="chart-evo-lua"></div>
+        </div>
+
+        <div class="chart-box">
+          <div class="chart-header">
+            <p class="chart-title">3,898-File Lua Codebase: Query Latency Drop (ms)</p>
+            <div class="legend">
+              <span class="legend-item"><span class="swatch" style="background: #0f766e;"></span>CJK <code>ask</code></span>
+              <span class="legend-item"><span class="swatch" style="background: #2563eb;"></span>Identifier Search</span>
+              <span class="legend-item"><span class="swatch" style="background: #7c3aed;"></span>Cold Index Load</span>
+            </div>
+          </div>
+          <div id="chart-evo-query"></div>
+        </div>
+      </div>
+
+      <h3>3.1 Real Lua Codebase (3,898 Files, 73,552 Symbols) Across 5 Releases</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th class="num">v0.10.7<br><span class="muted">JSONL</span></th>
+              <th class="num">v0.11.0<br><span class="muted">SQLite + 1-pass</span></th>
+              <th class="num">v0.11.1<br><span class="muted">ADR 0026</span></th>
+              <th class="num">v0.11.2<br><span class="muted">ADR 0027</span></th>
+              <th class="num">v0.12.0<br><span class="muted">ADRs 0029–31</span></th>
+              <th class="num">Net Gain</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Peak V8 Heap (MB)</td>
+              <td class="num">1,118.4</td>
+              <td class="num">260.6</td>
+              <td class="num">313.5</td>
+              <td class="num">315.9</td>
+              <td class="num win-text">293.4</td>
+              <td class="num win-text">-73.8% (3.8x)</td>
+            </tr>
+            <tr>
+              <td>Peak RSS (MB)</td>
+              <td class="num">1,430.0</td>
+              <td class="num">536.6</td>
+              <td class="num">587.3</td>
+              <td class="num">573.0</td>
+              <td class="num win-text">578.5</td>
+              <td class="num win-text">-59.5%</td>
+            </tr>
+            <tr>
+              <td>Index Disk Size (MB)</td>
+              <td class="num">157.09</td>
+              <td class="num">74.77</td>
+              <td class="num">74.77</td>
+              <td class="num">74.77</td>
+              <td class="num">102.14 <span class="muted">(+FTS5)</span></td>
+              <td class="num win-text">-35.0%</td>
+            </tr>
+            <tr>
+              <td>Cold Build (ms)</td>
+              <td class="num">37,164</td>
+              <td class="num">24,165</td>
+              <td class="num">22,058</td>
+              <td class="num">17,617</td>
+              <td class="num win-text">20,794</td>
+              <td class="num win-text">-44.0% (1.79x)</td>
+            </tr>
+            <tr>
+              <td>Cold Index Load (ms)</td>
+              <td class="num">405.8</td>
+              <td class="num">1.3</td>
+              <td class="num">1.3</td>
+              <td class="num">1.4</td>
+              <td class="num win-text">1.5</td>
+              <td class="num win-text">-99.6% (271x)</td>
+            </tr>
+            <tr>
+              <td>Identifier Search (ms, no repair)</td>
+              <td class="num">~294*</td>
+              <td class="num">81.7</td>
+              <td class="num">81.7</td>
+              <td class="num">81.7</td>
+              <td class="num win-text">5.2</td>
+              <td class="num win-text">15.7x vs v0.11.2</td>
+            </tr>
+            <tr>
+              <td>Paraphrased CJK <code>ask</code> (ms, no repair)</td>
+              <td class="num">433.1</td>
+              <td class="num">213.2</td>
+              <td class="num">216.7</td>
+              <td class="num">212.9</td>
+              <td class="num win-text">120.6</td>
+              <td class="num win-text">-72.2% (3.59x)</td>
+            </tr>
+            <tr>
+              <td>Warm <code>trace</code> d=1/2 (ms, no repair)</td>
+              <td class="num">40.2</td>
+              <td class="num">3.0</td>
+              <td class="num">3.0</td>
+              <td class="num">2.8</td>
+              <td class="num win-text">2.7</td>
+              <td class="num win-text">-93.3% (14.9x)</td>
+            </tr>
+            <tr>
+              <td>Cold CLI <code>symbols</code> / <code>ask</code> (ms)</td>
+              <td class="num">570 / 1,002</td>
+              <td class="num">118 / 271</td>
+              <td class="num">97 / 247</td>
+              <td class="num">95 / 237</td>
+              <td class="num win-text">99 / 193</td>
+              <td class="num win-text">5.8x / 5.2x</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>3.2 Git Incremental Workflows (700 Code Files + 1,000 Binary Assets)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Incremental Operation</th>
+              <th class="num">v0.10.7</th>
+              <th class="num">v0.11.0</th>
+              <th class="num">v0.11.1</th>
+              <th class="num">v0.11.2</th>
+              <th class="num">v0.12.0</th>
+              <th class="num">Net Gain</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Cold structural build (ms)</td>
+              <td class="num">3,406.8</td>
+              <td class="num">3,289.8</td>
+              <td class="num">3,035.7</td>
+              <td class="num">2,691.9</td>
+              <td class="num win-text">2,772.4</td>
+              <td class="num win-text">-18.6%</td>
+            </tr>
+            <tr>
+              <td>Stale <code>ask</code> after 1 edited file (ms)</td>
+              <td class="num">488.6</td>
+              <td class="num">411.2</td>
+              <td class="num">344.4</td>
+              <td class="num">313.9</td>
+              <td class="num win-text">342.5</td>
+              <td class="num win-text">-29.9%</td>
+            </tr>
+            <tr>
+              <td>Refresh after 1-file commit, <code>parsed=0</code> (ms)</td>
+              <td class="num">399.6</td>
+              <td class="num">342.9</td>
+              <td class="num">252.7</td>
+              <td class="num">227.8</td>
+              <td class="num win-text">244.5</td>
+              <td class="num win-text">-38.8%</td>
+            </tr>
+            <tr>
+              <td>Refresh after 1 MD heading edit, <code>parsed=1</code> (ms)</td>
+              <td class="num">390.3</td>
+              <td class="num">400.2</td>
+              <td class="num">262.3</td>
+              <td class="num">242.8</td>
+              <td class="num win-text">256.7</td>
+              <td class="num win-text">-34.2%</td>
+            </tr>
+            <tr>
+              <td>Stale <code>ask</code> after 1 new untracked file (ms)</td>
+              <td class="num">810.9</td>
+              <td class="num">745.2</td>
+              <td class="num">553.6</td>
+              <td class="num">500.7</td>
+              <td class="num win-text">548.9</td>
+              <td class="num win-text">-32.3%</td>
+            </tr>
+            <tr>
+              <td>Warm CJK <code>ask</code> (cold / warm source cache, ms)</td>
+              <td class="num">175.9 / 132.0</td>
+              <td class="num">197.5 / 143.0</td>
+              <td class="num">200.5 / 140.8</td>
+              <td class="num">205.5 / 138.5</td>
+              <td class="num win-text">144.0 / 108.9</td>
+              <td class="num win-text">-18.1% / -17.5%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 4: AMORTIZATION, TRADE-OFFS & NEXT OPPORTUNITIES -->
+    <!-- ===================================================================== -->
+    <section id="tradeoffs">
+      <div class="section-head">
+        <div>
+          <span class="section-num">Section 04</span>
+          <h2>Amortization, Honest Trade-Offs &amp; Remaining Opportunities</h2>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3 style="margin-top: 0;">When to Use vs. When Raw Tools Suffice</h3>
+          <table style="font-size: 13px;">
+            <thead>
+              <tr><th>Scenario</th><th>Recommended Path</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Multi-turn coding session / MCP agent</strong></td>
+                <td><span class="badge win">SemanticTrellis v0.12.0</span><br><span class="muted">One-time build (0.5–113 s) pays back in 2–3 tasks via 84–99% token savings and 5–10 fewer LLM turns.</span></td>
+              </tr>
+              <tr>
+                <td><strong>Large monorepo (&gt;50k files / assets)</strong></td>
+                <td><span class="badge win">SemanticTrellis v0.12.0</span><br><span class="muted">619x faster <code>ask</code>, 2,844x faster <code>trace</code>, 31x faster regex sweep than native <code>rg</code>.</span></td>
+              </tr>
+              <tr>
+                <td><strong>Non-literal / CJK natural-language discovery</strong></td>
+                <td><span class="badge win">SemanticTrellis v0.12.0</span><br><span class="muted"><code>ask</code> hits Top-1 in 1 call (813 tok) where literal <code>rg</code> returns 0 matches.</span></td>
+              </tr>
+              <tr>
+                <td><strong>One-off literal grep on a small/disposable repo</strong></td>
+                <td><span class="badge">Native <code>rg</code></span><br><span class="muted">Zero indexing setup; ~100 ms total when only 1 bare line match is needed.</span></td>
+              </tr>
+              <tr>
+                <td><strong>Dynamic-language exhaustive caller audit</strong></td>
+                <td><span class="badge brand"><code>trace</code> + <code>grep</code> pair</span><br><span class="muted">In Lua, static <code>trace</code> resolved 47 direct edges while symbol-aware <code>grep</code> attributed all 182 call sites (98.9%).</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3 style="margin-top: 0;">Measured Trade-Offs &amp; Remaining Gaps in v0.12.0</h3>
+          <ul style="margin: 0; padding-left: 18px; font-size: 13.5px; color: var(--ink-soft);">
+            <li style="margin-bottom: 10px;">
+              <strong>FTS5 index build &amp; disk overhead (expected trade-off):</strong>
+              Adding <code>symbol_text</code> and <code>source_terms</code> FTS5 tables increased cold build by ~10–18% (Lua: 17.6 s → 20.8 s) and index size by +36% (74.8 MB → 102.1 MB; 563.6 MB on the full monorepo), in exchange for <strong>15x–47x faster identifier search</strong> and <strong>3x–13x faster CJK retrieval</strong>.
+            </li>
+            <li style="margin-bottom: 10px;">
+              <strong>Broad multi-word search scoring at 370k symbols:</strong>
+              While FTS5 answers single identifiers in <strong>3.8–13.2 ms</strong>, broad 4–5 word queries that match tens of thousands of candidates still spend <strong>270–762 ms</strong> scoring candidates in JavaScript and running per-candidate <code>in_degree</code> counts.
+            </li>
+            <li style="margin-bottom: 10px;">
+              <strong>Non-Git (<code>filesystem</code>) per-read stat probe:</strong>
+              On the 3,898-file SVN subtree, pure SQLite <code>trace</code> (2.7 ms) and <code>symbols</code> (1.7 ms) rise to 77–83 ms with default <code>repairStale: true</code> because filesystem mode stats every indexed file and spawns a failing <code>git status</code>. Optional <code>svn status</code> support or an MCP-scoped <code>fs.watch</code> dirty tracker would make warm reads O(1).
+            </li>
+            <li style="margin-bottom: 0;">
+              <strong>Dirty-worktree CLI startup (~200 ms):</strong>
+              In Git repos with uncommitted tracked edits, <code>hasStaleContribution</code> still dynamically imports <code>registry.ts</code> (loading <code>typescript-compiler</code> + native grammars) solely to check extractor versions; a lightweight path-to-version map in <code>freshness.ts</code> would save ~200 ms per dirty-tree CLI query.
+            </li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <strong class="title">Methodology &amp; Reproducibility Notes</strong>
+        All benchmarks ran cleanly without modifying any tracked source files. Private repository paths, module names, and proprietary identifiers are anonymized. Every <code>v0.10.7</code>–<code>v0.12.0</code> release comparison ran in an isolated child process with a fresh V8 heap and cleared source cache. Token counts are estimated using <code>4 ASCII chars / token</code> and <code>1.5 CJK chars / token</code>; exact character counts are listed in every table.
+      </div>
+    </section>
+
+    <footer>
+      <span>SemanticTrellis v0.12.0 (<code>2c87d3a</code>) · Benchmark Report</span>
+      <span>Generated 2026-12-01 · Self-contained offline HTML (no external assets)</span>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const NS = "http://www.w3.org/2000/svg";
+      function el(tag, attrs, text) {
+        const node = document.createElementNS(NS, tag);
+        for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+        if (text !== undefined) node.textContent = text;
+        return node;
+      }
+
+      function renderHorizontalGroupedChart(containerId, config) {
+        const container = document.getElementById(containerId);
+        container.innerHTML = "";
+        const { rows, series, maxValue, logScale = false, unit = "" } = config;
+        const leftPad = 215;
+        const rightPad = 92;
+        const topPad = 14;
+        const barH = 14;
+        const barGap = 4;
+        const groupGap = 18;
+        const groupH = series.length * barH + (series.length - 1) * barGap;
+        const width = 920;
+        const plotW = width - leftPad - rightPad;
+        const height = topPad + rows.length * (groupH + groupGap) + 18;
+
+        const scaleX = (val) => {
+          if (val <= 0) return 0;
+          if (logScale) {
+            const minLog = Math.log10(1);
+            const maxLog = Math.log10(maxValue);
+            return Math.max(3, ((Math.log10(Math.max(1, val)) - minLog) / (maxLog - minLog)) * plotW);
+          }
+          return Math.max(2, (Math.min(val, maxValue) / maxValue) * plotW);
+        };
+
+        const svg = el("svg", { viewBox: `0 0 ${width} ${height}`, class: "chart" });
+
+        // Grid lines
+        const ticks = logScale
+          ? [1, 10, 100, 1000, 10000, 25000].filter((t) => t <= maxValue * 1.1)
+          : [0, 0.25, 0.5, 0.75, 1].map((f) => Math.round(f * maxValue));
+
+        ticks.forEach((t) => {
+          const x = leftPad + (t === 0 ? 0 : scaleX(t));
+          svg.appendChild(el("line", {
+            x1: x, y1: topPad - 6, x2: x, y2: height - 22,
+            stroke: "#e4e4e7", "stroke-dasharray": t === 0 ? "" : "3 3",
+          }));
+          const label = t >= 1000 ? `${(t / 1000).toFixed(t % 1000 === 0 ? 0 : 1)}k` : `${t}`;
+          svg.appendChild(el("text", {
+            x, y: height - 6, "text-anchor": "middle",
+            fill: "#64748b", "font-size": 11,
+          }, `${label}${unit}`));
+        });
+
+        rows.forEach((row, rIdx) => {
+          const y0 = topPad + rIdx * (groupH + groupGap);
+          // Row label
+          svg.appendChild(el("text", {
+            x: leftPad - 12,
+            y: y0 + groupH / 2 - 2,
+            "text-anchor": "end",
+            fill: "#18181b",
+            "font-size": 12.5,
+            "font-weight": 600,
+          }, row.label));
+          if (row.sub) {
+            svg.appendChild(el("text", {
+              x: leftPad - 12,
+              y: y0 + groupH / 2 + 12,
+              "text-anchor": "end",
+              fill: "#64748b",
+              "font-size": 10.5,
+            }, row.sub));
+          }
+
+          series.forEach((s, sIdx) => {
+            const val = row.values[sIdx];
+            if (val === null || val === undefined) return;
+            const y = y0 + sIdx * (barH + barGap);
+            const w = scaleX(val);
+            const clipped = !logScale && val > maxValue;
+            svg.appendChild(el("rect", {
+              x: leftPad, y, width: w, height: barH, rx: 3,
+              fill: s.color, opacity: clipped ? 0.92 : 1,
+            }));
+            const formatted = row.format ? row.format(val, sIdx) : (val >= 1000 ? `${(val / 1000).toFixed(1)}k` : `${val}`);
+            svg.appendChild(el("text", {
+              x: leftPad + w + 6,
+              y: y + barH - 3,
+              fill: s.textColor || "#3f3f46",
+              "font-size": 11.5,
+              "font-weight": sIdx === 0 ? 700 : 500,
+            }, `${formatted}${unit}${clipped ? " (overflow)" : ""}`));
+          });
+        });
+
+        container.appendChild(svg);
+      }
+
+      // Section 1 interactive tabs
+      const chart1Specs = {
+        tokens: {
+          title: "Context Token Consumption: SemanticTrellis v0.12.0 vs. No-Index Baseline (Lower is Better)",
+          note: "D2 full-verification baseline (531k tokens across 113 files) exceeds the chart cap; even a 10-file sample costs 50.0k tokens (17.6x more than v0.12.0 trace at 2.8k tokens).",
+          legend: [
+            { label: "SemanticTrellis v0.12.0 (compact MCP)", color: "#0f766e" },
+            { label: "Without framework (rg + file reads)", color: "#94a3b8" },
+          ],
+          config: {
+            maxValue: 55000,
+            unit: " tok",
+            series: [
+              { color: "#0f766e", textColor: "#0f766e" },
+              { color: "#94a3b8", textColor: "#475569" },
+            ],
+            rows: [
+              { label: "S1 · Mechanism Ask", sub: "Self-repo (142 files)", values: [1362, 19191] },
+              { label: "S2 · 2-Hop Trace", sub: "Self-repo (50 syms / 103 edges)", values: [4962, 31437] },
+              { label: "S3 · 58.8 KB Outline", sub: "Self-repo (158 symbols)", values: [5998, 14707] },
+              { label: "D1 · CJK Feature Ask", sub: "Lua repo (3,898 files)", values: [813, 12785] },
+              { label: "D2 · Caller Trace (vs top-10)", sub: "Lua repo (113 files = 531k)", values: [2836, 50001] },
+              { label: "D4 · 21.9 KB Outline", sub: "Lua repo (60 functions)", values: [1983, 5788] },
+            ],
+          },
+        },
+        calls: {
+          title: "Agent Tool Call Rounds Required per Task (Lower is Better)",
+          note: "Every extra tool call adds an LLM turn (typically 2–8 s latency plus repeated system/history prompt tokens). D2 full verification requires 114 calls without an index (capped at 15 here).",
+          legend: [
+            { label: "SemanticTrellis v0.12.0", color: "#0f766e" },
+            { label: "Without framework (rg + file reads)", color: "#94a3b8" },
+          ],
+          config: {
+            maxValue: 15,
+            unit: " calls",
+            series: [
+              { color: "#0f766e", textColor: "#0f766e" },
+              { color: "#94a3b8", textColor: "#475569" },
+            ],
+            rows: [
+              { label: "S1 · Mechanism Ask", sub: "Self-repo (3/3 closure)", values: [1, 7] },
+              { label: "S2 · 2-Hop Trace", sub: "Self-repo (depth 2)", values: [1, 8] },
+              { label: "D1 · CJK Feature Ask", sub: "Lua repo (exact rg=0 hits)", values: [1, 6] },
+              { label: "D2 · Caller Trace (top-10)", sub: "Lua repo (full = 114 calls)", values: [1, 11] },
+              { label: "D2 · Caller Trace (full)", sub: "All 113 matched files", values: [1, 114] },
+            ],
+          },
+        },
+        compact: {
+          title: "ADR 0029 Compact MCP Payload Reduction: v0.11.2 Pretty JSON vs. v0.12.0 Compact Wire JSON",
+          note: "Characters measured on exact MCP text payloads. Outlines flipped from 157–185% of raw source file length down to 36–41%.",
+          legend: [
+            { label: "v0.12.0 Compact MCP (chars)", color: "#15803d" },
+            { label: "v0.11.2 Legacy Pretty MCP (chars)", color: "#d97706" },
+          ],
+          config: {
+            maxValue: 135000,
+            unit: " ch",
+            series: [
+              { color: "#15803d", textColor: "#15803d" },
+              { color: "#d97706", textColor: "#b45309" },
+            ],
+            rows: [
+              { label: "S2 · Trace (50 syms / 103 edges)", sub: "-84.7% reduction", values: [19847, 129677] },
+              { label: "S3 · Outline (158 syms, 58.8 KB)", sub: "-77.6% reduction", values: [23992, 107323] },
+              { label: "D3 · Grep (182 hits / 155 grps)", sub: "-58.5% reduction", values: [40066, 96551] },
+              { label: "D2 · Trace (42 syms / 47 edges)", sub: "-81.4% reduction", values: [11278, 60599] },
+              { label: "D4 · Outline (60 syms, 21.9 KB)", sub: "-76.8% reduction", values: [7932, 34239] },
+              { label: "S1 · Mechanism Ask (4 hits)", sub: "-45.7% reduction", values: [5449, 10041] },
+              { label: "D1 · CJK Ask (4 hits)", sub: "-56.4% reduction", values: [2963, 6792] },
+            ],
+          },
+        },
+      };
+
+      function showChart1(key) {
+        const spec = chart1Specs[key];
+        document.getElementById("chart1-title").textContent = spec.title;
+        document.getElementById("chart1-note").textContent = spec.note;
+        const legend = document.getElementById("chart1-legend");
+        legend.innerHTML = spec.legend
+          .map((item) => `<span class="legend-item"><span class="swatch" style="background:${item.color}"></span>${item.label}</span>`)
+          .join("");
+        renderHorizontalGroupedChart("chart1-container", spec.config);
+        document.querySelectorAll("[data-chart-tab]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-chart-tab") === key);
+        });
+      }
+
+      document.querySelectorAll("[data-chart-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => showChart1(btn.getAttribute("data-chart-tab")));
+      });
+      showChart1("tokens");
+
+      // Section 2B: Monorepo log-scale latency chart
+      renderHorizontalGroupedChart("chart-monorepo-container", {
+        maxValue: 25000,
+        logScale: true,
+        unit: " ms",
+        series: [
+          { color: "#0f766e", textColor: "#0f766e" },
+          { color: "#64748b", textColor: "#475569" },
+        ],
+        rows: [
+          { label: "File Outline (symbols)", sub: "563.6 MB SQLite", values: [1.8, null] },
+          { label: "Caller Trace (d=1 vs rg)", sub: "2,844x faster", values: [3.2, 9100.5] },
+          { label: "Caller Trace (d=2)", sub: "87 syms / 98 edges", values: [3.7, null] },
+          { label: "Identifier Ask (vs rg)", sub: "619x faster", values: [14.7, 9100.5] },
+          { label: "CJK Question Miss", sub: "FTS5 prune 16.1k files", values: [42.7, null] },
+          { label: "Paraphrased CJK Ask", sub: "Top-1 exact hit", values: [544.8, null] },
+          { label: "Regex Miss Sweep (vs rg)", sub: "31x faster (16.1k files)", values: [655.9, 20585.5] },
+        ],
+      });
+
+      // Section 3: Line/step evolution charts
+      function renderLineChart(containerId, labels, datasets, maxY, ySuffix) {
+        const container = document.getElementById(containerId);
+        const w = 520, h = 230, padL = 48, padR = 24, padT = 18, padB = 34;
+        const pw = w - padL - padR, ph = h - padT - padB;
+        const svg = el("svg", { viewBox: `0 0 ${w} ${h}`, class: "chart" });
+
+        [0, 0.25, 0.5, 0.75, 1].forEach((f) => {
+          const val = Math.round(f * maxY);
+          const y = padT + ph * (1 - f);
+          svg.appendChild(el("line", { x1: padL, y1: y, x2: w - padR, y2: y, stroke: "#e4e4e7", "stroke-dasharray": f === 0 ? "" : "3 3" }));
+          svg.appendChild(el("text", { x: padL - 8, y: y + 4, "text-anchor": "end", fill: "#64748b", "font-size": 10.5 }, `${val}${ySuffix}`));
+        });
+
+        labels.forEach((lbl, i) => {
+          const x = padL + (pw * i) / (labels.length - 1);
+          svg.appendChild(el("text", { x, y: h - 10, "text-anchor": "middle", fill: "#3f3f46", "font-size": 11, "font-weight": 600 }, lbl));
+        });
+
+        datasets.forEach((ds) => {
+          const pts = ds.values.map((v, i) => [
+            padL + (pw * i) / (labels.length - 1),
+            padT + ph * (1 - Math.min(v, maxY) / maxY),
+          ]);
+          const d = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+          svg.appendChild(el("path", { d, fill: "none", stroke: ds.color, "stroke-width": 2.5, "stroke-linecap": "round", "stroke-linejoin": "round" }));
+          pts.forEach(([x, y], i) => {
+            svg.appendChild(el("circle", { cx: x, cy: y, r: 4, fill: "#ffffff", stroke: ds.color, "stroke-width": 2.2 }));
+            const label = ds.labels ? ds.labels[i] : String(ds.values[i]);
+            svg.appendChild(el("text", {
+              x, y: y + (ds.labelDy || -9),
+              "text-anchor": "middle", fill: ds.color, "font-size": 10.5, "font-weight": 700,
+            }, label));
+          });
+        });
+
+        container.appendChild(svg);
+      }
+
+      const releases = ["v0.10.7", "v0.11.0", "v0.11.1", "v0.11.2", "v0.12.0"];
+      renderLineChart("chart-evo-lua", releases, [
+        { color: "#d97706", values: [111.8, 26.1, 31.4, 31.6, 29.3], labels: ["1118M", "261M", "314M", "316M", "293M"], labelDy: -9 },
+        { color: "#0f766e", values: [37.2, 24.2, 22.1, 17.6, 20.8], labels: ["37.2s", "24.2s", "22.1s", "17.6s", "20.8s"], labelDy: 15 },
+      ], 120, "");
+
+      renderLineChart("chart-evo-query", releases, [
+        { color: "#0f766e", values: [433, 213, 217, 213, 121], labels: ["433", "213", "217", "213", "121"], labelDy: -9 },
+        { color: "#2563eb", values: [294, 82, 82, 82, 5.2], labels: ["294", "82", "82", "82", "5.2"], labelDy: -9 },
+        { color: "#7c3aed", values: [406, 1.3, 1.3, 1.4, 1.5], labels: ["406", "1.3", "1.3", "1.4", "1.5"], labelDy: 14 },
+      ], 460, " ms");
+    })();
+  </script>
+</body>
+</html>

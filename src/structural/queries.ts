@@ -74,9 +74,23 @@ export function resolveSymbolQuery(source: StructuralIndexSource, query: string)
   if (byId.length > 0) return byId;
   const mark = query.indexOf("#");
   if (mark < 0) {
+    // Erlang MFA notation: `battle_mgr:info_to_battle/2` or `info_to_battle/2`.
+    const arityMatch = /^(.+)\/(\d+)$/.exec(query);
+    if (arityMatch !== null) {
+      const baseQuery = arityMatch[1] ?? "";
+      const arity = Number(arityMatch[2]);
+      const baseHits = resolveSymbolQuery(reader, baseQuery);
+      const matchingArity = baseHits.filter(
+        (symbol) =>
+          symbol.callArity !== null &&
+          arity >= symbol.callArity.min &&
+          (symbol.callArity.max === null || arity <= symbol.callArity.max),
+      );
+      if (matchingArity.length > 0) return matchingArity;
+    }
     const byQualifiedName = reader.symbolsByQualifiedName(query);
     if (byQualifiedName.length > 0) return byQualifiedName;
-    // `Table:method` is how Lua writes and calls a method of `Table`.
+    // `Table:method` is how Lua and Erlang write and call a member of a module.
     const dotted = query.replace(/:+/g, ".");
     if (dotted !== query) {
       const byDottedName = reader.symbolsByQualifiedName(dotted);
@@ -462,6 +476,42 @@ interface ChainRoom {
   beyond: number;
 }
 
+/** Related names to walk together, sharing one limit for the returned graph. */
+export interface TraceQueries {
+  query: string;
+  also: readonly string[];
+  limit: number;
+}
+
+/**
+ * Give each name its first match before adding a second match for any name.
+ * A common bare name cannot crowd out a specific one. Aliases share a focus.
+ */
+function groupedFocus(reader: StructuralIndexReader, request: TraceQueries) {
+  const names = [...new Set([request.query, ...request.also])];
+  const matches = names.map((name) => resolveSymbolQuery(reader, name)
+    .sort((a, b) => a.id.localeCompare(b.id)));
+  const room = Math.max(names.length, Math.floor(request.limit));
+  const focus: StructuralSymbol[] = [];
+  const positions = new Map<string, number>();
+  const longest = Math.max(...matches.map((group) => group.length));
+  for (let i = 0; i < longest && focus.length < room; i += 1) {
+    for (const group of matches) {
+      const symbol = group[i];
+      if (!symbol || positions.has(symbol.id)) continue;
+      positions.set(symbol.id, focus.length);
+      focus.push(symbol);
+      if (focus.length >= room) break;
+    }
+  }
+  const queries = matches.map((group, i) => {
+    const indices = group.map((s) => positions.get(s.id)).filter((n) => n !== undefined);
+    const omitted = group.length - indices.length;
+    return { query: names[i]!, focus: indices, ...(omitted ? { omitted } : {}) };
+  });
+  return { focus, queries, ambiguous: matches.some((group) => group.length > 1) };
+}
+
 /**
  * Walks the references around the symbols a query names, one level at a time.
  * With `room`, the walk is a followed chain: past its first levels it goes on
@@ -474,7 +524,7 @@ interface ChainRoom {
  */
 function walkTrace(
   source: StructuralIndexSource,
-  query: string,
+  request: string | TraceQueries,
   direction: TraceDirection,
   depth: number,
   room: ChainRoom | null,
@@ -483,10 +533,13 @@ function walkTrace(
   const reader = structuralReader(source);
   const safeDepth = Math.max(0, Math.floor(depth));
   return reader.snapshot(() => {
-    const focus = given ?? resolveSymbolQuery(reader, query);
+    const query = typeof request === "string" ? request : request.query;
+    const group = typeof request === "string" ? undefined : groupedFocus(reader, request);
+    const focus = given ?? group?.focus ?? resolveSymbolQuery(reader, query);
     if (focus.length === 0) {
       return {
         query,
+        ...(group && { queries: group.queries }),
         direction,
         depth: room === null ? safeDepth : 0,
         found: false,
@@ -547,11 +600,12 @@ function walkTrace(
     const byId = reader.symbolsById([...selected]);
     return {
       query,
+      ...(group && { queries: group.queries }),
       direction,
       depth: room === null ? safeDepth : walked,
       found: true,
       // A given focus keeps the order its caller chose.
-      focus: given === undefined
+      focus: given === undefined && group === undefined
         ? [...focus].sort((left, right) => left.id.localeCompare(right.id))
         : [...focus],
       symbols: [...selected]
@@ -561,7 +615,7 @@ function walkTrace(
       edges: [...traversed.values()].sort((left, right) => left.id.localeCompare(right.id)),
       // Several symbols of one name are an ambiguous answer; a given focus
       // was never a name.
-      ambiguous: given === undefined && focus.length > 1,
+      ambiguous: group?.ambiguous ?? (given === undefined && focus.length > 1),
       suggestions: [],
     };
   });
@@ -570,7 +624,7 @@ function walkTrace(
 /** The symbols within `depth` references of the symbols a query names. */
 export function traceStructuralGraph(
   source: StructuralIndexSource,
-  query: string,
+  query: string | TraceQueries,
   direction: TraceDirection = "incoming",
   depth = 1,
 ): StructuralTrace {
@@ -622,7 +676,7 @@ export function traceStructuralSymbols(
  */
 export function followStructuralChain(
   source: StructuralIndexSource,
-  query: string,
+  query: string | TraceQueries,
   direction: TraceDirection,
   maxSymbols: number,
   maxBeyond: number = maxSymbols,

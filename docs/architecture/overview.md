@@ -171,12 +171,27 @@ answer once the returned source is enough. What an agent must read stands in
 their first 247 characters, because a host may show its model no more. See
 ADR 0041.
 
+An agent can name several related starting symbols in a trace. The names
+resolve in the same index snapshot and share one walk, with one copy of each
+symbol and edge. Each name identifies its own focus positions. The source
+budget goes to those definitions first, then their nearest neighbors.
+
 A trace follows callers upward and callees downward from its focus and does
 not turn around at a symbol it reached, so a shared helper does not pull in
 everything that uses it. Its source comes in reading order: the focus, then
 its nearest callers and callees in turn. Over MCP a trace returns that source
 within a budget, each caller around the line of its reference, and lists a
 bounded number of symbols, nearest first, with a count of the rest.
+
+Agent reads can add evidence during a query. A grep ranks matching
+declarations before the bounded selection and can show a short list of
+functions from a file whose opening comment matched. A trace can include
+matching numeric assignments and short local feature directives. For a
+method named with a numeric suffix, a resolved call in the same class can
+lead to verified source that assembles the method name. This evidence
+shares the source budget. A grouped trace can also show possible calls
+to one of its methods. These hints never add graph edges or change the index.
+See [ADR 0056](../adr/0056-evidence-for-agent-reads.md).
 
 A trace takes a given number of levels and can then follow the chain. A
 followed chain is walked level after level until it ends or has reached more

@@ -35,24 +35,33 @@ export const AGENT_TRACE_SYMBOLS = 30;
 // agent asked for the next in a request of its own; two took 1.8 requests out
 // of a session of 9.9. See ADR 0053.
 export const AGENT_TRACE_DEPTH = 2;
+export const AGENT_TRACE_ADDITIONAL_NAMES = 7;
 export const AGENT_TRACE_DIRECTION: TraceDirection = "both";
 
 export const AGENT_GREP_LIMIT = 2_000;
-export const AGENT_GREP_HITS_PER_GROUP = 50;
-export const AGENT_GREP_HIT_CHARACTERS = 40_000;
+// A generated table can otherwise consume the entire first response.
+// Omitted hits remain counted, and callers can raise each limit separately.
+export const AGENT_GREP_HITS_PER_GROUP = 6;
+export const AGENT_GREP_HIT_CHARACTERS = 6_000;
+export const AGENT_GREP_SOURCE_CHARACTERS = 8_000;
 export const AGENT_SOURCE_CHARACTERS = 20_000;
 export const AGENT_SYMBOL_SEARCH_LIMIT = 20;
 export const AGENT_ASK_LIMIT = 4;
 
 export interface AgentTraceOptions {
+  also?: readonly string[] | undefined;
   direction?: TraceDirection | undefined;
   depth?: number | undefined;
   limit?: number | undefined;
   includeBody?: boolean | undefined;
   maxSourceCharacters?: number | undefined;
+  repairStale?: boolean | undefined;
 }
 
 export async function agentTrace(root: string, query: string, options: AgentTraceOptions = {}) {
+  if (options.also && (options.also.length > AGENT_TRACE_ADDITIONAL_NAMES || options.also.some(name => !name.trim()))) {
+    throw new Error(`A trace accepts up to ${AGENT_TRACE_ADDITIONAL_NAMES} additional nonempty symbol names.`);
+  }
   return compactTrace(
     await traceProjectStructure(
       root,
@@ -61,7 +70,10 @@ export async function agentTrace(root: string, query: string, options: AgentTrac
       options.depth ?? AGENT_TRACE_DEPTH,
       false,
       {
+        also: options.also,
         includeBody: options.includeBody ?? true,
+        includeAssignments: true,
+        includeDispatch: true,
         maxSourceCharacters: options.maxSourceCharacters ?? AGENT_TRACE_SOURCE_CHARACTERS,
         focusLines: AGENT_TRACE_FOCUS_LINES,
         neighborLines: AGENT_TRACE_NEIGHBOR_LINES,
@@ -71,7 +83,7 @@ export async function agentTrace(root: string, query: string, options: AgentTrac
         // query as text; agents that were told to do so made no fewer requests
         // and read more. See ADR 0042.
         maxAnchors: 0,
-        repairStale: true,
+        repairStale: options.repairStale ?? true,
       },
     ),
   );
@@ -88,6 +100,7 @@ export interface AgentGrepOptions {
   contextLines?: number | undefined;
   includeBody?: boolean | undefined;
   maxSourceCharacters?: number | undefined;
+  repairStale?: boolean | undefined;
 }
 
 export async function agentGrep(root: string, pattern: string, options: AgentGrepOptions = {}) {
@@ -95,6 +108,7 @@ export async function agentGrep(root: string, pattern: string, options: AgentGre
     await grepStructure(root, pattern, {
       fixed: options.fixed ?? true,
       ignoreCase: options.ignoreCase ?? false,
+      preferDefinitions: true,
       ...(options.pathPrefix === undefined ? {} : { pathPrefix: options.pathPrefix }),
       ...(options.symbolKinds === undefined ? {} : { symbolKinds: options.symbolKinds }),
       limit: options.limit ?? AGENT_GREP_LIMIT,
@@ -102,9 +116,9 @@ export async function agentGrep(root: string, pattern: string, options: AgentGre
       maxHitCharacters: options.maxHitCharacters ?? AGENT_GREP_HIT_CHARACTERS,
       contextLines: options.contextLines ?? 0,
       includeBody: options.includeBody ?? false,
-      maxSourceCharacters: options.maxSourceCharacters ?? AGENT_SOURCE_CHARACTERS,
+      maxSourceCharacters: options.maxSourceCharacters ?? AGENT_GREP_SOURCE_CHARACTERS,
       refresh: false,
-      repairStale: true,
+      repairStale: options.repairStale ?? true,
     }),
   );
 }
@@ -113,6 +127,7 @@ export interface AgentFileSymbolsOptions {
   offset?: number | undefined;
   includeBody?: boolean | undefined;
   maxSourceCharacters?: number | undefined;
+  repairStale?: boolean | undefined;
 }
 
 // The budget of an outline is not an option here. A model that is shown one
@@ -123,7 +138,7 @@ export async function agentFileSymbols(root: string, file: string, options: Agen
       offset: options.offset ?? 0,
       includeBody: options.includeBody ?? false,
       maxSourceCharacters: options.maxSourceCharacters ?? AGENT_SOURCE_CHARACTERS,
-      repairStale: true,
+      repairStale: options.repairStale ?? true,
     }),
   );
 }
@@ -131,6 +146,7 @@ export async function agentFileSymbols(root: string, file: string, options: Agen
 export interface AgentSymbolSearchOptions {
   limit?: number | undefined;
   pathPrefix?: string | undefined;
+  repairStale?: boolean | undefined;
 }
 
 export async function agentSymbolSearch(root: string, query: string, options: AgentSymbolSearchOptions = {}) {
@@ -140,7 +156,7 @@ export async function agentSymbolSearch(root: string, query: string, options: Ag
       query,
       options.limit ?? AGENT_SYMBOL_SEARCH_LIMIT,
       false,
-      true,
+      options.repairStale ?? true,
       options.pathPrefix ?? null,
     ),
   );
@@ -152,6 +168,7 @@ export interface AgentAskOptions {
   includeBody?: boolean | undefined;
   fullBody?: boolean | undefined;
   maxSourceCharacters?: number | undefined;
+  repairStale?: boolean | undefined;
 }
 
 export async function agentAsk(root: string, query: string, options: AgentAskOptions = {}) {
@@ -165,7 +182,7 @@ export async function agentAsk(root: string, query: string, options: AgentAskOpt
         ? {}
         : { maxSourceCharacters: options.maxSourceCharacters }),
       refresh: false,
-      repairStale: true,
+      repairStale: options.repairStale ?? true,
     }),
   );
 }

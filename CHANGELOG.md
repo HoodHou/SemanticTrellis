@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- Trace related names in a single indexed read with MCP `also` or repeated
+  `strellis trace --agent --also` options. The result maps names to focus
+  symbols and shares one source budget across the whole call chain.
+  See [ADR 0055](docs/adr/0055-group-related-trace-names.md).
+- Source excerpts now cite only the lines that fit the character budget.
+  Traces, outlines and answers reuse the lines of a file within a read.
+- MCP grep instructions spell out literal matching and how to request a
+  regular expression for alternatives.
+- Agent searches prioritize named handlers, numeric dispatch sites and
+  file descriptions. They list six hits per symbol by default, within
+  6,000 characters of hits and 8,000 of optional source. Raise the limits
+  explicitly for exhaustive reads. A trace can show same-file numeric
+  assignments, local feature directives and evidence for numeric dispatch
+  inside its existing source budget. Possible calls stay separate from
+  resolved references.
+  See [ADR 0056](docs/adr/0056-evidence-for-agent-reads.md).
+
 ## 0.18.0 - 2026-12-10
 
 ### Added

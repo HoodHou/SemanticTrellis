@@ -1,5 +1,9 @@
-import type { GraphSearchHit } from "../domain/query.js";
-import { searchGraph } from "../domain/query.js";
+import {
+  curatedContextForPaths,
+  searchGraph,
+  type CuratedPathContext,
+  type GraphSearchHit,
+} from "../domain/query.js";
 import type {
   StructuralBuildMetrics,
   StructuralSymbolSearchHit,
@@ -34,6 +38,7 @@ export interface StructuralAskResult extends StructuralSymbolSearchResult {
   sourceContexts: StructuralSymbolSource[];
   calleeCruxes: StructuralSymbolSource[];
   curatedNodes: GraphSearchHit[];
+  curatedContext?: CuratedPathContext | undefined;
 }
 
 function curatedSources(graph: Awaited<ReturnType<typeof loadGraph>>): Map<string, string[]> {
@@ -118,6 +123,11 @@ export async function askProject(
         : Math.min(1_600, Math.floor(totalSourceCharacters * 0.34));
       const calleeBudget = desiredCalleeBudget >= 80 ? desiredCalleeBudget : 0;
       const primaryBudget = totalSourceCharacters - calleeBudget;
+      const curatedNodes = searchGraph(graph, query, 2);
+      const curatedContext = curatedContextForPaths(graph, [
+        ...hits.map((hit) => hit.symbol.path),
+        ...curatedNodes.flatMap((hit) => hit.node.sources.map((source) => source.path)),
+      ]) ?? undefined;
       return {
         query,
         hits,
@@ -145,7 +155,8 @@ export async function askProject(
           },
           hashes,
         ),
-        curatedNodes: searchGraph(graph, query, 2),
+        curatedNodes,
+        ...(curatedContext === undefined ? {} : { curatedContext }),
         build,
       };
     },

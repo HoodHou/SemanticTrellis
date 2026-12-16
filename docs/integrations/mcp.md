@@ -87,8 +87,8 @@ curation need full mode. See
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
 | Tools | 28 | 6 |
-| Tool list, characters | 75,003 | 4,801 |
-| Of which names, descriptions, and input schemas | 17,762 | 4,115 |
+| Tool list, characters | 75,375 | 4,853 |
+| Of which names, descriptions, and input schemas | 17,814 | 4,167 |
 | A result | text and structured content | text |
 
 ## Tracing a call chain
@@ -98,9 +98,52 @@ symbol is reached and what it calls. One call returns the edges, the symbols
 on them, and their source, so an agent does not have to search for the name
 and then read each file.
 
+When you already know related names, put them in one call so their shared
+callers, callees and source appear once. This request starts from a UI event
+and two known handlers on its path.
+
+```json
+{"query":"View.onClick","also":["Bridge.submit","Session.Submit"]}
+```
+
+The names share one graph, symbol limit and source budget. `trace.queries`
+maps each distinct input to zero-based positions in `trace.symbols`. An empty
+`focus` means that name missed. Multiple positions mean several matches.
+Aliases share positions. The first match of every name gets a place before
+additional matches, even with a smaller `limit`. A name's `omitted` counts
+matches left out of the walk. `trace.omittedSymbols` counts reached neighbors
+left out of the result. The source budget is shared across the focus symbols
+first, then spent on their nearest neighbors.
+
+For grouped lookups, `found` means at least one name matched and `ambiguous`
+means at least one name matched multiple symbols. Trace a single name to
+investigate a miss or a symbol without callers in isolation. Each edge
+requires a resolved reference, including between requested names.
+See [ADR 0055](../adr/0055-group-related-trace-names.md).
+
+When an excerpt uses an upper-case name or an explicit numeric constant,
+`source.assignments` may list assignments elsewhere in its file.
+`source.directives` can include a short, complete block of local feature
+definitions used in a conditional branch. Each item has its original
+`text` and one-based `line`. Together they use at most 480 characters or
+10% of the source budget, whichever is smaller. Check scope and active
+build flags before interpreting a runtime value.
+
+For a method such as `Worker.Finish_42`, `trace.dispatchCandidate` can
+show where another method of the same class passes `42` to a call. The
+resolved target must contain the literal prefix `"Finish_"` followed by
+concatenation. `site` gives the source line of the call, `target` the
+implementation, and `quotedMembers` short same-owner methods named in
+strings in that implementation. Use those snippets to check how the
+runtime dispatch works. Only the call from the site to the target is
+resolved. This optional evidence uses at most 1,200 characters left after
+the trace excerpts. Setting `includeBody: false` suppresses all of these
+supplementary snippets.
+
 | Input | Default | Meaning |
 |---|---|---|
 | `direction` | `both` | `incoming` for callers, `outgoing` for callees. Words such as `in`, `callers`, and `upstream`, or `out`, `callees`, and `downstream`, are taken for them |
+| `also` | none | Up to seven related names or ids to include in this trace |
 | `depth` | 2 | Levels to follow from the focus on each side |
 | `limit` | 30 | Symbols to list, nearest to the focus first |
 | `includeBody` | true | Return source |
@@ -213,49 +256,52 @@ A trace still answers where there is no edge to follow:
   held everywhere leaves a lot. The owner is what a reader would look up
   next to tell the two apart.
 
-Mentions are text, not edges: nothing says that a line means this symbol and
-not another of the same name. They are searched only when callers were asked
-for (`direction` is not `outgoing`, `depth` is at least 1) and the whole trace
-found none, and not in a repository of more than 20,000 indexed files. The
-search reads only the files whose indexed words include the name. See
+Mentions are textual clues. Check for other symbols of the same name.
+They are searched when callers were requested, the depth is positive and
+the repository has at most 20,000 indexed files. A single-name trace
+searches for them when it found no callers. A group that includes source
+can also show up to three possible receiver calls to one method with no
+incoming references, even when other methods have callers. This fallback
+requires the method name to occur in two to 24 files and skips names
+with more than 12 matching lines. The search reads only the files whose
+indexed words include the name. See
 [ADR 0038](../adr/0038-a-trace-without-callers-still-answers.md),
 [ADR 0044](../adr/0044-a-trace-shows-what-it-rests-on.md), and
 [ADR 0049](../adr/0049-index-the-words-of-each-file.md).
 
 ## Rules for the agent
 
-What a session costs an agent grows with the requests it makes, far more than
-with the size of the results. In an agent test in a private repository a
-request cost about 25,400 tokens that no result changes, and a session made 8
-to 10 requests.
+Model requests and tool invocations are different units. An agent can
+issue several independent calls in one request. Waiting for each answer
+before deciding what to look up next carries the conversation history
+into another request, including any cached input. In the controlled
+read-only experiment in ADR 0056, the first request averaged about
+19,800 input tokens. The amount depends on the host and tool configuration.
 
-The server says how to ask in its instructions:
+The server includes this guidance in its instructions.
 
-> Send together every call you can already write, not one at a time. Answer
-> once the returned source is enough.
+> Send all independent calls at once. Prefer defaults. Stay on the
+> requested path. Skip steps already shown. Cite briefly.
 
-With these two sentences, six sessions that trace first made 8.0 requests
-where they had made 9.8, and cost 16% fewer tokens for the same answers.
+In the earlier single-name experiment in ADR 0041, asking for independent
+calls together reduced requests from 9.8 to 8.0 over six sessions.
 
 A host may show its model only the start of a server's instructions. Codex CLI
 0.173.0 shows 250 characters of them, the last three of them dots, and shows no
-tool description before the first call. The instructions of query mode are 242
-characters for that reason; in full mode the approval rule, the tools, and the
-first of the two sentences fit.
+tool description before the first call. The query instructions fit in 241
+characters. In full mode the approval rule, tool choices and batching advice
+fit before the cut.
 
 A rule in the rule file of the host, such as `AGENTS.md` or `CLAUDE.md`, is
-read with every task. A rule of this content made 7.3 requests in the same
-test:
+read with every task. A rule can also explain how to use a grouped trace.
 
 ```text
-When you search this repository, send every query you can already write in the
-same round, in one script or one message, not one call a round. With a function
-name, call semantic_trellis_trace first, one trace for each name. With only a
-description or a number, send the greps for every candidate keyword together,
-then trace the names they find together. A trace returns each symbol with its
-source: after reading it, send together whatever is still unexplained. Answer
-once the evidence is enough; do not spend a round confirming what you have
-already read.
+Send independent calls together. When you know a function name, trace it.
+Use the trace's also array for known endpoints still missing, up to seven. For a
+description or a number, search the candidate keywords together, then trace
+the relevant names. Check the returned source against the question. Read
+specific lines for a missing condition and trace again only for a missing
+relationship. Answer when the evidence covers the question.
 ```
 
 The test gave the rule in the language of its questions. Write it in the
@@ -371,13 +417,29 @@ directories with its own file. See
 ## Searching text
 
 `semantic_trellis_grep` returns the lines that match, grouped by the symbol
-they are in.
+they are in. The default search treats punctuation literally. To match
+either of two names, use `{"pattern":"openFile|closeFile","fixed":false}`.
 
 | Input | Default | Meaning |
 |---|---|---|
+| `fixed` | true | Set to false for regular expressions |
 | `limit` | 2,000 | Hits to list |
-| `maxHitCharacters` | 40,000 | Budget for the text of the listed hits and the ids of their groups; at most 400,000 |
-| `maxSourceCharacters` | 20,000 | Budget for returned source, when `includeBody` or `contextLines` asks for it |
+| `maxHitsPerGroup` | 6 | Maximum number of hits listed per symbol, up to 500 |
+| `maxHitCharacters` | 6,000 | Budget for hit text, symbol ids and optional trace targets, up to 400,000 |
+| `maxSourceCharacters` | 8,000 | Budget for source requested with `includeBody` or `contextLines` |
+
+For literal input the agent tools prioritize matching function names,
+numeric handlers, calls with that number and named assignments. A number
+inside a longer number still matches, with lower priority. Regex mode
+uses the same ranking when the pattern is a single literal. The first
+matching file header with another matching symbol can offer a sample
+of `callables` as `name:line`. Use the name to trace the entry. The
+sample uses space left after the hits and never displaces a hit.
+
+These limits apply to MCP and `strellis grep --agent`. To request the
+previous budgets, pass `maxHitsPerGroup: 50`, `maxHitCharacters: 40000`
+and `maxSourceCharacters: 20000`. The ordinary CLI and library defaults
+are unchanged. See [ADR 0056](../adr/0056-evidence-for-agent-reads.md).
 
 A hit carries at most 240 characters of its line. A longer line, as a bundled
 or generated file has, is cut to a window around the match, and the hit says
