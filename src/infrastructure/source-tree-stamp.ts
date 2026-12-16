@@ -2,6 +2,7 @@ import type { Dirent } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { compileDirectoryExclusions, isPathExcludedByDirectory } from "../domain/config.js";
 import { ignoredBy, parseIgnoreRules, type IgnoreScope } from "../domain/ignore-rules.js";
 import { incrementalDigest } from "./digest.js";
 
@@ -111,9 +112,7 @@ export async function walkSourceTree(
   options: SourceTreeStampOptions,
 ): Promise<SourceTreeStamp | null> {
   const started = performance.now();
-  const excluded = new Set<string>();
-  for (const name of options.excludeDirectories) excluded.add(name.toLowerCase());
-  excluded.add(GIT_DIRECTORY);
+  const excluded = compileDirectoryExclusions([...options.excludeDirectories, GIT_DIRECTORY]);
   const maxDirectories = options.maxDirectories ?? Number.POSITIVE_INFINITY;
   const ruleFiles = options.ignoreFiles === true ? IGNORE_RULE_FILES : [];
   const pending: PendingDirectory[] = [{ absolute: root, relative: "", scope: null }];
@@ -137,7 +136,7 @@ export async function walkSourceTree(
       // A symbolic link or junction is not a directory here, as in a scan.
       if (entry.isDirectory()) {
         names.push(`d:${entry.name}`);
-        if (excluded.has(entry.name.toLowerCase())) continue;
+        if (isPathExcludedByDirectory(relative, excluded)) continue;
         if (scope !== null && ignoredBy(scope, relative, true)) continue;
         directories += 1;
         if (directories > maxDirectories) {

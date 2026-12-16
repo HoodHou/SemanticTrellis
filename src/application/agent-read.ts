@@ -104,6 +104,7 @@ export interface AgentGrepOptions {
 }
 
 export async function agentGrep(root: string, pattern: string, options: AgentGrepOptions = {}) {
+  const repairStale = options.repairStale ?? true;
   return compactGrep(
     await grepStructure(root, pattern, {
       fixed: options.fixed ?? true,
@@ -118,7 +119,9 @@ export async function agentGrep(root: string, pattern: string, options: AgentGre
       includeBody: options.includeBody ?? false,
       maxSourceCharacters: options.maxSourceCharacters ?? AGENT_GREP_SOURCE_CHARACTERS,
       refresh: false,
-      repairStale: options.repairStale ?? true,
+      repairStale,
+      allowStale: !repairStale,
+      includeUnindexed: !repairStale,
     }),
   );
 }

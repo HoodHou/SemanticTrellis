@@ -77,6 +77,50 @@ export function isGeneratedLockfile(path: string): boolean {
   return GENERATED_LOCKFILES.has(name);
 }
 
+export interface DirectoryExclusionRules {
+  /** Single directory/file names (no `/`), lowercased. */
+  names: ReadonlySet<string>;
+  /** Repository-relative directory paths (containing `/`), normalized with `/` and lowercased. */
+  paths: readonly string[];
+}
+
+export function compileDirectoryExclusions(entries: Iterable<string>): DirectoryExclusionRules {
+  const names = new Set<string>();
+  const pathSet = new Set<string>();
+  for (const raw of entries) {
+    const normalized = raw
+      .replace(/\\/g, "/")
+      .trim()
+      .replace(/^\.\//, "")
+      .replace(/^\/+|\/+$/g, "")
+      .toLowerCase();
+    if (!normalized) continue;
+    if (normalized.includes("/")) pathSet.add(normalized);
+    else names.add(normalized);
+  }
+  return { names, paths: [...pathSet] };
+}
+
+export function isPathExcludedByDirectory(
+  relativePath: string,
+  rules: DirectoryExclusionRules,
+): boolean {
+  const normalized = relativePath
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/^\/+|\/+$/g, "")
+    .toLowerCase();
+  if (!normalized) return false;
+  const segments = normalized.split("/");
+  for (const segment of segments) {
+    if (rules.names.has(segment)) return true;
+  }
+  for (const prefix of rules.paths) {
+    if (normalized === prefix || normalized.startsWith(`${prefix}/`)) return true;
+  }
+  return false;
+}
+
 export function normalizeProjectId(name: string): string {
   const normalized = name
     .trim()

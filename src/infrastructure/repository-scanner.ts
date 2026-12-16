@@ -3,6 +3,11 @@ import { execFile } from "node:child_process";
 import { lstat, readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import {
+  compileDirectoryExclusions,
+  isPathExcludedByDirectory,
+  type DirectoryExclusionRules,
+} from "../domain/config.js";
 import type { FileRecord, SourcePolicy } from "../domain/model.js";
 import { walkSourceTree, type SourceTreeStamp } from "./source-tree-stamp.js";
 import { decodeSourceText } from "./text-decoder.js";
@@ -25,7 +30,8 @@ function toPosixPath(path: string): string {
 
 /** The source policy with its lookups built once for a whole scan. */
 interface ScanPolicy {
-  excludedDirectories: ReadonlySet<string>;
+  excludedDirectories: DirectoryExclusionRules;
+  rawExcludeDirectories: readonly string[];
   extensions: ReadonlySet<string>;
   maxFileBytes: number;
   /**
@@ -46,7 +52,8 @@ function scanPolicy(
   stamped: (name: string) => boolean = () => false,
 ): ScanPolicy {
   return {
-    excludedDirectories: new Set(policy.excludeDirectories.map((name) => name.toLowerCase())),
+    excludedDirectories: compileDirectoryExclusions(policy.excludeDirectories),
+    rawExcludeDirectories: policy.excludeDirectories,
     extensions: new Set(policy.extensions.map((extension) => extension.toLowerCase())),
     maxFileBytes: policy.maxFileBytes,
     sourcesOnly,
@@ -56,8 +63,7 @@ function scanPolicy(
 }
 
 function directoryAllowed(relativePath: string, policy: ScanPolicy): boolean {
-  const segments = toPosixPath(relativePath).split("/");
-  return !segments.some((segment) => policy.excludedDirectories.has(segment.toLowerCase()));
+  return !isPathExcludedByDirectory(relativePath, policy.excludedDirectories);
 }
 
 function extensionAllowed(relativePath: string, policy: ScanPolicy): boolean {
@@ -149,14 +155,14 @@ interface WalkedFiles {
 async function walkWantedFiles(root: string, policy: ScanPolicy): Promise<WalkedFiles> {
   const found: WalkEntry[] = [];
   const tree = await walkSourceTree(root, {
-    excludeDirectories: policy.excludedDirectories,
+    excludeDirectories: policy.rawExcludeDirectories,
     indexable: policy.stamped,
     // Git does not name the files of this tree; its ignore files say what to skip.
     ignoreFiles: true,
     onFile: ({ absolutePath, relativePath, entry }) => {
       if (entry.isSymbolicLink()) return;
-      // An excluded name is skipped as a directory and as a file, as Git paths are.
-      if (policy.excludedDirectories.has(entry.name.toLowerCase())) return;
+      // An excluded name or path is skipped as a directory and as a file, as Git paths are.
+      if (isPathExcludedByDirectory(relativePath, policy.excludedDirectories)) return;
       if (entry.isFile() && wanted(relativePath, policy)) found.push({ absolutePath, relativePath });
     },
   });

@@ -325,6 +325,7 @@ export const structuralGrepOutputSchema = z.object({
   symbolAttributionRate: z.number().min(0).max(1),
   curatedAttributionRate: z.number().min(0).max(1),
   queryDurationMs: z.number().nonnegative(),
+  staleFiles: z.array(z.string()).optional(),
   groups: z.array(
     z.object({
       symbol: z.string(),

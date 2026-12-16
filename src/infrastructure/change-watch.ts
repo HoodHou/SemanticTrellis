@@ -1,6 +1,11 @@
 import { readdirSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import {
+  compileDirectoryExclusions,
+  isPathExcludedByDirectory,
+  type DirectoryExclusionRules,
+} from "../domain/config.js";
 import { ignoredBy, ignoredWithAncestors, type IgnoreScope } from "../domain/ignore-rules.js";
 
 /**
@@ -69,16 +74,17 @@ export type ChangeKind = "none" | "content" | "shape";
 export function classifyChange(
   eventType: string,
   name: string | null,
-  excluded: ReadonlySet<string>,
+  excluded: ReadonlySet<string> | DirectoryExclusionRules,
   indexable: (name: string) => boolean,
   ignoreRules: IgnoreScope | null = null,
 ): ChangeKind {
   if (name === null || name === "") return "shape";
   const path = name.replace(/\\/g, "/");
+  const rules: DirectoryExclusionRules = "names" in excluded
+    ? excluded
+    : compileDirectoryExclusions(excluded);
+  if (isPathExcludedByDirectory(path, rules)) return "none";
   const segments = path.split("/");
-  for (const segment of segments) {
-    if (excluded.has(segment.toLowerCase())) return "none";
-  }
   if (ignoredWithAncestors(ignoreRules, path)) return "none";
   if (eventType === "rename") return "shape";
   if (RULE_FILES.has(segments[segments.length - 1] ?? "")) return "shape";
@@ -114,9 +120,7 @@ export function supportsChangeWatch(platform: string = process.platform): boolea
  */
 export const watchChanges: ChangeWatchFactory = (root, options) => {
   if (!supportsChangeWatch()) return null;
-  const excluded = new Set(
-    [...options.excludeDirectories, ...ALWAYS_EXCLUDED].map((name) => name.toLowerCase()),
-  );
+  const excluded = compileDirectoryExclusions([...options.excludeDirectories, ...ALWAYS_EXCLUDED]);
   const watchers: FSWatcher[] = [];
   let lastChangeAt = Number.NEGATIVE_INFINITY;
   let lastShapeChangeAt = Number.NEGATIVE_INFINITY;
@@ -156,7 +160,7 @@ export const watchChanges: ChangeWatchFactory = (root, options) => {
     startedAt = performance.now();
     for (const entry of readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      if (excluded.has(entry.name.toLowerCase())) continue;
+      if (isPathExcludedByDirectory(entry.name, excluded)) continue;
       if (ignoredBy(ignoreRules, entry.name, true)) continue;
       start(join(root, entry.name), true, (eventType, name) => {
         report(eventType, name === null ? null : `${entry.name}/${name}`);

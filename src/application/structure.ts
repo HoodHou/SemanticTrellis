@@ -1,9 +1,15 @@
 import { performance } from "node:perf_hooks";
 import { readFile, stat } from "node:fs/promises";
 import { posix, resolve } from "node:path";
+import {
+  compileDirectoryExclusions,
+  isPathExcludedByDirectory,
+  type DirectoryExclusionRules,
+} from "../domain/config.js";
 import type { FileRecord, SourcePolicy, StructuralConfig } from "../domain/model.js";
 import {
   isStructuralDocumentLanguage,
+  STRUCTURAL_SCHEMA_VERSION,
   type FileContribution,
   type StructuralBuildMetrics,
   type StructuralBuildResult,
@@ -42,6 +48,7 @@ import {
 import {
   createStructuralStore,
   discardStructuralStore,
+  inspectStructuralStore,
   isUnreadableStructuralStore,
   openStructuralStore,
   type SqliteStructuralStore,
@@ -802,7 +809,7 @@ async function probeStaleness(
       return { stale: true, gitState };
     }
     policy ??= (await loadConfig(root)).source;
-    const excluded = new Set(policy.excludeDirectories.map((value) => value.toLowerCase()));
+    const excluded = compileDirectoryExclusions(policy.excludeDirectories);
     const untracked = new Set(gitState.untrackedPaths);
     const relevantTracked = gitState.changedPaths.filter((path) =>
       !untracked.has(path) &&
@@ -819,7 +826,7 @@ async function probeStaleness(
     const { createDefaultLanguageRegistry } = await import("../structural/registry.js");
     const registry = createDefaultLanguageRegistry();
     const allowed = (path: string): boolean =>
-      !path.split("/").some((segment) => excluded.has(segment.toLowerCase())) &&
+      directoryAllowed(path, excluded) &&
       registry.adapterFor(path) !== null;
     const untrackedPaths: string[] = [];
     for (const path of gitState.untrackedPaths) {
@@ -1009,8 +1016,8 @@ class PendingWrites {
   }
 }
 
-function directoryAllowed(path: string, excluded: ReadonlySet<string>): boolean {
-  return !path.split("/").some((segment) => excluded.has(segment.toLowerCase()));
+function directoryAllowed(path: string, excluded: DirectoryExclusionRules): boolean {
+  return !isPathExcludedByDirectory(path, excluded);
 }
 
 async function refreshFile(
@@ -1480,10 +1487,26 @@ async function openBuiltIndex(
   return { store, metrics: store.readOnly ? { ...metrics, readOnly: true } : metrics };
 }
 
-async function openOrBuildIndex(absoluteRoot: string, refresh: boolean): Promise<OpenIndex> {
+async function openOrBuildIndex(
+  absoluteRoot: string,
+  refresh: boolean,
+  allowBuild = true,
+): Promise<OpenIndex> {
   if (refresh) return openBuiltIndex(absoluteRoot);
   const store = openStructuralStore(absoluteRoot);
-  if (store === null) return openBuiltIndex(absoluteRoot);
+  if (store === null) {
+    if (!allowBuild) {
+      const info = inspectStructuralStore(absoluteRoot);
+      if (info.exists) {
+        const found = info.schemaVersion === null ? "unreadable" : `v${info.schemaVersion}`;
+        throw new Error(
+          `Structural index uses schema ${found} (expected v${STRUCTURAL_SCHEMA_VERSION}), ` +
+            `and --no-refresh prevents rebuilding. Run 'strellis structure' to rebuild.`,
+        );
+      }
+    }
+    return openBuiltIndex(absoluteRoot);
+  }
   try {
     if (store.header().complete) {
       const metrics = indexedMetrics(store, 0);
@@ -1494,6 +1517,12 @@ async function openOrBuildIndex(absoluteRoot: string, refresh: boolean): Promise
     throw error;
   }
   store.close();
+  if (!allowBuild) {
+    throw new Error(
+      "Structural index is incomplete, and --no-refresh prevents rebuilding. " +
+        "Run 'strellis structure' to rebuild.",
+    );
+  }
   return openBuiltIndex(absoluteRoot);
 }
 
@@ -1509,7 +1538,7 @@ async function openEnsuredIndex(
   if (repairStale && watchedTrees.has(absoluteRoot)) {
     await changeWitness(absoluteRoot).catch(() => null);
   }
-  const opened = await openOrBuildIndex(absoluteRoot, refresh);
+  const opened = await openOrBuildIndex(absoluteRoot, refresh, refresh || repairStale);
   // An index that cannot be written cannot be repaired: it answers as stored.
   if (refresh || !repairStale || opened.store.readOnly) return opened;
   let known: KnownStale;
