@@ -12,7 +12,7 @@ import type {
 import type { LanguageAdapter, LanguageExtractionInput } from "../../ports/language-adapter.js";
 import { compactPrefix } from "../compact-text.js";
 
-const VERSION = "erlang-v3";
+const VERSION = "erlang-v4";
 const EXTENSIONS = new Set([".erl", ".hrl"]);
 
 const DEFAULT_ERLANG_PROTO_SENDERS = new Set([
@@ -29,7 +29,8 @@ const DEFAULT_ERLANG_PROTO_HANDLERS = new Set([
   "handle_proto",
   "on_proto",
 ]);
-const ERLANG_CONFIG_MODULE = /^(?:data|cfg|config)_[a-z0-9_]+$/;
+const ERLANG_CONFIG_MODULE = /^(?:(?:data|cfg|config)_[a-z0-9_]+|[a-z0-9_]+_(?:data|cfg|config))$/;
+const ERLANG_CONFIG_PATH = /(?:^|\/)(?:data|cfg|config|server_data|fix_data)(?:\/|$)/i;
 const ERLANG_PROTO_RECORD = /^(?:m_\d+_to[sc]|(?:cs|sc|c2s|s2c)_[a-z0-9_]+)$/;
 
 type TokenKind =
@@ -703,8 +704,10 @@ function parseFunctionForm(form: readonly Token[]): ParsedFunctionForm | null {
     }
     if (arrowIndex < 0) continue;
     sawArrow = true;
-    headPatternTokens.push(...clause.slice(2, clauseClose));
-    bodyTokens.push(...clause.slice(clauseClose + 1));
+    // A clause of a generated data module can hold hundreds of thousands of tokens;
+    // spreading into Function.prototype.apply/push overflows the V8 call stack.
+    for (let k = 2; k < clauseClose; k += 1) headPatternTokens.push(clause[k]!);
+    for (let k = clauseClose + 1; k < clause.length; k += 1) bodyTokens.push(clause[k]!);
   }
 
   if (!sawArrow) return null;
@@ -1056,8 +1059,46 @@ function parseRecordFields(
   return fields;
 }
 
-const ERLANG_DATA_LOOKUP_FUNS = new Set(["get", "find", "row", "get_cfg", "get_data", "lookup"]);
+const ERLANG_DATA_LOOKUP_FUNS = new Set([
+  "get",
+  "find",
+  "row",
+  "get_cfg",
+  "get_data",
+  "get_row",
+  "get_info",
+  "get_config",
+  "lookup",
+  "cfg",
+]);
+const ERLANG_DATA_LOOKUP_PREFIX = /^(?:get|find|lookup|row|cfg)_[a-z0-9_]+$/;
+const ERLANG_EMPTY_ROW_ATOMS = new Set(["undefined", "false", "null", "nil", "none", "error"]);
 const ERLANG_GENERIC_ID_STEMS = new Set(["id", "row", "cfg", "config", "data", "key", "index", "seq", "uid"]);
+
+function isErlangDataLookupFn(name: string): boolean {
+  return ERLANG_DATA_LOOKUP_FUNS.has(name) || ERLANG_DATA_LOOKUP_PREFIX.test(name);
+}
+
+function decodeErlangBinaryBytes(inner: readonly Token[]): string | null {
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    const tok = inner[i]!;
+    if (tok.kind === "punct" && tok.text === ",") continue;
+    if (tok.kind !== "number") return null;
+    const n = Number(tok.value.replace(/_/g, ""));
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    bytes.push(n);
+  }
+  if (bytes.length === 0) return "";
+  try {
+    const decoded = Buffer.from(bytes).toString("utf8");
+    // Reject binary blobs containing control chars other than tab/newline.
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(decoded)) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
 
 function decodeErlangLiteral(slice: readonly Token[]): string | number | boolean | null {
   if (slice.length === 0) return null;
@@ -1079,64 +1120,188 @@ function decodeErlangLiteral(slice: readonly Token[]): string | number | boolean
     const n = -Number(slice[1].value.replace(/_/g, ""));
     return Number.isFinite(n) ? n : `-${slice[1].value}`;
   }
-  // Binary UTF-8 string: `<<"冰霜新星"/utf8>>` or `<<"text">>`
-  if (slice[0]?.text === "<<" && slice.at(-1)?.text === ">>" && slice[1]?.kind === "string") {
-    return slice[1].value;
+  // Binary UTF-8 string (`<<"冰霜新星"/utf8>>`, `<<"text">>`) or byte-array binary (`<<228,184,173>>`)
+  if (slice[0]?.text === "<<" && slice.at(-1)?.text === ">>") {
+    if (slice[1]?.kind === "string") return slice[1].value;
+    const decodedBytes = decodeErlangBinaryBytes(slice.slice(1, -1));
+    if (decodedBytes !== null) return decodedBytes;
   }
   return slice.map((t) => t.text).join("").slice(0, 200);
 }
 
+function decodeErlangClauseKey(keySlice: readonly Token[]): string | number | null {
+  if (keySlice.length === 0) return null;
+  // Single literal key or composite tuple/multi-arg key such as `(1001, 2)` or `({1001, 2})`
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  const pushPart = (slice: readonly Token[]): boolean => {
+    const trimmed = slice[0]?.text === "{" && slice.at(-1)?.text === "}" && slice.length > 2
+      ? slice.slice(1, -1)
+      : slice;
+    if (trimmed.length === 0) return false;
+    // Reject variable or wildcard patterns (`Id`, `_`, `_Key`)
+    for (const tok of trimmed) {
+      if (tok.kind === "var") return false;
+    }
+    const decoded = decodeErlangLiteral(trimmed);
+    if (decoded === null) return false;
+    const text = String(decoded).trim();
+    if (text.length === 0 || text.startsWith("_")) return false;
+    parts.push(text);
+    return true;
+  };
+  for (let i = 0; i < keySlice.length; i += 1) {
+    const t = keySlice[i]!;
+    if (t.kind === "punct") {
+      if (t.text === "(" || t.text === "[" || t.text === "{" || t.text === "<<") depth += 1;
+      else if (t.text === ")" || t.text === "]" || t.text === "}" || t.text === ">>") depth = Math.max(0, depth - 1);
+      else if (t.text === "," && depth === 0) {
+        if (!pushPart(keySlice.slice(start, i))) return null;
+        start = i + 1;
+      }
+    }
+  }
+  if (!pushPart(keySlice.slice(start))) return null;
+  if (parts.length === 1) {
+    const single = parts[0]!;
+    const numeric = Number(single);
+    return /^-?\d+(?:\.\d+)?$/.test(single) && Number.isFinite(numeric) ? numeric : single;
+  }
+  return parts.join(",");
+}
+
+function dataTableNameFor(moduleName: string, fnName: string): string {
+  if (ERLANG_DATA_LOOKUP_FUNS.has(fnName)) return moduleName;
+  const stem = fnName.replace(/^(?:get|find|lookup|row|cfg)_/, "");
+  if (!stem || moduleName.toLowerCase().includes(stem.toLowerCase())) return moduleName;
+  return `${moduleName}:${stem}`;
+}
+
 function extractErlangDataRows(
   form: readonly Token[],
-  tableName: string,
+  moduleName: string,
+  allowScalar: boolean,
 ): { rows: ConfigRowEntry[]; fields: Set<string> } {
   const rows: ConfigRowEntry[] = [];
   const fields = new Set<string>();
   const clauses = splitTopLevelClauses(form);
   for (const clause of clauses) {
     const head = clause[0];
-    if (head?.kind !== "atom" || !ERLANG_DATA_LOOKUP_FUNS.has(head.value)) continue;
+    if (head?.kind !== "atom" || !isErlangDataLookupFn(head.value)) continue;
     if (clause[1]?.text !== "(") continue;
     const paramClose = findMatching(clause, 1, "(", ")");
     if (paramClose < 0) continue;
-    const keySlice = clause.slice(2, paramClose);
-    const keyVal = decodeErlangLiteral(keySlice);
+    const keyVal = decodeErlangClauseKey(clause.slice(2, paramClose));
     if (keyVal === null) continue;
     const rowId = String(keyVal).trim();
-    if (rowId.length === 0 || rowId.startsWith("_") || /^[A-Z]/.test(rowId)) continue;
+    if (rowId.length === 0) continue;
 
-    // Locate top-level `->` and inspect returned map `#{...}` or record `#rec{...}`
+    // Locate top-level `->` and inspect returned body
     const arrowIndex = clause.findIndex((t, i) => i > paramClose && t.kind === "punct" && t.text === "->");
     if (arrowIndex < 0) continue;
     const body = clause.slice(arrowIndex + 1);
-    const braceOpen = body.findIndex((t, i) => {
+    if (body.length === 0) continue;
+    if (body.length === 1 && body[0]?.kind === "atom" && ERLANG_EMPTY_ROW_ATOMS.has(body[0].value)) continue;
+    if (body.length === 2 && body[0]?.text === "[" && body[1]?.text === "]") continue;
+
+    const tableName = dataTableNameFor(moduleName, head.value);
+    const rowObj: Record<string, unknown> = { id: keyVal };
+    if (!ERLANG_DATA_LOOKUP_FUNS.has(head.value)) rowObj._fn = head.value;
+    const searchParts: string[] = [tableName, moduleName, head.value, rowId];
+    let extractedFields = 0;
+
+    // 1. Map `#{k => v}` or Record `#rec{k = v}`
+    const mapOrRecordOpen = body.findIndex((t, i) => {
       if (t.kind !== "punct" || t.text !== "{") return false;
       const prev = body[i - 1];
       const prev2 = body[i - 2];
       return prev?.text === "#" || (prev?.kind === "atom" && prev2?.text === "#");
     });
-    if (braceOpen < 0) continue;
-    const braceClose = findMatching(body, braceOpen, "{", "}");
-    if (braceClose < 0) continue;
-
-    const entries = splitArgumentSlices(body, braceOpen, braceClose);
-    const rowObj: Record<string, unknown> = { id: keyVal };
-    const searchParts: string[] = [tableName, rowId];
-    for (const entry of entries) {
-      const sepIdx = entry.findIndex(
-        (t) => t.kind === "punct" && (t.text === "=>" || t.text === ":=" || t.text === "="),
-      );
-      if (sepIdx <= 0) continue;
-      const kTok = entry[0];
-      if (kTok === undefined) continue;
-      const fieldName = kTok.kind === "atom" || kTok.kind === "string" ? kTok.value : kTok.text;
-      const val = decodeErlangLiteral(entry.slice(sepIdx + 1));
-      if (val === null) continue;
-      fields.add(fieldName);
-      rowObj[fieldName] = val;
-      searchParts.push(`${fieldName} ${String(val)}`);
+    if (mapOrRecordOpen >= 0) {
+      const braceClose = findMatching(body, mapOrRecordOpen, "{", "}");
+      if (braceClose > mapOrRecordOpen) {
+        const entries = splitArgumentSlices(body, mapOrRecordOpen, braceClose);
+        for (const entry of entries) {
+          const sepIdx = entry.findIndex(
+            (t) => t.kind === "punct" && (t.text === "=>" || t.text === ":=" || t.text === "="),
+          );
+          if (sepIdx <= 0) continue;
+          const kTok = entry[0];
+          if (kTok === undefined) continue;
+          const fieldName = kTok.kind === "atom" || kTok.kind === "string" ? kTok.value : kTok.text;
+          const val = decodeErlangLiteral(entry.slice(sepIdx + 1));
+          if (val === null) continue;
+          fields.add(fieldName);
+          rowObj[fieldName] = val;
+          searchParts.push(`${fieldName} ${String(val)}`);
+          extractedFields += 1;
+        }
+      }
+    } else if (body[0]?.kind === "punct" && body[0].text === "[") {
+      // 2. Proplist `[{k, v}, ...]` or list constant
+      const bracketClose = findMatching(body, 0, "[", "]");
+      if (bracketClose > 1) {
+        const items = splitArgumentSlices(body, 0, bracketClose);
+        for (const item of items) {
+          if (item[0]?.text === "{" && item.at(-1)?.text === "}" && item.length >= 4) {
+            const pair = splitArgumentSlices(item, 0, item.length - 1);
+            if (pair.length === 2 && pair[0]?.[0] !== undefined) {
+              const kTok = pair[0][0];
+              const fieldName = kTok.kind === "atom" || kTok.kind === "string" ? kTok.value : kTok.text;
+              const val = decodeErlangLiteral(pair[1]!);
+              if (val !== null) {
+                fields.add(fieldName);
+                rowObj[fieldName] = val;
+                searchParts.push(`${fieldName} ${String(val)}`);
+                extractedFields += 1;
+              }
+            }
+          }
+        }
+        if (extractedFields === 0) {
+          const rawVal = decodeErlangLiteral(body.slice(0, bracketClose + 1));
+          if (rawVal !== null) {
+            fields.add("value");
+            rowObj.value = rawVal;
+            searchParts.push(String(rawVal));
+            extractedFields = 1;
+          }
+        }
+      }
+    } else if (body[0]?.kind === "punct" && body[0].text === "{") {
+      // 3. Raw tuple `{record_tag, val1, val2, ...}` or `{val1, val2, ...}`
+      const tupleClose = findMatching(body, 0, "{", "}");
+      if (tupleClose > 1) {
+        const elems = splitArgumentSlices(body, 0, tupleClose);
+        let colOffset = 0;
+        if (elems.length >= 2 && elems[0]?.length === 1 && elems[0][0]?.kind === "atom") {
+          rowObj._record = elems[0][0].value;
+          searchParts.push(elems[0][0].value);
+          colOffset = 1;
+        }
+        for (let idx = colOffset; idx < elems.length; idx += 1) {
+          const val = decodeErlangLiteral(elems[idx]!);
+          if (val === null) continue;
+          const fieldName = `col_${idx - colOffset + 1}`;
+          fields.add(fieldName);
+          rowObj[fieldName] = val;
+          searchParts.push(String(val));
+          extractedFields += 1;
+        }
+      }
+    } else if (allowScalar) {
+      // 4. Scalar / binary value constant (e.g., `get_const(max_lv) -> 100;`)
+      const scalar = decodeErlangLiteral(body);
+      if (scalar !== null && String(scalar).trim().length > 0) {
+        fields.add("value");
+        rowObj.value = scalar;
+        searchParts.push(String(scalar));
+        extractedFields = 1;
+      }
     }
-    if (Object.keys(rowObj).length > 1 || fields.size > 0) {
+
+    if (extractedFields > 0) {
       rows.push({
         tableName,
         rowId,
@@ -1246,7 +1411,8 @@ export class ErlangLanguageAdapter implements LanguageAdapter {
 
     const scopeOwnerId = moduleSymbol?.id ?? fileSymbol.id;
     const prefix = moduleName === null ? "" : `${moduleName}.`;
-    const isDataTableModule = moduleName !== null && ERLANG_CONFIG_MODULE.test(moduleName);
+    const isDataTableModule = moduleName !== null &&
+      (ERLANG_CONFIG_MODULE.test(moduleName) || ERLANG_CONFIG_PATH.test(input.path));
     const configRows: ConfigRowEntry[] = [];
     const dataFields = new Set<string>();
     let dataTableSymbol: StructuralSymbol | null = null;
@@ -1506,17 +1672,32 @@ export class ErlangLanguageAdapter implements LanguageAdapter {
         flushFunction();
         continue;
       }
-      if (isDataTableModule && moduleName !== null && ERLANG_DATA_LOOKUP_FUNS.has(fnForm.name)) {
-        const extracted = extractErlangDataRows(form, moduleName);
-        if (extracted.rows.length > 0) {
-          configRows.push(...extracted.rows);
+      if (moduleName !== null && isErlangDataLookupFn(fnForm.name)) {
+        const extracted = extractErlangDataRows(form, moduleName, isDataTableModule);
+        if (extracted.rows.length > 0 && (isDataTableModule || extracted.rows.length >= 2)) {
+          for (const row of extracted.rows) configRows.push(row);
           for (const field of extracted.fields) dataFields.add(field);
+          if (dataTableSymbol === null) {
+            dataTableSymbol = {
+              id: nextSymbolId("table", moduleName),
+              path: input.path,
+              name: moduleName,
+              qualifiedName: moduleName,
+              kind: "table",
+              span: moduleSymbol?.span ?? fileSymbol.span,
+              signature: `config table ${moduleName}`,
+              parentId: scopeOwnerId,
+              callArity: null,
+              partial: false,
+            };
+            symbols.push(dataTableSymbol);
+          }
         }
       }
       if (activeFn !== null && activeFn.name === fnForm.name && activeFn.arity === fnForm.arity) {
         activeFn.lastToken = fnForm.lastToken;
-        activeFn.bodyTokens.push(...fnForm.bodyTokens);
-        activeFn.headPatternTokens.push(...fnForm.headPatternTokens);
+        for (const token of fnForm.bodyTokens) activeFn.bodyTokens.push(token);
+        for (const token of fnForm.headPatternTokens) activeFn.headPatternTokens.push(token);
       } else {
         flushFunction();
         activeFn = {
@@ -1525,8 +1706,8 @@ export class ErlangLanguageAdapter implements LanguageAdapter {
           firstToken: fnForm.firstToken,
           lastToken: fnForm.lastToken,
           paramEndOffset: fnForm.paramEndOffset,
-          bodyTokens: [...fnForm.bodyTokens],
-          headPatternTokens: [...fnForm.headPatternTokens],
+          bodyTokens: fnForm.bodyTokens.slice(),
+          headPatternTokens: fnForm.headPatternTokens.slice(),
         };
       }
     }

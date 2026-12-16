@@ -2181,6 +2181,43 @@ function initialize(database: SqliteDatabase): void {
   }
 }
 
+export interface StoredStructuralIndexInfo {
+  exists: boolean;
+  schemaVersion: number | null;
+  matchesCurrent: boolean;
+}
+
+/**
+ * Inspects the on-disk structural index strictly read-only (no WAL creation,
+ * no schema initialization) so `--no-refresh` callers can distinguish a
+ * schema mismatch from an absent index without mutating disk.
+ */
+export function inspectStructuralStore(root: string): StoredStructuralIndexInfo {
+  const path = projectLayout(root).structuralIndexFile;
+  if (!existsSync(path)) {
+    return { exists: false, schemaVersion: null, matchesCurrent: false };
+  }
+  let database: SqliteDatabase | null = null;
+  try {
+    database = openStoredSqliteDatabase(path);
+    const appId = pragmaNumber(database, "application_id");
+    const version = pragmaNumber(database, "user_version");
+    return {
+      exists: true,
+      schemaVersion: version,
+      matchesCurrent: appId === APPLICATION_ID && version === STRUCTURAL_SCHEMA_VERSION,
+    };
+  } catch {
+    return { exists: true, schemaVersion: null, matchesCurrent: false };
+  } finally {
+    try {
+      database?.close();
+    } catch {
+      // Nothing more can be released.
+    }
+  }
+}
+
 /**
  * Opens the index for reading. Returns null when no index of the current
  * schema version exists; the caller builds one.

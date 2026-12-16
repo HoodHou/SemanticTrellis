@@ -346,9 +346,11 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             contextLines: optionalInteger(parsed, "--context-lines"),
             includeBody: parsed.flags.has("--include-body"),
             maxSourceCharacters: optionalInteger(parsed, "--max-source-characters"),
+            repairStale: !parsed.flags.has("--no-refresh"),
           })));
           return 0;
         }
+        const noRefresh = parsed.flags.has("--no-refresh");
         const result = await grepStructure(rootFrom(parsed.positionals[1]), pattern, {
           fixed: parsed.flags.has("--fixed") || !parsed.flags.has("--regex"),
           ignoreCase: parsed.flags.has("--ignore-case") || parsed.flags.has("-i"),
@@ -360,7 +362,9 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             : {}),
           limit: positiveInteger(parsed.options.get("--limit"), 2_000, "--limit"),
           refresh: parsed.flags.has("--refresh"),
-          repairStale: !parsed.flags.has("--no-refresh"),
+          repairStale: !noRefresh,
+          allowStale: noRefresh,
+          includeUnindexed: noRefresh || parsed.flags.has("--include-unindexed"),
           contextLines: positiveInteger(
             parsed.options.get("--context-lines"),
             0,

@@ -399,6 +399,9 @@ export function compactGrep(result: StructuralGrepResult) {
     symbolAttributionRate: result.symbolAttributionRate,
     curatedAttributionRate: result.curatedAttributionRate,
     queryDurationMs: result.queryDurationMs,
+    ...(result.staleFiles !== undefined && result.staleFiles.length > 0
+      ? { staleFiles: result.staleFiles }
+      : {}),
     ...readOnlyIndex(result),
     groups: result.groups.map((group) => ({
       symbol: group.symbolId,

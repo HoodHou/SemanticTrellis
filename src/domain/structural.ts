@@ -365,6 +365,8 @@ export interface StructuralGrepResult {
   queryDurationMs: number;
   /** Set as `StructuralBuildMetrics.readOnly` is. */
   readOnly?: true | undefined;
+  /** Paths whose disk content differed from the stored index during a stale-tolerant read. */
+  staleFiles?: string[] | undefined;
 }
 
 export interface StructuralSymbolSearchHit {
