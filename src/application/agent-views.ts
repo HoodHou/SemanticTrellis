@@ -1,3 +1,7 @@
+import type { CuratedPathContext } from "../domain/query.js";
+import type { StructuralBridgesResult } from "./bridges.js";
+import type { ProjectConfigQueryResult } from "./config-query.js";
+import type { ProjectImpactReport } from "./impact.js";
 import type {
   FileSymbolsResult,
   StructuralSymbolSource,
@@ -112,6 +116,25 @@ function readOnlyIndex(source: { readOnly?: true | undefined }): { readOnlyIndex
   return source.readOnly === true ? { readOnlyIndex: true } : {};
 }
 
+// The changed files a result names. After a large update a search can meet
+// hundreds of them; the ones the result shows something of come first.
+const STALE_FILES_LISTED = 20;
+
+/**
+ * The files whose text a read needed and that are no longer as they were
+ * indexed, and how many more there are; absent when it met none.
+ */
+function staleFiles(
+  result: { staleFiles?: string[] | undefined },
+): { staleFiles?: string[]; omittedStaleFiles?: number } {
+  const files = result.staleFiles ?? [];
+  if (files.length === 0) return {};
+  return {
+    staleFiles: files.slice(0, STALE_FILES_LISTED),
+    ...(files.length > STALE_FILES_LISTED ? { omittedStaleFiles: files.length - STALE_FILES_LISTED } : {}),
+  };
+}
+
 /** A symbol listed under the path of its file. */
 function compactFileSymbol(symbol: StructuralSymbol): CompactFileSymbol {
   return {
@@ -121,6 +144,37 @@ function compactFileSymbol(symbol: StructuralSymbol): CompactFileSymbol {
     ...signature(symbol),
     ...(symbol.id === regularSymbolId(symbol) ? {} : { id: symbol.id }),
     ...(symbol.partial ? { partial: true as const } : {}),
+  };
+}
+
+function compactCurated(context: CuratedPathContext | undefined) {
+  if (context === undefined) return {};
+  if (context.nodes.length === 0 && context.invariants.length === 0 && context.skills.length === 0) {
+    return {};
+  }
+  return {
+    curated: {
+      ...(context.nodes.length > 0
+        ? {
+          nodes: context.nodes.map((n) => ({
+            id: n.id,
+            name: n.name,
+            kind: n.kind,
+            ...(n.locked ? { locked: true as const } : {}),
+          })),
+        }
+        : {}),
+      ...(context.invariants.length > 0
+        ? {
+          invariants: context.invariants.map((inv) => ({
+            id: inv.id,
+            name: inv.name,
+            summary: inv.summary,
+          })),
+        }
+        : {}),
+      ...(context.skills.length > 0 ? { skills: context.skills } : {}),
+    },
   };
 }
 
@@ -139,6 +193,8 @@ export function compactFileSymbols(result: FileSymbolsResult) {
       : {}),
     symbols: result.symbols.map(compactFileSymbol),
     sourceContexts: result.sourceContexts.map(compactSource),
+    ...staleFiles(result),
+    ...compactCurated(result.curatedContext),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
   };
@@ -185,7 +241,13 @@ export interface CompactTraceSymbol {
   /** Further such members that are not listed. */
   omittedThrough?: number;
   /** `lines` is given only when the text is not the whole symbol. */
-  source?: { lines?: [number, number]; text: string; truncated?: true };
+  source?: {
+    lines?: [number, number];
+    text: string;
+    truncated?: true;
+    assignments?: StructuralSymbolSource["assignments"];
+    directives?: StructuralSymbolSource["directives"];
+  };
 }
 
 const spaces = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -277,10 +339,11 @@ export function compactTrace(result: TraceResult) {
     return output;
   };
   const through = new Map(result.through.map((path) => [path.symbolId, path]));
-  const sources = new Map(result.sourceContexts.map((source) => [source.symbolId, source.context]));
+  const sources = new Map(result.sourceContexts.map((source) => [source.symbolId, source]));
   const focus = new Set(trace.focus.map((symbol) => symbol.id));
   const symbols = traceReadingOrder(trace).map(({ symbol }): CompactTraceSymbol => {
-    const context = sources.get(symbol.id);
+    const source = sources.get(symbol.id);
+    const context = source?.context;
     const fromDeclaration = context !== undefined && context.startLine <= symbol.span.startLine;
     const whole = fromDeclaration && context.endLine === symbol.span.endLine && !context.truncated;
     // A source that starts at the declaration and holds all of it says the
@@ -305,6 +368,8 @@ export function compactTrace(result: TraceResult) {
           source: {
             ...(whole ? {} : { lines: [context.startLine, context.endLine] as [number, number] }),
             text: context.text,
+            ...(source?.assignments && { assignments: source.assignments }),
+            ...(source?.directives && { directives: source.directives }),
             ...(context.truncated ? { truncated: true as const } : {}),
           },
         }),
@@ -316,11 +381,13 @@ export function compactTrace(result: TraceResult) {
   return {
     trace: {
       query: trace.query,
+      ...(trace.queries && { queries: trace.queries }),
       direction: trace.direction,
       depth: trace.depth,
       found: trace.found,
       ambiguous: trace.ambiguous,
       symbols,
+      ...(result.dispatch && { dispatchCandidate: result.dispatch }),
       // Symbols the trace reached that are farther from the focus than the
       // ones listed; absent when every symbol is listed.
       ...(result.omittedSymbols > 0 ? { omittedSymbols: result.omittedSymbols } : {}),
@@ -340,6 +407,8 @@ export function compactTrace(result: TraceResult) {
         score: suggestion.score,
       })),
     },
+    ...staleFiles(result),
+    ...compactCurated(result.curatedContext),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
   };
@@ -354,10 +423,14 @@ export function compactGrep(result: StructuralGrepResult) {
     symbolAttributionRate: result.symbolAttributionRate,
     curatedAttributionRate: result.curatedAttributionRate,
     queryDurationMs: result.queryDurationMs,
+    ...staleFiles(result),
+    ...(result.unindexedTruncated === true ? { unindexedTruncated: true as const } : {}),
+    ...(result.unlistedFiles === undefined ? {} : { unlistedFiles: result.unlistedFiles }),
     ...readOnlyIndex(result),
     groups: result.groups.map((group) => ({
       symbol: group.symbolId,
       inDegree: group.inDegree,
+      ...(group.callables && { callables: group.callables }),
       ...(group.curatedNodeIds.length === 0 ? {} : { curatedNodeIds: group.curatedNodeIds }),
       // The hit count of a group is the length of `hits` unless some were cut.
       ...(group.truncatedHits === 0
@@ -405,9 +478,27 @@ export function compactSymbolSearch(result: StructuralSymbolSearchResult) {
   return {
     query: result.query,
     hits: compactHits(result),
+    ...staleFiles(result),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
   };
+}
+
+/** These three results say each fact once already; only the metrics of the index go. */
+function withoutMetrics<T extends { build: StructuralBuildMetrics }>({ build, ...answer }: T) {
+  return { ...answer, ...refreshed(build), ...readOnlyIndex(build) };
+}
+
+export function compactConfigQuery(result: ProjectConfigQueryResult) {
+  return withoutMetrics(result);
+}
+
+export function compactBridges(result: StructuralBridgesResult) {
+  return withoutMetrics(result);
+}
+
+export function compactImpact(result: ProjectImpactReport) {
+  return withoutMetrics(result);
 }
 
 export function compactAsk(result: StructuralAskResult) {
@@ -416,7 +507,9 @@ export function compactAsk(result: StructuralAskResult) {
     hits: compactHits(result),
     sourceContexts: result.sourceContexts.map(compactSource),
     calleeCruxes: result.calleeCruxes.map(compactSource),
+    ...staleFiles(result),
     curatedNodes: result.curatedNodes,
+    ...compactCurated(result.curatedContext),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
   };

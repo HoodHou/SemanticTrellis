@@ -6,6 +6,7 @@ import {
   loadReviewQueue,
   loadSnapshot,
 } from "../infrastructure/project-store.js";
+import { withStoredStructuralIndex } from "./structure.js";
 
 export interface ProjectStatus {
   projectId: string;
@@ -16,6 +17,21 @@ export interface ProjectStatus {
   nodes: number;
   edges: number;
   pendingReviews: number;
+  /**
+   * Files that an adapter reads and that `source.extensions` keeps out of the
+   * structural index, counted by extension at its last scan. Left out when
+   * there are none.
+   */
+  unlistedFiles?: Record<string, number> | undefined;
+}
+
+/** What the last scan left out. The index is disposable, so a broken one says nothing. */
+async function storedUnlistedFiles(root: string): Promise<Record<string, number>> {
+  try {
+    return await withStoredStructuralIndex(root, (index) => index?.header().unlistedFiles ?? {});
+  } catch {
+    return {};
+  }
 }
 
 export async function projectStatus(root: string): Promise<ProjectStatus> {
@@ -25,6 +41,7 @@ export async function projectStatus(root: string): Promise<ProjectStatus> {
   const queue = await loadReviewQueue(root);
   const bootstrapSession = await loadAgentBootstrapSession(root);
   const bootstrapStatus = bootstrapSession === null ? null : agentBootstrapStatus(bootstrapSession);
+  const unlistedFiles = await storedUnlistedFiles(root);
   return {
     projectId: config.projectId,
     bootstrapped: snapshot !== null,
@@ -34,5 +51,6 @@ export async function projectStatus(root: string): Promise<ProjectStatus> {
     nodes: graph.nodes.length,
     edges: graph.edges.length,
     pendingReviews: queue.items.length,
+    ...(Object.keys(unlistedFiles).length > 0 ? { unlistedFiles } : {}),
   };
 }

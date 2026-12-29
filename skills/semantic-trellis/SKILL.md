@@ -1,6 +1,6 @@
 ---
 name: semantic-trellis
-description: Use before grep or reading files whenever a repository has a `.semantic-trellis/` folder and the question is about how its code connects - who calls a function or method, what it calls, what a change would affect one or two levels up, or which code handles a feature, message text, or protocol number. Also use when the user names SemanticTrellis or strellis. Runs the `strellis` CLI, whose trace returns a function with its callers, its callees, and their source in one command, for C#, Lua, Python, TypeScript, and JavaScript.
+description: Use before grep or reading files whenever a repository has a `.semantic-trellis/` folder and the question is about how its code connects - who calls a function or method, what it calls, what a change would affect one or two levels up, how much review it needs, which code handles a feature, message text, or protocol number, or what a configuration table holds and which code reads it. Also use when the user names SemanticTrellis or strellis. Runs the `strellis` CLI, whose trace returns a function with its callers, its callees, and their source in one command, for C#, Lua, Python, Erlang, TypeScript, and JavaScript.
 ---
 
 # SemanticTrellis
@@ -13,7 +13,8 @@ and Lua repository, agents that traced first used about 30% fewer tokens and
 half the tool calls for answers of the same quality.
 
 Every read prints one line of JSON with `--agent`. Run the commands from the
-repository root; each also takes the repository path as its second argument.
+repository root; each also takes the path of the repository, after its query
+where it has one.
 
 ## Setup
 
@@ -33,6 +34,13 @@ works; do not spend a request on checking first.
   built, so files changed since then are not seen. Where the index is missing
   or the result is out of date, ask the user to run `strellis structure`
   where it can write, and read files directly meanwhile.
+- **`staleFiles`:** these files changed after the index was built, and the
+  read could not refresh it. Except in a grep, their source is missing from
+  the result, and the lines given for them can be off. Open them directly.
+- **`unlistedFiles`, or "No .erl file is indexed":** the project was set up
+  by a version that did not read this file type yet. Search those files
+  directly, and tell the user that `strellis init --add-extensions .erl,.hrl`
+  indexes them. It changes the versioned config, so ask before running it.
 
 ## Which read answers which question
 
@@ -42,20 +50,24 @@ works; do not spend a request on checking first.
 | Only a description, message text, protocol number, config key, or UI string | `strellis grep "<exact text>" --agent`, then trace the symbols it names |
 | A concept with no literal text to search for | `strellis ask "<words>" --agent` |
 | A file whose contents you need to see | `strellis symbols <path> --agent` |
+| A configuration table, a row id, or a text of a row | `strellis query-config --table <name> --id <row id> --agent`, or `--query "<words>"` |
+| One side of a protocol, a table name, or a C# method that Lua may replace | `strellis bridges --target <name> --agent` lists who sends, handles, reads, or replaces it |
+| Changed files, and the question how much review they need | `strellis impact --files <path>,<path> --agent` |
 | Words that should rank symbol names | `strellis search-symbols "<words>" --agent` |
 
 A name can be an id from an earlier result (`<path>#<kind>:<qualified name>`),
-a qualified name, the end of one (`Session.Submit`), or a Lua method with its
-colon (`Proxy:Send`). A trace needs a name: a text that names no symbol is a
-miss, so search text with grep.
+a qualified name, the end of one (`Session.Submit`), a Lua method with its
+colon (`Proxy:Send`), or an Erlang function (`login:handle/2`). A trace needs a
+name: a text that names no symbol is a miss, so search text with grep.
 
 ## How to read a repository
 
 1. **Trace first when you have a name.** A trace goes two levels both ways:
    callers upward and callees downward, the focus with up to 120 lines of
    source and every other symbol with up to 30, about three file reads in all.
-   When a grep or ask names the functions you need, trace all of them in the
-   next call.
+   Start with one name. If another endpoint is already known and still
+   missing, use `strellis trace View.onClick --also Bridge.submit --agent`
+   so shared symbols and source appear once. Add up to seven names.
 2. **Send together every command you can already write.** Put them in one
    shell call, separated by `;`. What a session costs grows with the requests
    it makes far more than with the size of the results.
@@ -63,20 +75,23 @@ miss, so search text with grep.
    already bounds: a trace carries at most 8,000 characters of source. Do not
    pipe it through `head`, `cut`, or `Select-Object`. A cut line loses the
    source at its end and sends you back to the files, one request at a time.
-4. **Read the returned source before asking for more.** Trace again only a
-   symbol whose source did not come back, never one you already have. After
-   reading, send together whatever is still unexplained.
-5. **Cross a language boundary with the name the source shows.** A Lua call
-   into a C# bridge, a handler registered under a string, or a message id is
-   not a resolved edge. Take the name or value from the returned source, and
-   trace or grep it on the other side.
-6. **Read files only for what the index cannot show**, such as a constant, a
-   configuration value, or a branch the trace cut. Read the lines you need.
+4. **Read the returned source before asking for more.** For a missing
+   condition in a known file, read the relevant lines. Trace again only for
+   a missing relationship. Send independent follow-ups together.
+5. **Check the boundary between languages.** Follow a resolved edge into the
+   host when the trace shows one. For a dynamic bridge or a handler registered
+   by name, take the missing endpoint from the source and search for it on
+   the other side.
+6. **Check the evidence in the current result.** A grep can show
+   `callables` for a file header. A trace can include numeric assignments
+   in `source.assignments` and local feature flags in `source.directives`.
+   Check any `dispatchCandidate` against its source before citing a dynamic
+   call. Read only missing lines, such as a branch the trace cut.
 7. **Answer once the returned source is enough.** Do not spend a request
    confirming what you have already read. Cite repository-relative paths and
    line numbers from the results.
 
-## Mistakes seen in agent runs
+## Mistakes to avoid
 
 - **Raising the budgets to read everything at once.** Agents that raised
   `--max-source-characters` or `--depth` still read the files afterwards and
@@ -88,6 +103,10 @@ miss, so search text with grep.
   resolved reference. Read `mentions`, the lines that name the symbol, and
   `owner`, how its class is used: a call through a string, reflection, or an
   untyped receiver shows up there.
+- **Taking no hits for no such text.** A search reads indexed files only.
+  JSON and YAML are never indexed: add `--include-unindexed` to search them.
+  `unlistedFiles` counts files of a type that the project does not list. No
+  option of a search reads those, so search them with another tool.
 - **Treating a common name as one symbol.** A trace of a name that several
   symbols carry sets `ambiguous` and covers all of them. Trace the id of the
   one you mean.

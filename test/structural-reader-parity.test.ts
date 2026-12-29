@@ -225,6 +225,20 @@ describe("structural readers", () => {
     });
   });
 
+  it("resolves grouped trace names in the same order with either reader", async () => {
+    const request = {
+      query: "checkout",
+      also: ["missing", "OrderBook:total", "sumTotals", "src/domain/order.ts#function:sumTotals"],
+      limit: 6,
+    };
+    await withStore((reader) => {
+      for (const direction of ["incoming", "outgoing", "both"] as const) {
+        expect(traceStructuralGraph(reader, request, direction, 2))
+          .toEqual(traceStructuralGraph(memory, request, direction, 2));
+      }
+    });
+  });
+
   it("returns the same callee cruxes and file symbols", async () => {
     await withStore((reader) => {
       for (const query of ["checkout", "apply discount", "verify checkout"]) {
@@ -247,7 +261,9 @@ describe("structural readers", () => {
     const sortEdges = <T extends { id: string }>(edges: T[]): T[] =>
       [...edges].sort((left, right) => left.id.localeCompare(right.id));
     await withStore((reader) => {
-      expect(reader.header()).toEqual(memory.header());
+      // The store also records the source policy of the scan that filled it.
+      expect(reader.header().sourcePolicy).toMatch(/^[0-9a-f]{12}$/);
+      expect({ ...reader.header(), sourcePolicy: null }).toEqual(memory.header());
       expect(reader.totals()).toEqual(memory.totals());
       expect(reader.fileCount()).toBe(memory.fileCount());
       expect(reader.fileCount("src/domain")).toBe(3);
@@ -260,6 +276,10 @@ describe("structural readers", () => {
       expect(sortEdges(reader.edgesFrom(ids))).toEqual(sortEdges(memory.edgesFrom(ids)));
       expect(sortEdges(reader.edgesTo(ids))).toEqual(sortEdges(index.edges));
       expect(reader.inDegrees(ids)).toEqual(memory.inDegrees(ids));
+      const paths = ["src/absent.ts", ...Object.keys(FILES)];
+      expect(memory.openReferences(paths).length).toBeGreaterThan(0);
+      expect(reader.openReferences(paths)).toEqual(memory.openReferences(paths));
+      expect(reader.openReferences([])).toEqual([]);
       expect(reader.termFrequencies(["total", "order", "zzz"], null)).toEqual(
         memory.termFrequencies(["total", "order", "zzz"], null),
       );

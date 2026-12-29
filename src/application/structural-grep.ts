@@ -1,4 +1,7 @@
+import { lstat, readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import type { SourcePolicy } from "../domain/model.js";
 import {
   STRUCTURAL_SYMBOL_KINDS,
   type SourceContext,
@@ -6,29 +9,53 @@ import {
   type StructuralGrepResult,
   type StructuralSymbolKind,
 } from "../domain/structural.js";
-import { loadGraph } from "../infrastructure/project-store.js";
+import { loadConfig, loadGraph } from "../infrastructure/project-store.js";
 import {
-  readVerifiedSource,
-  SourceHashMismatchError,
-} from "../infrastructure/source-cache.js";
+  listRepositoryFiles,
+  type RepositoryFileList,
+} from "../infrastructure/repository-scanner.js";
+import { SourceHashMismatchError } from "../infrastructure/source-cache.js";
+import { decodeSourceText } from "../infrastructure/text-decoder.js";
 import type {
   IndexedFile,
   StructuralIndexReader,
   SymbolOutline,
 } from "../ports/structural-index.js";
 import { BoundedBest } from "../structural/bounded-best.js";
+import { pathMayHaveStructure } from "../structural/freshness.js";
+import { isCallableKind } from "../structural/queries.js";
 import { SOURCE_LONG_RUN_TERM, isSourceWord } from "../structural/source-evidence.js";
 import { sourceNeedsOf } from "../structural/source-needs.js";
+import { isStaleSourceError, readIndexedSource, staleFilesOf } from "./indexed-source.js";
 import { buildStructuralIndex, withStructuralIndex } from "./structure.js";
+import { RETAINED_SOURCE_FILES, sourceExcerpt } from "./source-excerpt.js";
+
+export { isStaleSourceError };
 
 export interface StructuralGrepOptions {
   fixed?: boolean;
   ignoreCase?: boolean;
+  /** Prefer named callables, numeric dispatch sites and descriptive file headers. */
+  preferDefinitions?: boolean;
   pathPrefix?: string;
   symbolKinds?: readonly string[];
   limit?: number;
   refresh?: boolean;
   repairStale?: boolean;
+  /**
+   * When true, files modified or deleted after indexing do not abort grep:
+   * modified files are searched from disk and reported in `staleFiles`. A
+   * search of an index that cannot be written always does this.
+   */
+  allowStale?: boolean;
+  /**
+   * Also search the text files that the source policy lists and no adapter
+   * reads, each as one group of kind `file`. Every one of them has to be read
+   * for every search. `"nearest"` therefore reads a bounded number of them,
+   * from the root of the repository or of `pathPrefix` downwards, and the
+   * result says when it left some out; true reads all.
+   */
+  includeUnindexed?: boolean | "nearest";
   contextLines?: number;
   includeBody?: boolean;
   maxSourceCharacters?: number;
@@ -43,6 +70,8 @@ export interface StructuralGrepOptions {
 
 // Files read and searched together. Only this many sources are held at once.
 const FILE_WINDOW = 16;
+// Files whose size is asked for at once.
+const STAT_CONCURRENCY = 32;
 // Files asked of the index at once when it names the ones that can match.
 // Each page costs a look through the term index, and their text is still
 // read a window at a time.
@@ -51,7 +80,6 @@ const TERM_FILE_PAGE = 1_024;
 // asked. Finding the files of thousands of words takes tens of milliseconds,
 // and a text that common has its hits in a large part of the repository.
 const HOLDING_WORDS = 1_024;
-const RETAINED_SOURCE_FILES = 16;
 // The characters of a matching line that a hit carries. A line of minified or
 // generated source can be a whole file, and every match on it is a hit.
 export const HIT_TEXT_CHARACTERS = 240;
@@ -121,6 +149,46 @@ function grepRank(group: StructuralGrepGroup): number {
   if (isTestPath(group.path)) score *= 0.25;
   if (isSyntheticTestCallback(group)) score *= 0.2;
   return score;
+}
+
+// A search for a protocol number often finds comments in widely called code
+// before the handler or its registration. Rank these before the bounded
+// collector drops groups. Keep every original match, including substrings.
+function entryRanker(pattern: string, ignoreCase: boolean) {
+  if (/^\d{2,32}$/.test(pattern)) {
+    const code = new RegExp("(?:^|\\D)" + pattern + "(?!\\d)");
+    return (symbol: SymbolOutline, line: string, start: number): number => {
+      if (/\d/.test(line.charAt(start - 1)) || /\d/.test(line.charAt(start + pattern.length))) return -1;
+      const callable = isCallableKind(symbol.kind);
+      if (callable && code.test(symbol.name)) return 2;
+      if (/^\s*(?:\/\/|--|#|\/\*|\*)/.test(line)) return 0;
+      const before = line.slice(Math.max(0, start - 48), start);
+      if (callable && /[(,]\s*$/.test(before)) return 1;
+      // A named constant or enum member can be the only link between a
+      // numeric search and the command name used at all its call sites.
+      // A key inside a generated row (e.g. "[42] = {id=42}") is not a
+      // declaration of a command. Check the entire left hand side.
+      return start <= HIT_TEXT_CHARACTERS &&
+        /^\s*[a-zA-Z_$][\w.$\s]*=\s*$/.test(line.slice(0, start)) ? 1 : 0;
+    };
+  }
+  if (!/^[a-zA-Z_$][\w$]*(?:[.:][\w$]+)*$/.test(pattern)) return undefined;
+  const name = new RegExp("(?:^|[.:])" + escapeRegExp(pattern) + "$", ignoreCase ? "i" : "");
+  return (symbol: SymbolOutline): number =>
+    isCallableKind(symbol.kind) && name.test(symbol.name) ? 2 : 0;
+}
+
+// A file described by its opening comment may use other words in its
+// function names. Offer a short index of trace targets with that hit.
+function headerCallables(symbols: readonly SymbolOutline[]): string[] {
+  const names: string[] = [];
+  for (const symbol of symbols) {
+    if (isCallableKind(symbol.kind)) {
+      names.push(symbol.name + ":" + symbol.startLine);
+      if (names.length === 24) break;
+    }
+  }
+  return names;
 }
 
 // Constructs that can match a line break or look beyond the line they are on:
@@ -202,22 +270,15 @@ function takeContext(
   if (remainingCharacters <= 0) return { context: undefined, used: 0 };
   const startLine = Math.max(1, requestedStartLine);
   const endLine = Math.min(lines.length, Math.max(startLine, requestedEndLine));
-  const complete = lines.slice(startLine - 1, endLine).join("\n");
-  const text = complete.slice(0, remainingCharacters);
-  return {
-    context: {
-      startLine,
-      endLine,
-      text,
-      truncated: text.length < complete.length,
-    },
-    used: text.length,
-  };
+  const context = sourceExcerpt(lines, startLine, endLine, remainingCharacters);
+  return { context, used: context.text.length };
 }
 
 /** A group plus what is needed to rank it and to read its source later. */
 interface RankedGroup {
   group: StructuralGrepGroup;
+  entryRank: number;
+  callables?: string[];
   hash: string;
   bodyStartLine: number;
   bodyEndLine: number;
@@ -235,6 +296,7 @@ class GroupBucket {
   constructor(limit: number) {
     // At most `limit` groups can be returned, because each contributes a hit.
     this.best = new BoundedBest<RankedGroup>(limit, (left, right) =>
+      right.entryRank - left.entryRank ||
       grepRank(right.group) - grepRank(left.group) ||
       right.group.inDegree - left.group.inDegree ||
       right.group.totalHits - left.group.totalHits ||
@@ -279,6 +341,13 @@ export interface IndexedGrepOptions extends StructuralGrepOptions {
    * a file that changed since.
    */
   word?: string | undefined;
+  /**
+   * Files that changed or went away after they were indexed are left out of
+   * the search and added here, for a caller whose answer is about the source
+   * as it was indexed. `allowStale` searches them as they are on disk instead,
+   * and without either the search fails.
+   */
+  leaveOut?: Set<string> | undefined;
 }
 
 /**
@@ -317,13 +386,155 @@ function searchTerms(
   return [...terms];
 }
 
+interface UnindexedList extends RepositoryFileList {
+  /** The source policy it was made under. */
+  policy: string;
+  listedAt: number;
+  /** How long it is used again. */
+  reuseMs: number;
+}
+
+/** Lists of the text files outside the index, by root, path prefix, and limit. */
+const unindexedLists = new Map<string, UnindexedList>();
+const UNINDEXED_LISTS = 16;
+/** A list is used again for at least this long. A file created since is not seen. */
+const UNINDEXED_LIST_MS = 30_000;
+/** And for this many times what making it took, so that listing stays a small part of the time. */
+const UNINDEXED_REST_FACTOR = 10;
+/**
+ * What a search that includes the nearest unindexed files reads of them: at
+ * most this many files, and of those the smallest until so many bytes are
+ * spent. Text outside the index has no term index, so every file costs a
+ * read. In a tree of 41,693 such files this takes about 75 ms, where reading
+ * all of them takes 1.5 seconds at best. See ADR 0061.
+ */
+export const NEAREST_UNINDEXED_FILES = 2_000;
+export const NEAREST_UNINDEXED_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The size of a regular file, or null when there is none at the path. A
+ * symbolic link is none, as in a scan: Git lists the links it tracks, and one
+ * can lead out of the repository.
+ */
+async function regularFileSize(absolutePath: string): Promise<number | null> {
+  try {
+    const entry = await lstat(absolutePath);
+    return entry.isFile() ? entry.size : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The text of a file, or null when it is gone, too large, a link, or not text. */
+async function readDiskText(
+  root: string,
+  relativePath: string,
+  maxFileBytes: number,
+): Promise<string | null> {
+  const fullPath = resolve(root, relativePath);
+  const size = await regularFileSize(fullPath);
+  if (size === null || size > maxFileBytes) return null;
+  try {
+    const raw = await readFile(fullPath);
+    if (raw.subarray(0, 4096).includes(0)) return null;
+    return decodeSourceText(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The files that the source policy lists and that no adapter reads, those
+ * nearest the root first.
+ */
+async function listUnindexedFiles(
+  root: string,
+  source: SourcePolicy,
+  git: boolean,
+  prefix: string | null,
+  limit: number,
+): Promise<RepositoryFileList> {
+  const key = [root, prefix ?? "", limit].join("\0");
+  const policy = JSON.stringify(source);
+  const known = unindexedLists.get(key);
+  const started = performance.now();
+  if (known !== undefined && known.policy === policy && started - known.listedAt < known.reuseMs) {
+    return known;
+  }
+  const list = await listRepositoryFiles(root, source, {
+    include: (path) => !pathMayHaveStructure(path),
+    pathPrefix: prefix,
+    limit,
+    git,
+  });
+  const listedAt = performance.now();
+  if (unindexedLists.size >= UNINDEXED_LISTS) unindexedLists.clear();
+  unindexedLists.set(key, {
+    ...list,
+    policy,
+    listedAt,
+    reuseMs: Math.max(UNINDEXED_LIST_MS, (listedAt - started) * UNINDEXED_REST_FACTOR),
+  });
+  return list;
+}
+
+interface UnindexedSearch {
+  paths: string[];
+  maxFileBytes: number;
+  /** Eligible files were left out. */
+  truncated: boolean;
+}
+
+/** Chooses the unindexed files a search reads: all of them, or a bounded number. */
+async function unindexedToSearch(
+  root: string,
+  git: boolean,
+  prefix: string | null,
+  bounded: boolean,
+): Promise<UnindexedSearch> {
+  const { source } = await loadConfig(root);
+  const { maxFileBytes } = source;
+  const list = await listUnindexedFiles(
+    root,
+    source,
+    git,
+    prefix,
+    bounded ? NEAREST_UNINDEXED_FILES : Number.POSITIVE_INFINITY,
+  );
+  if (!bounded) return { paths: list.paths, maxFileBytes, truncated: !list.complete };
+
+  const sizes = await mapWithConcurrency(
+    list.paths,
+    STAT_CONCURRENCY,
+    (path) => regularFileSize(resolve(root, path)),
+  );
+  // A file over the limit of the policy is no source file, so it is not
+  // missed. Of the others the smallest go first: configuration that people
+  // write is small, and one export can be as large as a thousand such files.
+  const order = list.paths
+    .map((path, position) => ({ path, position, size: sizes[position] ?? null }))
+    .filter((file): file is { path: string; position: number; size: number } =>
+      file.size !== null && file.size <= maxFileBytes)
+    .sort((left, right) => left.size - right.size || left.position - right.position);
+  let bytes = 0;
+  const chosen = order.filter((file) => {
+    bytes += file.size;
+    return bytes <= NEAREST_UNINDEXED_BYTES;
+  });
+  return {
+    paths: chosen.sort((left, right) => left.position - right.position).map((file) => file.path),
+    maxFileBytes,
+    truncated: !list.complete || chosen.length < order.length,
+  };
+}
+
 /**
  * Searches the source of the indexed files through a reader the caller
  * holds. Where the index knows which files hold a text that every match
  * holds, only those are read, and the search answers for the others as they
  * were indexed, as a trace does. The index is neither refreshed nor repaired:
  * a file that is read and changed after it was indexed fails with
- * `SourceHashMismatchError`.
+ * `SourceHashMismatchError` unless `allowStale` or `leaveOut` is given.
  */
 export async function grepIndex(
   root: string,
@@ -334,11 +545,14 @@ export async function grepIndex(
   const queryStarted = performance.now();
   const fixed = options.fixed ?? true;
   const ignoreCase = options.ignoreCase ?? false;
+  const allowStale = options.allowStale === true;
+  const includeUnindexed = options.includeUnindexed ?? false;
   const prefix = normalizePrefix(options.pathPrefix);
   const kinds = symbolKindFilter(options.symbolKinds);
   const limit = Math.max(1, Math.floor(options.limit ?? 2_000));
   const maxHitsPerGroup = Math.max(1, Math.min(limit, Math.floor(options.maxHitsPerGroup ?? 50)));
   const contextLines = Math.max(0, Math.min(20, Math.floor(options.contextLines ?? 0)));
+  const stale = options.leaveOut ?? new Set<string>();
   let expression: RegExp;
   let anywhere: RegExp | null;
   try {
@@ -364,10 +578,18 @@ export async function grepIndex(
   const preserveTests = (prefix !== null && isTestPath(prefix)) || kinds?.has("callback") === true;
   const production = new GroupBucket(limit);
   const tests = new GroupBucket(limit);
+  // Some clients send every search as a regex, including a single literal.
+  const literal = options.preferDefinitions && (fixed || escapeRegExp(pattern) === pattern);
+  const entryRank = literal ? entryRanker(pattern, ignoreCase) : undefined;
+  const headers = literal && pattern.length >= 2 && /\p{L}/u.test(pattern);
   let sequence = 0;
   let filesSearched = 0;
 
-  const searchFile = (file: IndexedFile, source: string): void => {
+  const searchFile = (
+    file: Pick<IndexedFile, "path" | "hash">,
+    source: string,
+    unindexed = false,
+  ): void => {
     // Most files hold no match. One test of the whole text skips them without
     // splitting it into lines; a pattern that could match across a line break
     // has no such test and is tried on every line.
@@ -377,7 +599,14 @@ export async function grepIndex(
     const groups = new Map<string, RankedGroup>();
     const symbolOfLine = new Map<number, SymbolOutline>();
     const skipped = options.skipSpans?.get(file.path);
-    let symbols: SymbolOutline[] | null = null;
+    const fallbackFileSymbol = (): SymbolOutline => ({
+      id: `${file.path}#file`,
+      name: file.path,
+      kind: "file",
+      startLine: 1,
+      endLine: Math.max(1, lines.length),
+    });
+    let symbols: SymbolOutline[] | null = unindexed ? [fallbackFileSymbol()] : null;
     for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
       const text = lines[lineIndex] ?? "";
       expression.lastIndex = 0;
@@ -395,10 +624,14 @@ export async function grepIndex(
             file: index.file(file.path),
             symbols: index.symbolOutlines(file.path),
           }));
-          if (current.file?.hash !== file.hash) {
-            throw new SourceHashMismatchError(file.path, file.hash, current.file?.hash ?? "");
+          if (!allowStale && current.file?.hash !== file.hash) {
+            if (options.leaveOut === undefined) {
+              throw new SourceHashMismatchError(file.path, file.hash, current.file?.hash ?? "");
+            }
+            stale.add(file.path);
+            return;
           }
-          symbols = current.symbols;
+          symbols = current.symbols.length > 0 ? current.symbols : [fallbackFileSymbol()];
         }
         let symbol = symbolOfLine.get(lineIndex);
         if (symbol === undefined) {
@@ -413,6 +646,7 @@ export async function grepIndex(
         if (ranked === undefined) {
           const declared = symbols.find((candidate) => candidate.id === symbol.id) ?? symbol;
           ranked = {
+            entryRank: entryRank ? -1 : 0,
             group: {
               path: file.path,
               symbolId: symbol.id,
@@ -432,6 +666,9 @@ export async function grepIndex(
           groups.set(symbol.id, ranked);
         }
         ranked.group.totalHits += 1;
+        if (entryRank !== undefined && ranked.entryRank < 2) {
+          ranked.entryRank = Math.max(ranked.entryRank, entryRank(symbol, text, match.index));
+        }
         if (ranked.group.hits.length < maxHitsPerGroup) {
           const shown = hitText(text, match.index, match[0].length);
           ranked.group.hits.push({
@@ -449,12 +686,26 @@ export async function grepIndex(
     if (groups.size === 0) return;
     const inDegree = index.inDegrees([...groups.keys()]);
     for (const ranked of groups.values()) {
+      if (headers && symbols && groups.size > 1 && ranked.group.symbolKind === "file" &&
+        ranked.group.hits[0]?.line === 1 && /^\s*(?:--|\/\/|#|\/\*)/.test(lines[0] ?? "")) {
+        const callables = headerCallables(symbols);
+        if (callables.length) {
+          ranked.entryRank = 1;
+          ranked.callables = callables;
+        }
+      }
       ranked.group.inDegree = inDegree.get(ranked.group.symbolId) ?? 0;
       ranked.sequence = sequence;
       sequence += 1;
       const test = isTestPath(ranked.group.path) || isSyntheticTestCallback(ranked.group);
       (preserveTests || !test ? production : tests).add(ranked);
     }
+  };
+
+  const textOf = async (path: string, hash: string, sweep: boolean): Promise<string | null> => {
+    const met = allowStale || options.leaveOut !== undefined ? stale : undefined;
+    const text = await readIndexedSource(root, path, hash, met, { sweep });
+    return text === null && allowStale ? readDiskText(root, path, 4_000_000) : text;
   };
 
   const terms = options.word !== undefined && isSourceWord(options.word)
@@ -471,10 +722,11 @@ export async function grepIndex(
       const sources = await mapWithConcurrency(
         files,
         FILE_WINDOW,
-        (file) => readVerifiedSource(root, file.path, file.hash, { sweep: true }),
+        (file) => textOf(file.path, file.hash, true),
       );
       files.forEach((file, position) => {
-        searchFile(file, sources[position] ?? "");
+        const text = sources[position];
+        if (text !== null && text !== undefined) searchFile(file, text);
       });
     }
     filesSearched += page.length;
@@ -485,8 +737,35 @@ export async function grepIndex(
   // The files that were not read are answered for by the index.
   if (terms !== null) filesSearched = index.fileCount(prefix);
 
+  // Text outside the index has no symbols: its hits belong to the file.
+  let unindexedTruncated = false;
+  if (includeUnindexed !== false && (kinds === null || kinds.has("file"))) {
+    const unindexed = await unindexedToSearch(
+      root,
+      index.header().discoveryMode === "git",
+      prefix,
+      includeUnindexed === "nearest",
+    );
+    unindexedTruncated = unindexed.truncated;
+    for (let start = 0; start < unindexed.paths.length; start += FILE_WINDOW) {
+      const batch = unindexed.paths.slice(start, start + FILE_WINDOW);
+      const sources = await mapWithConcurrency(
+        batch,
+        FILE_WINDOW,
+        (path) => readDiskText(root, path, unindexed.maxFileBytes),
+      );
+      batch.forEach((path, position) => {
+        const text = sources[position];
+        if (text === null || text === undefined) return;
+        filesSearched += 1;
+        searchFile({ path, hash: "" }, text, true);
+      });
+    }
+  }
+
   const selected = production.groups > 0 ? production : tests;
   const selectedGroups: StructuralGrepGroup[] = [];
+  let header: { group: StructuralGrepGroup; callables: string[] } | undefined;
   let remainingHits = limit;
   let remainingSourceCharacters = Math.max(
     0,
@@ -503,7 +782,10 @@ export async function grepIndex(
     if (options.includeBody !== true && contextLines === 0) return [];
     let lines = retainedLines.get(ranked.group.path);
     if (lines === undefined) {
-      lines = (await readVerifiedSource(root, ranked.group.path, ranked.hash)).split(/\r?\n/);
+      const text = ranked.hash === ""
+        ? await readDiskText(root, ranked.group.path, 4_000_000)
+        : await textOf(ranked.group.path, ranked.hash, false);
+      lines = (text ?? "").split(/\r?\n/);
       if (retainedLines.size >= RETAINED_SOURCE_FILES) retainedLines.clear();
       retainedLines.set(ranked.group.path, lines);
     }
@@ -556,9 +838,21 @@ export async function grepIndex(
       }
     }
     selectedGroups.push(output);
+    if (!header && ranked.callables) header = { group: output, callables: ranked.callables };
+  }
+  // Hints use only room left after the actual hits, including for a caller
+  // that asks for a very small result. At most one outline per search.
+  if (header) {
+    let room = Math.min(remainingHitCharacters, 720);
+    for (const name of header.callables) {
+      if (name.length > room) break;
+      (header.group.callables ??= []).push(name);
+      room -= name.length;
+    }
   }
   const totalHits = selected.totalHits;
   const storedHits = selectedGroups.reduce((total, group) => total + group.hits.length, 0);
+  const unlistedFiles = totalHits === 0 ? index.header().unlistedFiles : {};
   return {
     pattern,
     filesSearched,
@@ -569,13 +863,10 @@ export async function grepIndex(
     symbolAttributionRate: totalHits === 0 ? 0 : selected.symbolAttributed / totalHits,
     curatedAttributionRate: totalHits === 0 ? 0 : selected.curatedAttributed / totalHits,
     queryDurationMs: Number((performance.now() - queryStarted).toFixed(3)),
+    ...staleFilesOf(stale, selectedGroups.map((group) => group.path)),
+    ...(unindexedTruncated ? { unindexedTruncated: true as const } : {}),
+    ...(Object.keys(unlistedFiles).length > 0 ? { unlistedFiles } : {}),
   };
-}
-
-/** Whether a read failed because a file changed or went away after it was indexed. */
-export function isStaleSourceError(error: unknown): boolean {
-  return error instanceof SourceHashMismatchError ||
-    (error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT");
 }
 
 export async function grepStructure(
@@ -589,17 +880,26 @@ export async function grepStructure(
       root,
       { refresh: options.refresh === true, repairStale: options.repairStale !== false },
       async (index, build) => {
-        const result = await grepIndex(root, pattern, index, options);
-        return build.readOnly === true ? { ...result, readOnly: true as const } : result;
+        if (build.readOnly !== true) return grepIndex(root, pattern, index, options);
+        // An index that cannot be written cannot be brought up to date either.
+        const result = await grepIndex(root, pattern, index, { ...options, allowStale: true });
+        return { ...result, readOnly: true as const };
       },
     );
   } catch (error) {
     if (options.repairStale === false || !isStaleSourceError(error)) throw error;
     await buildStructuralIndex(root);
+    // A file that changes again, or whose size and time hide that it changed,
+    // is stale after a rebuild too. This search then answers and names it.
     return withStructuralIndex(
       root,
       { refresh: false, repairStale: false },
-      (index) => grepIndex(root, pattern, index, { ...options, refresh: false, repairStale: false }),
+      (index) => grepIndex(root, pattern, index, {
+        ...options,
+        refresh: false,
+        repairStale: false,
+        allowStale: true,
+      }),
     );
   }
 }

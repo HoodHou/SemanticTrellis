@@ -12,7 +12,7 @@ import type {
 } from "../../domain/structural.js";
 import type { LanguageAdapter, LanguageExtractionInput } from "../../ports/language-adapter.js";
 
-const VERSION = `typescript-compiler-${ts.version}-v4`;
+const VERSION = `typescript-compiler-${ts.version}-v5`;
 const EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
 
 interface Scope {
@@ -239,6 +239,27 @@ function reference(
   };
 }
 
+/**
+ * The name of the module that a node loads: an import, a re-export such as
+ * `export * from "./part.js"`, `import()`, or `require()`. Null for any other
+ * node and for a name that is put together at run time.
+ */
+function loadedModule(node: ts.Node): ts.StringLiteralLike | null {
+  let name: ts.Expression | undefined;
+  if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+    name = node.moduleSpecifier;
+  } else if (ts.isExternalModuleReference(node)) {
+    name = node.expression;
+  } else if (
+    ts.isCallExpression(node) &&
+    (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+      (ts.isIdentifier(node.expression) && node.expression.text === "require"))
+  ) {
+    name = node.arguments[0];
+  }
+  return name !== undefined && ts.isStringLiteralLike(name) ? name : null;
+}
+
 export class TypeScriptLanguageAdapter implements LanguageAdapter {
   readonly id = "typescript";
   readonly version = VERSION;
@@ -307,6 +328,20 @@ export class TypeScriptLanguageAdapter implements LanguageAdapter {
         }
       }
 
+      const loaded = loadedModule(node);
+      if (loaded !== null) {
+        references.push(reference(
+          input.path,
+          file,
+          loaded,
+          fileSymbol.id,
+          "import",
+          loaded.text,
+          loaded.text,
+          null,
+          referenceOrdinal(fileSymbol.id, "import", loaded.text),
+        ));
+      }
       if (ts.isCallExpression(node)) {
         const target = callTarget(node.expression, file);
         references.push(reference(
@@ -332,18 +367,6 @@ export class TypeScriptLanguageAdapter implements LanguageAdapter {
           target.qualifier,
           node.arguments?.length ?? 0,
           referenceOrdinal(childScope.ownerSymbolId, "construct", target.name),
-        ));
-      } else if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-        references.push(reference(
-          input.path,
-          file,
-          node.moduleSpecifier,
-          fileSymbol.id,
-          "import",
-          node.moduleSpecifier.text,
-          node.moduleSpecifier.text,
-          null,
-          referenceOrdinal(fileSymbol.id, "import", node.moduleSpecifier.text),
         ));
       } else if (ts.isHeritageClause(node)) {
         const kind: StructuralReferenceKind = node.token === ts.SyntaxKind.ExtendsKeyword

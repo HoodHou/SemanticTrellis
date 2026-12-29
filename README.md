@@ -100,10 +100,12 @@ The current implementation provides a working local vertical slice:
 - expose the workflow through the `strellis` CLI.
 - expose the curated graph and guarded maintenance workflow over MCP.
 - teach an agent the reads through an agent skill that runs the CLI.
+- say how much review a change needs, from what uses it and what it touches.
 - drive a resumable, full-repository AI review through an MCP-connected Agent.
 
-Agent-driven AI bootstrap, TypeScript, JavaScript, C#, Python, and Lua structural
-extraction, and MCP are available. Direct model-provider adapters, additional
+Agent-driven AI bootstrap and MCP are available, and structural extraction of
+TypeScript, JavaScript, C#, Python, Lua, Erlang, Protocol Buffers, and
+configuration tables in CSV. Direct model-provider adapters, additional
 languages, and a visual curator remain later milestones.
 
 Bootstrap preview also inventories every Git-visible artifact outside the
@@ -142,7 +144,7 @@ node dist/cli/index.js help
 ## CLI workflow
 
 ```text
-strellis init [repository]
+strellis init [repository] [--add-extensions .erl,.hrl]
 strellis bootstrap-preview [repository]
 strellis bootstrap [repository] --allow-source-disclosure
 strellis bootstrap-status [repository]
@@ -157,12 +159,32 @@ strellis trace <symbol or text> [repository] --direction incoming --depth 2 --in
 strellis trace <symbol> [repository] --direction both --follow --include-body
 strellis search-symbols <query> [repository]
 strellis ask <query> [repository] --in src
-strellis mcp [repository] [--mode query]
+strellis query-config [repository] --table Skill --id 101
+strellis bridges [repository] --kinds hotfixes --target BattleUnit
+strellis impact --files <path,path> [repository]
+strellis mcp [repository] [--mode query] [--no-refresh]
 ```
 
 The `curate` command consumes an explicit JSON patch. This is the first durable
 seam for a future curator agent: the agent proposes operations, the domain layer
 validates them, and only then does the canonical graph change.
+
+`impact` says how much review a change needs, from what uses the changed files
+and what they touch. It answers `must-review`, `verify`, or `fast`, each with
+its reasons, and `fast` only when it could look at every changed file:
+
+```text
+$ strellis impact --files cs/Unit.cs
+Impact review tier: must-review (1/1 indexed files).
+  - Intersects 1 xLua hotfix override boundary(ies).
+  - 1 external caller(s) depend on changed symbols.
+  [hotfix:csharp-target-hotfixed] lua/skill.lua:L6 -> Game.Unit.Hit
+  [caller:hotfixes] lua/skill.lua (lua/skill.lua:L6) -> Game.Unit.Hit
+```
+
+A project keeps the list of file types that `strellis init` wrote for it.
+After an upgrade that reads more types, `strellis status` names the ones that
+the project does not list yet, with the command that adds them.
 
 The full AI bootstrap is Agent-driven: preview the disclosure set, obtain user
 approval, review every frozen source chunk, roll those summaries up per file,
@@ -184,17 +206,23 @@ review queue access, incremental sync, and guarded curation. Canonical writes
 require a validation token tied to the exact patch and current graph state.
 
 An agent that only reads the repository can start the server with
-`--mode query`. It then offers the six read tools, declares no output schema,
+`--mode query`. It then offers the nine read tools, declares no output schema,
 and returns each result once, as text, which makes the tool list about
-seventeen times smaller and halves every result for a host that forwards both
-copies to its model.
+fourteen times smaller and halves every result for a host that forwards both
+copies to its model. With `--no-refresh` it answers from the index as it is
+stored, for a host that refreshes the index itself.
 
 The disposable structural layer uses the TypeScript Compiler API for TypeScript
 and JavaScript and the ast-grep Node API with a prebuilt Tree-sitter grammar for
-C#, Python, and Lua. Python support includes `.py` and `.pyi`, packages, relative
+C#, Python, and Lua; Erlang, Protocol Buffers, and CSV have small parsers of
+their own. Python support includes `.py` and `.pyi`, packages, relative
 imports, decorators, async and nested functions, and conservative dynamic
 `invoke` edges. Lua support includes module tables, dot and colon methods,
-anonymous callbacks, and `require` imports. Each file owns its symbols, parser
+anonymous callbacks, `require` imports, and calls into a C# host. Erlang
+support includes functions by arity, records, macros, headers, and OTP
+behaviours. References that cross a layer, which are xLua hotfixes, protocols
+sent and handled, and configuration tables read, have kinds of their own.
+Each file owns its symbols, parser
 diagnostics, and unresolved references; unchanged contributions are reused by
 stat-assisted content hashes. The index is a local SQLite database that
 queries read through indexes instead of loading it into memory. Queries repair
@@ -228,8 +256,23 @@ tool returns for the same input, from the same code:
 
 ```bash
 strellis trace Session.Submit --agent
+strellis trace Session.Submit --also Bridge.submit --agent
 strellis grep "LOGIN_FAILED" --agent; strellis ask "retry after reconnect" --agent
 ```
+
+For a protocol number or UI label, start with `strellis grep` in agent
+mode. A matching file header can list functions to trace. Look for numeric
+assignments in the returned source before searching again. Follow only the
+missing steps of the requested path. See the
+[read limits and result fields](docs/integrations/mcp.md#searching-text).
+
+In a three-question regression test with Codex CLI, the latest local
+build and ordinary search both covered all 36 facts. With trace guidance,
+the local build used 54 model requests and 1.43 million tokens over nine
+sessions, compared with 62 requests and 1.76 million tokens for ordinary
+search. Five of nine pairs improved on both time and tokens. See
+[ADR 0056](docs/adr/0056-evidence-for-agent-reads.md) for the other
+controls and the separate test with tool choice left to the agent.
 
 In an agent test on the 4,279-file C# and Lua repository, a session with the
 skill named in the prompt cost what it costs with the MCP server and its

@@ -62,6 +62,10 @@ it.
 }
 ```
 
+A node can also have `aliases`, other names that people use for it, which a
+search of the graph finds, and `skills`, the names of skills that govern its
+files. A read that shows those files names the skills.
+
 The operations are `upsert-node`, `remove-node`, `upsert-edge`,
 `remove-edge`, and `mark-reviewed`. A node id is stable and never derived from
 the display name. Removing a node requires removing its edges in the same

@@ -14,6 +14,9 @@
 - [x] Add Git-aware repository discovery.
 - [x] Introduce TypeScript/JavaScript, C#, Python, and Lua parser adapters with a shared
   language registry.
+- [x] Add Erlang and Protocol Buffers adapters.
+- [x] Record the references that cross a layer: xLua hotfixes, protocols sent
+  and handled, and configuration tables read.
 - [x] Store per-file symbol and relationship contributions.
 - [x] Re-resolve only changed files and files that reference changed definition
   names through a persisted reverse index.
@@ -37,7 +40,9 @@
 - [x] Detect stale projections with changed-file-only hash refresh.
 - [x] Add Markdown heading, table, and link contributions.
 - Add Markdown front-matter contributions.
-- Add native workbook extraction and code-to-configuration relationships.
+- [x] Index CSV tables, workbook projections, and Erlang data modules by row,
+  with the tables they refer to and the code that reads them.
+- Add native workbook extraction.
 
 ## Milestone 3 - Curator workflow
 
@@ -65,6 +70,8 @@
 - [x] Document Codex, Claude Code, and Cursor MCP configuration bound to one
   repository root.
 - [x] Provide repository map, semantic search, trace, and impact tools.
+- [x] Say how much review a change needs, and what could not be examined.
+- [x] Serve pooled readers that leave the index as it is stored.
 - Add token and latency measurements.
 
 ## Milestone 6 - Visualization and scale

@@ -133,7 +133,8 @@ interface SourceLiteral {
 
 /** Every quoted literal of up to 240 characters, line by line. */
 function* sourceLiterals(source: string): Generator<SourceLiteral> {
-  const literal = /(["'`])((?:\\.|(?!\1).){1,240})\1/g;
+  // Keep escape and ordinary-character alternatives disjoint to avoid exponential backtracking.
+  const literal = /(["'`])((?:\\.|(?!\1)[^\\]){1,240})\1/g;
   const lines = source.split(/\r?\n/);
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex] ?? "";
@@ -247,7 +248,9 @@ export function withCrossLayerReferences(
   source: string,
   catalog: CrossLayerCatalog,
 ): FileContribution {
-  const kept = contribution.references.filter((reference) => reference.kind !== "references");
+  const kept = contribution.references.filter(
+    (reference) => reference.kind !== "references" || reference.targetQualifier !== null,
+  );
   const references = [...kept, ...literalReferences(contribution, source, catalog)];
   if (sameReferences(contribution.references, references)) return contribution;
   return { ...contribution, references };

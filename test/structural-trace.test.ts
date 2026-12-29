@@ -101,6 +101,41 @@ function chain(): StructuralIndex {
 const ids = (items: Array<{ id: string }>): string[] => items.map((item) => item.id);
 
 describe("structural trace", () => {
+  it("walks a set of names once and maps duplicate names and misses to their focus positions", () => {
+    const index = chain();
+    const combined = traceStructuralGraph(index, {
+      query: "entry", also: ["helper", "entry", "absent"], limit: 30,
+    }, "both", 1);
+    expect(combined.queries).toEqual([
+      { query: "entry", focus: [0] },
+      { query: "helper", focus: [1] },
+      { query: "absent", focus: [] },
+    ]);
+    expect(combined.ambiguous).toBe(false);
+    expect(ids(combined.focus)).toEqual(["entry", "helper"]);
+    const separate = ["entry", "helper"].flatMap((name) => traceStructuralGraph(index, name, "both", 1).edges);
+    expect(combined.edges.map((edge) => edge.id).sort()).toEqual([...new Set(separate.map((edge) => edge.id))].sort());
+    expect(traceReadingOrder(combined).filter((step) => step.symbol.id === "focus")).toHaveLength(1);
+    const miss = traceStructuralGraph(index, { query: "missing", also: ["absent"], limit: 30 });
+    expect(miss).toMatchObject({ found: false, ambiguous: false, queries: [
+      { query: "missing", focus: [] }, { query: "absent", focus: [] },
+    ] });
+  });
+
+  it("reserves room for a specific second query when the first name is ambiguous", () => {
+    const common = ["A", "B", "C"].map(cls => ({
+      ...symbol(cls + ".run"), name: "run", qualifiedName: cls + ".run",
+    }));
+    const index = indexOf([...common, symbol("specific")], []);
+    const result = traceStructuralGraph(index, { query: "run", also: ["specific"], limit: 2 }, "both", 0);
+    expect(result.ambiguous).toBe(true);
+    expect(ids(result.focus)).toEqual(["A.run", "specific"]);
+    expect(result.queries).toEqual([
+      { query: "run", focus: [0], omitted: 2 },
+      { query: "specific", focus: [1] },
+    ]);
+  });
+
   it("follows callers upward and callees downward without leaving through a shared helper", () => {
     const index = chain();
 

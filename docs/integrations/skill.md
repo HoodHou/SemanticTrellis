@@ -48,7 +48,9 @@ an agent the same results; they differ in how the agent reaches them. See
 4. In the repository to read, run `strellis init` once. It adds a versioned
    `.semantic-trellis/config.json` and an empty curated graph, and adds
    `/.semantic-trellis/local/`, where the index lives, to the repository's
-   `.gitignore`. The first read builds the index.
+   `.gitignore`. The first read builds the index. A repository that an older
+   version set up may not index every file type that this one reads;
+   `strellis status` names those types with the command that adds them.
 
 Ask the agent who calls a function in that repository. It should load the
 skill and run `strellis trace <name> --agent`.
@@ -59,7 +61,9 @@ Codex runs an agent's shell commands in a sandbox, which can be read-only.
 There `strellis` cannot write `.semantic-trellis/local/`, so a read answers
 from the index as it was last built, without checking for changed files, and
 says `"readOnlyIndex": true`. A symbol added since the last build is then a
-miss. Build the index, and refresh it after changes, outside the sandbox:
+miss. Where a read needs the text of a file that changed since, it answers
+without that text and names the file in `staleFiles`; a grep searches the file
+as it is. Build the index, and refresh it after changes, outside the sandbox:
 
 ```bash
 strellis structure
@@ -74,14 +78,16 @@ in a read-only folder needs Node.js 22.15 or later.
 - When to use it: a question about how code connects, in a repository with a
   `.semantic-trellis/` folder or where the user names SemanticTrellis.
 - Which read answers which question: trace for a name, grep for a literal
-  text, ask for a concept, symbols for a file outline.
+  text, ask for a concept, symbols for a file outline, query-config for a row
+  of a table, bridges for the other side of a hotfix, a protocol, or a table,
+  and impact for a change.
 - How to read: trace first, send every command it can already write in one
   shell call, read the returned source before asking for more, cross a
   language boundary with a name the source shows, read files only for what
   the index cannot show, and answer once the source is enough.
-- The mistakes seen in agent runs: raising the budgets, following a
-  look-alike module, taking no resolved caller for no caller, and tracing a
-  common name as if it were one symbol.
+- The mistakes to avoid: raising the budgets, following a look-alike module,
+  taking no resolved caller for no caller or no hit for no such text, and
+  tracing a common name as if it were one symbol.
 
 The references explain the fields of each result (`references/results.md`),
 the options of each read (`references/options.md`), and how to keep the

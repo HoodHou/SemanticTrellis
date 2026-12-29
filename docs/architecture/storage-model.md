@@ -12,15 +12,22 @@ Versioned project policy:
 
 - project identity;
 - source extensions;
-- excluded directories;
+- excluded directories, by name anywhere or by path from the root;
 - maximum source file size;
-- review and audit thresholds.
+- review and audit thresholds;
+- optionally, the names by which the project's code reaches another layer:
+  Lua globals that stand for host types, and the functions that send a
+  protocol, handle one, or read a configuration table (ADR 0058).
+
+An upgrade never changes this file. `strellis init --add-extensions` adds
+source extensions to it on request, because the list also decides what is put
+up for review and what an AI bootstrap may disclose (ADR 0061).
 
 ### `.semantic-trellis/graph.json`
 
 Versioned curated graph:
 
-- stable semantic nodes;
+- stable semantic nodes, with optional aliases and governing skills;
 - typed semantic edges;
 - source provenance;
 - approval and lock state.
@@ -102,7 +109,9 @@ these; search then reads every symbol row and every file, with the same
 results.
 
 The header stores repository revision and untracked state, the extractor
-fingerprint, metric totals, whether the last build completed, and, for an
+fingerprint, metric totals, whether the last build completed, a digest of the
+source policy that the last scan followed, the number of files of each
+extension that an adapter reads and that policy does not list, and, for an
 index built without Git, a stamp of the source tree as the last scan read it.
 Each file
 row stores its resolution metrics. An unchanged file reuses its rows without
@@ -123,11 +132,15 @@ scan stores the stamp in the header and a read walks the tree to compare,
 without starting Git; a process reuses the walk of a tree of more than 768
 directories for ten times as long as that walk took, and repeats it sooner
 when a directory that holds source changed. A missing or different extractor
-fingerprint forces one rebuild.
+fingerprint forces one rebuild, and a different source policy one scan.
 
-The current structural cache schema is version 14, stored in the database's
+The current structural cache schema is version 15, stored in the database's
 `user_version`. A database of another version is emptied and rebuilt, and a
-file that is not a database is replaced. Version 14 stores numbers and runs
+file that is not a database is replaced. Version 15 adds the `refs_kind_target`
+index on `(kind, target_name)` for cross-boundary bridges (`hotfixes`,
+`sends_proto`, `handles_proto`, `reads_config`), plus `config_rows` and an
+optional `config_rows_fts` trigram index that store unbounded configuration rows
+outside the symbol table (see ADRs 0058 and 0059); version 14 stores numbers and runs
 that start with a digit among the words of a file, marks a file that holds a
 run too long to be a word, and adds the vocabulary of those words; version 13
 added the words of each
@@ -135,8 +148,9 @@ file to the table of source terms and an index on the declared type of a
 member; version 12 added that declared type
 and the table of the names that calls are made through; version 11
 added the two full-text tables; version 10 moved the index into SQLite. The
-tree stamp is an optional header row: an index stored without it is scanned
-once to record it. Version 8 adds heading, table, and
+tree stamp, the digest of the source policy, and the counts of files it does
+not list are optional header rows: an index stored without them is scanned
+once to record them. Version 8 adds heading, table, and
 sheet symbols plus `references` edges for Markdown links and code-to-document
 or code-to-projection mentions. Version 9 stored newline-delimited records in
 `structural-index.jsonl`, and earlier versions one JSON document in
