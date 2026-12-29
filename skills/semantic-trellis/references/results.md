@@ -14,6 +14,16 @@ did not check for changed files, so a symbol added since then is a miss and a
 moved line can be off. `strellis structure`, run where the index can be
 written, brings it up to date.
 
+`staleFiles` names files that changed or were deleted after the index was
+built, when the read needed their text and could not refresh the index: with
+`--no-refresh`, or where it cannot be written. What the result says of their
+symbols, references, and lines is from the last build, and their text is not
+in it: no source, nothing quoted in `mentions` and `owner`, and no match for
+the words of a question in Chinese, Japanese, or Korean. Open such a file
+directly and look for the symbol by its name. Only a grep searches these
+files, as they are now. `omittedStaleFiles` counts those that are not listed.
+A changed file whose text the read did not need is not named.
+
 A trace, an outline, and an ask add `curated` when the curated graph of the
 repository owns the files they show: the `nodes`, with `locked` on those that
 change only by an explicit decision, the `invariants` the code must keep, and
@@ -76,7 +86,7 @@ What a search did not look at is in fields of its own:
 | Field | Meaning |
 |---|---|
 | `unlistedFiles` | Given when nothing matched: files of a type that the project configuration does not list, counted by extension. The text may be in one of them, so search those files directly |
-| `staleFiles` | With `--no-refresh`: files that changed since the index was built. Their hits are current, but a new word in them can be missed |
+| `staleFiles` | Files that changed since the index was built. Their hits are current, but a new word in them can be missed, and the symbol a hit is put under is the one that was at that line |
 | `unindexedTruncated` | With `--no-refresh`, which also searches the text files outside the index that are nearest to the root: some were left out. `--in` leaves out fewer, and `--include-unindexed` none |
 
 Look first for named handlers of a numeric code. A file header that

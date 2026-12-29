@@ -155,7 +155,11 @@ so a read seldom waits for it. Each query
 reads the rows it needs through indexes, so its memory follows the size of its
 result instead of the size of the repository. Source reads are verified and
 cached by content hash within a bounded least-recently-used budget, with
-byte-order-mark-aware decoding. A pass over many files, such as a grep of the
+byte-order-mark-aware decoding. A read can meet a file whose content is no
+longer the indexed one: when it does not refresh, when the index cannot be
+written, or when the file changes while it runs. It then answers without the
+text of that file and names it, and a grep searches the file as it is on disk
+and names it too. A pass over many files, such as a grep of the
 whole repository, uses that cache and fills its free room but evicts nothing,
 so a repository larger than the budget keeps a stable part of it cached.
 Natural-language

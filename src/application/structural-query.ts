@@ -29,9 +29,9 @@ import {
 } from "../structural/queries.js";
 import { cjkBigrams, isSourceWord } from "../structural/source-evidence.js";
 import { NumericAssignments, type AssignmentLine } from "../structural/numeric-assignments.js";
-import { readVerifiedSource } from "../infrastructure/source-cache.js";
+import { isStaleSourceError, readIndexedSource, staleFilesOf } from "./indexed-source.js";
 import { RETAINED_SOURCE_FILES, sourceExcerpt } from "./source-excerpt.js";
-import { grepIndex, isStaleSourceError, type LineSpan } from "./structural-grep.js";
+import { grepIndex, type LineSpan } from "./structural-grep.js";
 import { withStructuralIndex } from "./structure.js";
 import { dispatchEvidence, type DispatchEvidence } from "./dispatch-evidence.js";
 
@@ -87,6 +87,12 @@ export interface FileSymbolsResult {
   /** Those symbols counted by their kind; empty when none is left out. */
   omittedKinds: Partial<Record<StructuralSymbolKind, number>>;
   sourceContexts: StructuralSymbolSource[];
+  /**
+   * The file, when its source was asked for and it changed or went away after
+   * it was indexed. Its symbols are then listed as they were indexed, without
+   * their source.
+   */
+  staleFiles?: string[] | undefined;
   curatedContext?: CuratedPathContext | undefined;
   build: StructuralBuildMetrics;
 }
@@ -213,15 +219,13 @@ export interface TraceResult {
   members: TraceMembers[];
   /**
    * Text that names the focus, searched only when its callers were asked for
-   * and no resolved reference leads to it. Null when no search ran, or when a
-   * file changed while it ran.
+   * and no resolved reference leads to it. Null when no search ran.
    */
   mentions: TraceMentions | null;
   /**
    * How the owner of the focus is used, for a function or method that no
    * resolved reference leads to and that `mentions` cannot tell apart from
-   * others of its name. Null otherwise, and when a file changed while it was
-   * read.
+   * others of its name. Null otherwise.
    */
   owner: TraceOwner | null;
   /**
@@ -239,6 +243,13 @@ export interface TraceResult {
    */
   anchor: TraceTextAnchor | null;
   sourceContexts: StructuralSymbolSource[];
+  /**
+   * Files whose text the trace needed and that changed or went away after they
+   * were indexed, those of listed symbols first. The symbols and references of
+   * such a file are the indexed ones. Its text is left out: no source of it is
+   * returned, and its lines are missing from `mentions`, `owner`, and `anchor`.
+   */
+  staleFiles?: string[] | undefined;
   curatedContext?: CuratedPathContext | undefined;
   build: StructuralBuildMetrics;
 }
@@ -330,12 +341,17 @@ function sourceBudget(maxSourceCharacters: number | undefined): number {
   return Math.max(0, Math.min(200_000, Math.floor(maxSourceCharacters ?? 20_000)));
 }
 
-/** Source for each request in order, until the character budget is used up. */
+/**
+ * Source for each request in order, until the character budget is used up. A
+ * file that changed since it was indexed gives none and joins `stale`; without
+ * `stale` it fails the read.
+ */
 async function collectSourceContexts(
   root: string,
   requests: readonly SourceRequest[],
   maxSourceCharacters: number | undefined,
   hashes: ReadonlyMap<string, string>,
+  stale: Set<string> | undefined,
   shareFirst = 0,
   includeAssignments = false,
 ): Promise<StructuralSymbolSource[]> {
@@ -350,7 +366,9 @@ async function collectSourceContexts(
     if (lines === undefined) {
       const hash = hashes.get(symbol.path);
       if (hash === undefined) return null;
-      lines = (await readVerifiedSource(root, symbol.path, hash)).split(/\r?\n/);
+      const text = await readIndexedSource(root, symbol.path, hash, stale);
+      if (text === null) return null;
+      lines = text.split(/\r?\n/);
       if (sources.size >= RETAINED_SOURCE_FILES) sources.clear();
       sources.set(symbol.path, lines);
     }
@@ -404,11 +422,16 @@ async function collectSourceContexts(
   return output;
 }
 
+/**
+ * Source for the symbols, in order. A file that changed or went away since it
+ * was indexed fails the read, unless `stale` is given to collect such files.
+ */
 export async function getSymbolSourceContexts(
   root: string,
   symbols: StructuralSymbol[],
   options: StructuralSourceOptions,
   hashes: ReadonlyMap<string, string>,
+  stale?: Set<string>,
 ): Promise<StructuralSymbolSource[]> {
   if (options.includeBody !== true) return [];
   return collectSourceContexts(
@@ -420,6 +443,7 @@ export async function getSymbolSourceContexts(
     })),
     options.maxSourceCharacters,
     hashes,
+    stale,
   );
 }
 
@@ -585,6 +609,7 @@ async function groupedCallMentions(
   index: StructuralIndexReader,
   trace: StructuralTrace,
   limit: number,
+  stale: Set<string>,
 ): Promise<TraceMentions | null> {
   if (!trace.queries || !trace.depth || trace.direction === "outgoing" || limit < 1) return null;
   const candidates = trace.focus.filter(s =>
@@ -607,6 +632,7 @@ async function groupedCallMentions(
     limit: Math.min(3, limit),
     maxHitsPerGroup: 2,
     accept: line => !/^\s*(?:--|#|\/\/|\/\*|\*|(?:local\s+)?function\b)/.test(line),
+    leaveOut: stale,
   });
   if (!found.groups.length || found.totalHits > 12) return null;
   return {
@@ -634,6 +660,10 @@ async function groupedCallMentions(
  * names in `via`: the members that hold a value of that type, through which
  * an instance method is called. Those lines are listed when there are any,
  * and the search is reported when there are none.
+ *
+ * The lines of a file that changed since it was indexed are left out: they
+ * may have moved, and what is on them now is no part of the trace. The file
+ * joins `stale`.
  */
 async function mentionsOfFocus(
   root: string,
@@ -642,6 +672,7 @@ async function mentionsOfFocus(
   held: readonly DeclaredMembers[],
   limit: number,
   maxFiles: number,
+  stale: Set<string>,
   via: readonly string[] = [],
 ): Promise<TraceMentions | null> {
   const name = focus[0]?.name;
@@ -666,6 +697,7 @@ async function mentionsOfFocus(
       oncePerLine: true,
       // Every pattern below has the name between word boundaries.
       word: name,
+      leaveOut: stale,
     });
 
   const named = `\\b${name}\\b`;
@@ -747,19 +779,21 @@ async function ownerOfFocus(
   use: OwnerUse,
   hashes: ReadonlyMap<string, string>,
   maxFiles: number,
+  stale: Set<string>,
 ): Promise<TraceOwner | null> {
   const of = use.owners[0]?.qualifiedName;
   if (of === undefined) return null;
-  const mentions = await mentionsOfFocus(root, index, use.owners, use.held, OWNER_MENTIONS, maxFiles);
+  const mentions = await mentionsOfFocus(
+    root, index, use.owners, use.held, OWNER_MENTIONS, maxFiles, stale,
+  );
   const sources = new Map<string, string[]>();
   const referenced: TraceMemberUse[] = [];
   for (const { member, total, edge, from } of use.referenced) {
     let lines = sources.get(from.path);
     if (lines === undefined) {
       const hash = hashes.get(from.path);
-      lines = hash === undefined
-        ? []
-        : (await readVerifiedSource(root, from.path, hash)).split(/\r?\n/);
+      const source = hash === undefined ? null : await readIndexedSource(root, from.path, hash, stale);
+      lines = source?.split(/\r?\n/) ?? [];
       sources.set(from.path, lines);
     }
     const text = lines[edge.line - 1]?.trim().slice(0, MENTION_TEXT_CHARACTERS);
@@ -811,6 +845,8 @@ interface TextAnchor {
  *
  * A text in more symbols than `maxHolders` is started from only where a
  * symbol is named after it. The focus may then be empty.
+ *
+ * A file that changed since it was indexed is not searched and joins `stale`.
  */
 async function anchorsInText(
   root: string,
@@ -820,6 +856,7 @@ async function anchorsInText(
   maxLines: number,
   maxHolders: number,
   maxFiles: number,
+  stale: Set<string>,
 ): Promise<{ anchor: TraceTextAnchor; focus: TextAnchor[] } | null> {
   const text = query.trim();
   // An id that matches no symbol is a miss, not a text.
@@ -832,6 +869,7 @@ async function anchorsInText(
     limit: ANCHOR_SEARCH_SYMBOLS,
     maxHitsPerGroup: 1,
     oncePerLine: true,
+    leaveOut: stale,
     ...(leading || trailing
       ? {
         accept: (line: string, start: number, length: number) =>
@@ -904,6 +942,7 @@ async function getTraceSourceContexts(
   trace: StructuralTrace,
   options: TraceSourceOptions,
   hashes: ReadonlyMap<string, string>,
+  stale: Set<string>,
   anchors: readonly TextAnchor[] = [],
 ): Promise<StructuralSymbolSource[]> {
   if (options.includeBody !== true) return [];
@@ -926,7 +965,7 @@ async function getTraceSourceContexts(
     });
   }
   return collectSourceContexts(
-    root, requests, options.maxSourceCharacters, hashes,
+    root, requests, options.maxSourceCharacters, hashes, stale,
     trace.queries ? trace.focus.length : 0, options.includeAssignments,
   );
 }
@@ -1000,6 +1039,9 @@ async function loadCuratedContext(
  * every later request. An outline that does not fit is cut where the budget
  * ends and says how many symbols of which kinds are left; `offset` goes on
  * from there.
+ *
+ * A file that changed since it was indexed is outlined as it was, without
+ * source, and is named in `staleFiles` when its source was asked for.
  */
 export async function getFileSymbols(
   root: string,
@@ -1015,6 +1057,7 @@ export async function getFileSymbols(
     root,
     { refresh, repairStale: options.repairStale !== false },
     async (index, build) => {
+      const stale = new Set<string>();
       // Symbols and hashes come from one view of the index; the hash then
       // guards every source read against a file that changed afterwards.
       const { path, page, total, omittedKinds, hashes } = index.snapshot(() => {
@@ -1034,6 +1077,7 @@ export async function getFileSymbols(
           hashes: symbolSourceHashes(index, listed.symbols),
         };
       });
+      const sourceContexts = await getSymbolSourceContexts(root, page.symbols, options, hashes, stale);
       const curatedContext = await loadCuratedContext(root, [path]);
       return {
         file,
@@ -1043,7 +1087,8 @@ export async function getFileSymbols(
         offset: page.offset,
         omittedSymbols: page.omitted,
         omittedKinds,
-        sourceContexts: await getSymbolSourceContexts(root, page.symbols, options, hashes),
+        sourceContexts,
+        ...staleFilesOf(stale, [path]),
         ...(curatedContext === undefined ? {} : { curatedContext }),
         build,
       };
@@ -1067,6 +1112,9 @@ export async function getFileSymbols(
  *
  * A query that names no symbol is searched as text. When the source holds it,
  * the trace starts from the first symbols that do, and says so in `anchor`.
+ *
+ * The symbols and references are those of the index. The text of a file that
+ * changed since it was indexed is left out, and `staleFiles` names the file.
  */
 export async function traceProjectStructure(
   root: string,
@@ -1080,6 +1128,7 @@ export async function traceProjectStructure(
     root,
     { refresh, repairStale: options.repairStale !== false },
     async (index, build) => {
+      const stale = new Set<string>();
       const levels = Math.max(0, Math.floor(depth));
       const followed = options.followChain === true && levels > 0;
       const room = options.maxSymbols ?? (followed || options.also?.length ? FOLLOWED_SYMBOLS : undefined);
@@ -1136,10 +1185,11 @@ export async function traceProjectStructure(
             options.maxAnchorLines ?? ANCHOR_LINES_LISTED,
             options.maxAnchorHolders ?? ANCHOR_HOLDERS,
             options.maxMentionFiles ?? MENTION_SEARCH_FILES,
+            stale,
           );
         } catch (error) {
-          // A file changed while its text was searched. The trace is the miss
-          // it was; the next one searches again.
+          // A search of the text also opens the curated graph. Where that
+          // file is missing the trace is the miss it was.
           if (!isStaleSourceError(error)) throw error;
         }
         if (anchored !== null && anchored.focus.length > 0) {
@@ -1155,6 +1205,7 @@ export async function traceProjectStructure(
         reached.trace,
         options,
         hashes,
+        stale,
         anchored?.focus ?? [],
       );
       let trace = reached.trace;
@@ -1188,6 +1239,7 @@ export async function traceProjectStructure(
             held,
             options.maxMentions ?? MENTIONS_LISTED,
             maxFiles,
+            stale,
             used?.holders ?? [],
           );
           // Lines that name the focus are the answer where they can be read:
@@ -1199,25 +1251,27 @@ export async function traceProjectStructure(
             mentions.broader === undefined &&
             mentions.total > COMMON_NAME_LINES
           ) {
-            owner = await ownerOfFocus(root, index, used, usedHashes, maxFiles);
+            owner = await ownerOfFocus(root, index, used, usedHashes, maxFiles, stale);
           }
         } catch (error) {
-          // A file changed while its text was searched. The trace itself is
-          // read from the index and still answers; the next one searches again.
+          // The curated graph is missing. The trace itself is read from the
+          // index and still answers.
           if (!isStaleSourceError(error)) throw error;
         }
       }
       if (options.includeDispatch && options.includeBody && !mentions && !chain &&
         index.fileCount() <= (options.maxMentionFiles ?? MENTION_SEARCH_FILES)) {
         try {
-          mentions = await groupedCallMentions(root, index, trace, options.maxMentions ?? MENTIONS_LISTED);
+          mentions = await groupedCallMentions(
+            root, index, trace, options.maxMentions ?? MENTIONS_LISTED, stale,
+          );
         } catch (error) {
           if (!isStaleSourceError(error)) throw error;
         }
       }
       const listed = new Set(trace.symbols.map((symbol) => symbol.id));
       const dispatch = options.includeDispatch && options.includeBody && !chain
-        ? await dispatchEvidence(root, index, trace, hashes, Math.min(1_200, sourceBudget(options.maxSourceCharacters) - sourceLength(sourceContexts)))
+        ? await dispatchEvidence(root, index, trace, hashes, Math.min(1_200, sourceBudget(options.maxSourceCharacters) - sourceLength(sourceContexts)), stale)
         : undefined;
       const curatedContext = await loadCuratedContext(
         root,
@@ -1238,6 +1292,7 @@ export async function traceProjectStructure(
         through: reached.through.filter((path) => listed.has(path.symbolId)),
         anchor: anchored?.anchor ?? null,
         sourceContexts,
+        ...staleFilesOf(stale, trace.symbols.map((symbol) => symbol.path)),
         ...(curatedContext === undefined ? {} : { curatedContext }),
         build,
       };

@@ -61,7 +61,9 @@ Codex runs an agent's shell commands in a sandbox, which can be read-only.
 There `strellis` cannot write `.semantic-trellis/local/`, so a read answers
 from the index as it was last built, without checking for changed files, and
 says `"readOnlyIndex": true`. A symbol added since the last build is then a
-miss. Build the index, and refresh it after changes, outside the sandbox:
+miss. Where a read needs the text of a file that changed since, it answers
+without that text and names the file in `staleFiles`; a grep searches the file
+as it is. Build the index, and refresh it after changes, outside the sandbox:
 
 ```bash
 strellis structure

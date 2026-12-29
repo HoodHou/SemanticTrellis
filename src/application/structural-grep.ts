@@ -14,10 +14,7 @@ import {
   listRepositoryFiles,
   type RepositoryFileList,
 } from "../infrastructure/repository-scanner.js";
-import {
-  readVerifiedSource,
-  SourceHashMismatchError,
-} from "../infrastructure/source-cache.js";
+import { SourceHashMismatchError } from "../infrastructure/source-cache.js";
 import { decodeSourceText } from "../infrastructure/text-decoder.js";
 import type {
   IndexedFile,
@@ -29,8 +26,11 @@ import { pathMayHaveStructure } from "../structural/freshness.js";
 import { isCallableKind } from "../structural/queries.js";
 import { SOURCE_LONG_RUN_TERM, isSourceWord } from "../structural/source-evidence.js";
 import { sourceNeedsOf } from "../structural/source-needs.js";
+import { isStaleSourceError, readIndexedSource, staleFilesOf } from "./indexed-source.js";
 import { buildStructuralIndex, withStructuralIndex } from "./structure.js";
 import { RETAINED_SOURCE_FILES, sourceExcerpt } from "./source-excerpt.js";
+
+export { isStaleSourceError };
 
 export interface StructuralGrepOptions {
   fixed?: boolean;
@@ -44,7 +44,8 @@ export interface StructuralGrepOptions {
   repairStale?: boolean;
   /**
    * When true, files modified or deleted after indexing do not abort grep:
-   * modified files are searched from disk and reported in `staleFiles`.
+   * modified files are searched from disk and reported in `staleFiles`. A
+   * search of an index that cannot be written always does this.
    */
   allowStale?: boolean;
   /**
@@ -340,6 +341,13 @@ export interface IndexedGrepOptions extends StructuralGrepOptions {
    * a file that changed since.
    */
   word?: string | undefined;
+  /**
+   * Files that changed or went away after they were indexed are left out of
+   * the search and added here, for a caller whose answer is about the source
+   * as it was indexed. `allowStale` searches them as they are on disk instead,
+   * and without either the search fails.
+   */
+  leaveOut?: Set<string> | undefined;
 }
 
 /**
@@ -526,7 +534,7 @@ async function unindexedToSearch(
  * holds, only those are read, and the search answers for the others as they
  * were indexed, as a trace does. The index is neither refreshed nor repaired:
  * a file that is read and changed after it was indexed fails with
- * `SourceHashMismatchError` unless `allowStale` is true.
+ * `SourceHashMismatchError` unless `allowStale` or `leaveOut` is given.
  */
 export async function grepIndex(
   root: string,
@@ -544,7 +552,7 @@ export async function grepIndex(
   const limit = Math.max(1, Math.floor(options.limit ?? 2_000));
   const maxHitsPerGroup = Math.max(1, Math.min(limit, Math.floor(options.maxHitsPerGroup ?? 50)));
   const contextLines = Math.max(0, Math.min(20, Math.floor(options.contextLines ?? 0)));
-  const staleFilesSet = new Set<string>();
+  const stale = options.leaveOut ?? new Set<string>();
   let expression: RegExp;
   let anywhere: RegExp | null;
   try {
@@ -617,7 +625,11 @@ export async function grepIndex(
             symbols: index.symbolOutlines(file.path),
           }));
           if (!allowStale && current.file?.hash !== file.hash) {
-            throw new SourceHashMismatchError(file.path, file.hash, current.file?.hash ?? "");
+            if (options.leaveOut === undefined) {
+              throw new SourceHashMismatchError(file.path, file.hash, current.file?.hash ?? "");
+            }
+            stale.add(file.path);
+            return;
           }
           symbols = current.symbols.length > 0 ? current.symbols : [fallbackFileSymbol()];
         }
@@ -690,14 +702,10 @@ export async function grepIndex(
     }
   };
 
-  const readIndexedSource = async (file: IndexedFile): Promise<string | null> => {
-    try {
-      return await readVerifiedSource(root, file.path, file.hash, { sweep: true });
-    } catch (error) {
-      if (!allowStale || !isStaleSourceError(error)) throw error;
-      staleFilesSet.add(file.path);
-      return readDiskText(root, file.path, 4_000_000);
-    }
+  const textOf = async (path: string, hash: string, sweep: boolean): Promise<string | null> => {
+    const met = allowStale || options.leaveOut !== undefined ? stale : undefined;
+    const text = await readIndexedSource(root, path, hash, met, { sweep });
+    return text === null && allowStale ? readDiskText(root, path, 4_000_000) : text;
   };
 
   const terms = options.word !== undefined && isSourceWord(options.word)
@@ -714,7 +722,7 @@ export async function grepIndex(
       const sources = await mapWithConcurrency(
         files,
         FILE_WINDOW,
-        (file) => readIndexedSource(file),
+        (file) => textOf(file.path, file.hash, true),
       );
       files.forEach((file, position) => {
         const text = sources[position];
@@ -774,18 +782,9 @@ export async function grepIndex(
     if (options.includeBody !== true && contextLines === 0) return [];
     let lines = retainedLines.get(ranked.group.path);
     if (lines === undefined) {
-      let text: string | null;
-      if (ranked.hash === "") {
-        text = await readDiskText(root, ranked.group.path, 4_000_000);
-      } else {
-        try {
-          text = await readVerifiedSource(root, ranked.group.path, ranked.hash);
-        } catch (error) {
-          if (!allowStale || !isStaleSourceError(error)) throw error;
-          staleFilesSet.add(ranked.group.path);
-          text = await readDiskText(root, ranked.group.path, 4_000_000);
-        }
-      }
+      const text = ranked.hash === ""
+        ? await readDiskText(root, ranked.group.path, 4_000_000)
+        : await textOf(ranked.group.path, ranked.hash, false);
       lines = (text ?? "").split(/\r?\n/);
       if (retainedLines.size >= RETAINED_SOURCE_FILES) retainedLines.clear();
       retainedLines.set(ranked.group.path, lines);
@@ -853,7 +852,6 @@ export async function grepIndex(
   }
   const totalHits = selected.totalHits;
   const storedHits = selectedGroups.reduce((total, group) => total + group.hits.length, 0);
-  const staleFiles = [...staleFilesSet].sort();
   const unlistedFiles = totalHits === 0 ? index.header().unlistedFiles : {};
   return {
     pattern,
@@ -865,16 +863,10 @@ export async function grepIndex(
     symbolAttributionRate: totalHits === 0 ? 0 : selected.symbolAttributed / totalHits,
     curatedAttributionRate: totalHits === 0 ? 0 : selected.curatedAttributed / totalHits,
     queryDurationMs: Number((performance.now() - queryStarted).toFixed(3)),
-    ...(staleFiles.length > 0 ? { staleFiles } : {}),
+    ...staleFilesOf(stale, selectedGroups.map((group) => group.path)),
     ...(unindexedTruncated ? { unindexedTruncated: true as const } : {}),
     ...(Object.keys(unlistedFiles).length > 0 ? { unlistedFiles } : {}),
   };
-}
-
-/** Whether a read failed because a file changed or went away after it was indexed. */
-export function isStaleSourceError(error: unknown): boolean {
-  return error instanceof SourceHashMismatchError ||
-    (error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT");
 }
 
 export async function grepStructure(
@@ -888,17 +880,26 @@ export async function grepStructure(
       root,
       { refresh: options.refresh === true, repairStale: options.repairStale !== false },
       async (index, build) => {
-        const result = await grepIndex(root, pattern, index, options);
-        return build.readOnly === true ? { ...result, readOnly: true as const } : result;
+        if (build.readOnly !== true) return grepIndex(root, pattern, index, options);
+        // An index that cannot be written cannot be brought up to date either.
+        const result = await grepIndex(root, pattern, index, { ...options, allowStale: true });
+        return { ...result, readOnly: true as const };
       },
     );
   } catch (error) {
     if (options.repairStale === false || !isStaleSourceError(error)) throw error;
     await buildStructuralIndex(root);
+    // A file that changes again, or whose size and time hide that it changed,
+    // is stale after a rebuild too. This search then answers and names it.
     return withStructuralIndex(
       root,
       { refresh: false, repairStale: false },
-      (index) => grepIndex(root, pattern, index, { ...options, refresh: false, repairStale: false }),
+      (index) => grepIndex(root, pattern, index, {
+        ...options,
+        refresh: false,
+        repairStale: false,
+        allowStale: true,
+      }),
     );
   }
 }

@@ -11,7 +11,8 @@ need.
 Every read brings the index up to date before it answers. `--no-refresh` keeps
 a read from that: it answers from the index as it is stored. Use it only when
 the user asks for it or something else refreshes the index, because files that
-changed since are not seen as they are now.
+changed since are not seen as they are now. `staleFiles` names those whose
+text the read needed.
 
 ## trace
 

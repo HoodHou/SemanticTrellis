@@ -88,7 +88,9 @@ Lifecycle:
 
 Reads that do not refresh:
   --no-refresh  Answer from the index as it is stored: no file is checked and
-                nothing is repaired. Only a missing index is built. A grep
+                nothing is repaired. Only a missing index is built. The source
+                of a file that changed since is left out, and the answer names
+                the file. A grep searches such a file as it is on disk. It
                 then also searches the text files outside the index that are
                 nearest to the root, and says when it left some out.
                 --include-unindexed searches all of them, refreshed or not.
@@ -127,6 +129,17 @@ function unlistedNotice(root: string, unlistedFiles: Record<string, number> | un
   const extensions = counts.map(([extension]) => extension).join(",");
   return `Not indexed: ${files} file(s) whose type source.extensions does not list: ${types}.\n` +
     `To index them: strellis init --add-extensions "${extensions}" "${root}"`;
+}
+
+// The changed files that a line of text names.
+const STALE_FILES_NAMED = 10;
+
+/** Names the files that a read met and that the index no longer describes, after what the read did. */
+function staleNotice(did: string, staleFiles: readonly string[] | undefined): string | null {
+  if (staleFiles === undefined || staleFiles.length === 0) return null;
+  const more = staleFiles.length - STALE_FILES_NAMED;
+  return `${did}, because changed or deleted since the index was built: ` +
+    `${staleFiles.slice(0, STALE_FILES_NAMED).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
 }
 
 function formatIssue(issue: AuditIssue): string {
@@ -444,6 +457,8 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
                   : "Narrow the search with --in, or read all of them with --include-unindexed."),
             );
           }
+          const stale = staleNotice("Searched as on disk", result.staleFiles);
+          if (stale !== null) io.out(stale);
           const notice = unlistedNotice(rootFrom(parsed.positionals[1]), result.unlistedFiles);
           if (notice !== null) io.out(notice);
           for (const group of result.groups) {
@@ -515,6 +530,8 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
                 `Go on with --offset ${result.offset + result.symbols.length}.`,
             );
           }
+          const stale = staleNotice("Not read", result.staleFiles);
+          if (stale !== null) io.out(stale);
           for (const source of result.sourceContexts) io.out(source.context.text);
         }
         return 0;
@@ -671,6 +688,8 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             }
             for (const member of owner.unreferenced) io.out(`  ${member.name} · 0`);
           }
+          const stale = staleNotice("Not read", result.staleFiles);
+          if (stale !== null) io.out(stale);
           for (const source of result.sourceContexts) io.out(source.context.text);
         }
         return 0;
@@ -703,6 +722,8 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
                 `${hit.symbol.path}:L${hit.symbol.span.startLine}`,
             );
           }
+          const stale = staleNotice("Not read", result.staleFiles);
+          if (stale !== null) io.out(stale);
         }
         return 0;
       }
@@ -747,6 +768,8 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
                 `${hit.symbol.path}:L${hit.symbol.span.startLine}`,
             );
           }
+          const stale = staleNotice("Not read", result.staleFiles);
+          if (stale !== null) io.out(stale);
           for (const source of result.sourceContexts) {
             io.out(
               `${source.path}:L${source.context.startLine}-L${source.context.endLine}`,

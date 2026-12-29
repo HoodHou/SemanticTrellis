@@ -116,6 +116,25 @@ function readOnlyIndex(source: { readOnly?: true | undefined }): { readOnlyIndex
   return source.readOnly === true ? { readOnlyIndex: true } : {};
 }
 
+// The changed files a result names. After a large update a search can meet
+// hundreds of them; the ones the result shows something of come first.
+const STALE_FILES_LISTED = 20;
+
+/**
+ * The files whose text a read needed and that are no longer as they were
+ * indexed, and how many more there are; absent when it met none.
+ */
+function staleFiles(
+  result: { staleFiles?: string[] | undefined },
+): { staleFiles?: string[]; omittedStaleFiles?: number } {
+  const files = result.staleFiles ?? [];
+  if (files.length === 0) return {};
+  return {
+    staleFiles: files.slice(0, STALE_FILES_LISTED),
+    ...(files.length > STALE_FILES_LISTED ? { omittedStaleFiles: files.length - STALE_FILES_LISTED } : {}),
+  };
+}
+
 /** A symbol listed under the path of its file. */
 function compactFileSymbol(symbol: StructuralSymbol): CompactFileSymbol {
   return {
@@ -174,6 +193,7 @@ export function compactFileSymbols(result: FileSymbolsResult) {
       : {}),
     symbols: result.symbols.map(compactFileSymbol),
     sourceContexts: result.sourceContexts.map(compactSource),
+    ...staleFiles(result),
     ...compactCurated(result.curatedContext),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
@@ -387,6 +407,7 @@ export function compactTrace(result: TraceResult) {
         score: suggestion.score,
       })),
     },
+    ...staleFiles(result),
     ...compactCurated(result.curatedContext),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
@@ -402,9 +423,7 @@ export function compactGrep(result: StructuralGrepResult) {
     symbolAttributionRate: result.symbolAttributionRate,
     curatedAttributionRate: result.curatedAttributionRate,
     queryDurationMs: result.queryDurationMs,
-    ...(result.staleFiles !== undefined && result.staleFiles.length > 0
-      ? { staleFiles: result.staleFiles }
-      : {}),
+    ...staleFiles(result),
     ...(result.unindexedTruncated === true ? { unindexedTruncated: true as const } : {}),
     ...(result.unlistedFiles === undefined ? {} : { unlistedFiles: result.unlistedFiles }),
     ...readOnlyIndex(result),
@@ -459,6 +478,7 @@ export function compactSymbolSearch(result: StructuralSymbolSearchResult) {
   return {
     query: result.query,
     hits: compactHits(result),
+    ...staleFiles(result),
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
   };
@@ -487,6 +507,7 @@ export function compactAsk(result: StructuralAskResult) {
     hits: compactHits(result),
     sourceContexts: result.sourceContexts.map(compactSource),
     calleeCruxes: result.calleeCruxes.map(compactSource),
+    ...staleFiles(result),
     curatedNodes: result.curatedNodes,
     ...compactCurated(result.curatedContext),
     ...refreshed(result.build),

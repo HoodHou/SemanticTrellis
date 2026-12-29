@@ -372,7 +372,11 @@ export interface StructuralGrepResult {
   queryDurationMs: number;
   /** Set as `StructuralBuildMetrics.readOnly` is. */
   readOnly?: true | undefined;
-  /** Paths whose disk content differed from the stored index during a stale-tolerant read. */
+  /**
+   * Files that changed or went away after they were indexed, as far as the
+   * search read them, those of the returned groups first. They were searched
+   * as they are on disk.
+   */
   staleFiles?: string[] | undefined;
   /**
    * Set when the search was to include text files outside the index and left

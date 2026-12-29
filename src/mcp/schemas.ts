@@ -322,6 +322,15 @@ export const structuralBuildMetricsSchema = z.object({
 /** Given when the index was read as it is stored, because its folder cannot be written. */
 const readOnlyIndexSchema = z.literal(true).optional();
 
+/**
+ * Given when a read needed the text of files that are no longer as they were
+ * indexed: their paths, and how many more there are than are listed.
+ */
+const staleFilesShape = {
+  staleFiles: z.array(z.string()).optional(),
+  omittedStaleFiles: z.number().int().positive().optional(),
+};
+
 export const structuralGrepOutputSchema = z.object({
   pattern: z.string(),
   filesSearched: z.number().int().nonnegative(),
@@ -331,7 +340,7 @@ export const structuralGrepOutputSchema = z.object({
   curatedAttributionRate: z.number().min(0).max(1),
   queryDurationMs: z.number().nonnegative(),
   readOnlyIndex: readOnlyIndexSchema,
-  staleFiles: z.array(z.string()).optional(),
+  ...staleFilesShape,
   unindexedTruncated: z.literal(true).optional(),
   unlistedFiles: z.record(z.string(), z.number().int().positive()).optional(),
   groups: z.array(
@@ -379,6 +388,7 @@ export const fileSymbolsOutputSchema = z.object({
   nextOffset: z.number().int().positive().optional(),
   symbols: z.array(compactFileSymbolSchema),
   sourceContexts: z.array(compactSourceSchema),
+  ...staleFilesShape,
   curated: compactCuratedSchema.optional(),
   refreshed: compactRefreshSchema.optional(),
   readOnlyIndex: readOnlyIndexSchema,
@@ -453,6 +463,7 @@ export const structuralTraceOutputSchema = z.object({
     }).optional(),
     suggestions: z.array(compactSymbolSchema.extend({ score: z.number() })),
   }),
+  ...staleFilesShape,
   curated: compactCuratedSchema.optional(),
   refreshed: compactRefreshSchema.optional(),
   readOnlyIndex: readOnlyIndexSchema,
@@ -466,6 +477,7 @@ export const structuralSymbolSearchOutputSchema = z.object({
     inDegree: z.number().int().nonnegative(),
     curatedNodeIds: z.array(z.string()).optional(),
   })),
+  ...staleFilesShape,
   refreshed: compactRefreshSchema.optional(),
   readOnlyIndex: readOnlyIndexSchema,
 });

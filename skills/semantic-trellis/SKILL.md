@@ -34,6 +34,9 @@ works; do not spend a request on checking first.
   built, so files changed since then are not seen. Where the index is missing
   or the result is out of date, ask the user to run `strellis structure`
   where it can write, and read files directly meanwhile.
+- **`staleFiles`:** these files changed after the index was built, and the
+  read could not refresh it. Except in a grep, their source is missing from
+  the result, and the lines given for them can be off. Open them directly.
 - **`unlistedFiles`, or "No .erl file is indexed":** the project was set up
   by a version that did not read this file type yet. Search those files
   directly, and tell the user that `strellis init --add-extensions .erl,.hrl`

@@ -23,6 +23,12 @@ const transport = [
   "end",
 ];
 
+const screen = [
+  "public class Screen {",
+  "public void RunTask(dynamic unknown) { unknown.FinishJob(); }",
+  "}",
+];
+
 describe("supplementary source in an agent trace", () => {
   let root: string;
   const trace = async (name: string, options?: AgentTraceOptions) =>
@@ -53,11 +59,7 @@ describe("supplementary source in an agent trace", () => {
     await write("Handler.cs", [
       "public class Handler {", "public void FinishJob() { }", "public void RunOnce() { }", "}",
     ]);
-    await write("Other.cs", [
-      "public class Screen {",
-      "public void RunTask(dynamic unknown) { unknown.FinishJob(); }",
-      "}",
-    ]);
+    await write("Other.cs", screen);
     await initializeProject(root);
     await buildStructuralIndex(root);
   });
@@ -113,6 +115,17 @@ describe("supplementary source in an agent trace", () => {
     expect(outgoing.mentions).toBeUndefined();
   });
 
+  it("leaves out a possible call in a file that changed since the index was built", async () => {
+    await writeFile(join(root, "Other.cs"), ["// A line above the others.", ...screen].join("\n"));
+    try {
+      const older = await agentTrace(root, "Handler.FinishJob", { also: ["Handler.RunOnce"], repairStale: false });
+      expect(older.trace.mentions).toBeUndefined();
+      expect(older.staleFiles).toEqual(["Other.cs"]);
+    } finally {
+      await writeFile(join(root, "Other.cs"), screen.join("\n"));
+    }
+  });
+
   it("shows whole local feature guards and explicit numeric constants for a branch", async () => {
     const body = (await trace("Platform.Active")).symbols[0]?.source;
     expect(body?.directives?.map(s => s.line)).toEqual([1, 2, 3, 4, 5]);
@@ -130,6 +143,10 @@ describe("supplementary source in an agent trace", () => {
   it("does not reuse a registration after its source changes", async () => {
     await writeFile(join(root, "Transport.lua"), transport.join("\n").replace("Finish_", "Discard_"));
     try {
+      // Until the next build the index still leads to the changed file.
+      const older = await agentTrace(root, "Client.Finish_42", { repairStale: false });
+      expect(older.trace.dispatchCandidate).toBeUndefined();
+      expect(older.staleFiles).toEqual(["Transport.lua"]);
       await buildStructuralIndex(root);
       expect((await trace("Client.Finish_42")).dispatchCandidate).toBeUndefined();
     } finally {

@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-29
-- Amends: ADR 0028, ADR 0033, ADR 0060
+- Amends: ADR 0028, ADR 0033, ADR 0054, ADR 0060
 
 ## Context
 
@@ -61,6 +61,22 @@ With `structural` settings in the configuration every
 changed Lua or Erlang file did the same, because the version stored with a
 file includes a digest of the settings and the one it was compared with did
 not.
+
+### Reads that failed on one changed file
+
+A read that does not refresh meets files that changed after the index was
+built, and so does every read where the index cannot be written, as in the
+read-only sandbox of ADR 0054. A trace, an outline, or an ask that had to
+return source from one such file failed as a whole, also when that file was
+one caller among thirty. Where the index cannot be written a grep failed too,
+because it tried to rebuild the index. A trace that searched the text for the
+lines that name a symbol lost all of them when one of their files had changed,
+and a search in Chinese skipped such a file, both without a word.
+
+In a copy of the tree above, a line was added at the top of every tenth file
+after the index was built. Of 90 traces that did not refresh, 14 failed and 38
+more lost the lines that name their symbol. Of 90 questions 21 failed, and of
+90 outlines with source 10.
 
 ## Decision
 
@@ -130,6 +146,24 @@ its extension, its kind, and its size. The process remembers the files that
 were left out and looks at them itself, so one that shrinks below the size
 limit is found.
 
+### A changed file leaves a gap, and the answer names it
+
+- A trace, an outline, an ask, and a symbol search answer with what the index
+  holds. The text of a file that is no longer as it was indexed is left out:
+  its source, its lines that name a symbol, and its part in a search for the
+  words of a question. `staleFiles` names the file. This holds for every read,
+  since a file can also change while one runs.
+- A grep is asked for the text that is there now. It searches such a file as
+  it is on disk and names it, now also where the index cannot be written.
+- The compact results name at most 20 files, those the result shows something
+  of first, and count the others in `omittedStaleFiles`. In the changed copy a
+  search in Chinese meets up to 126 changed files and a grep for a common word
+  262. The library and `--json` name all of them, and the text output of the
+  CLI says which files were not read.
+- `grepStructure` and `getSymbolSourceContexts` in the library still fail for
+  a caller that turned the refresh off and did not say that it takes such
+  files.
+
 ## Alternatives considered
 
 - Ask for `verify` whenever nothing was found. A tier that is never `fast`
@@ -146,6 +180,14 @@ limit is found.
 - Search the unindexed files in the order of their names until the limit.
   Configuration that people write is small and near the root; the first files
   by name can all lie in one directory of exports.
+- Show the text that is now on the lines of a symbol. One line added above
+  moves all of them, and the source under a name would be that of something
+  else.
+- Parse the changed file for the one answer. The references into it and out of
+  it would still be those of the last build, so the answer would mix two
+  states of the repository.
+- Keep failing, and let the caller ask again without source. An agent pays a
+  request for that and loses the source of the files that did not change.
 
 ## Consequences
 
@@ -176,6 +218,12 @@ The same 535 files, one at a time, on the same index:
   resolved again once.
 - The report of `impact` only gained fields: `missingChangedFiles` and
   `staleChangedFiles`.
+- The reads of the changed copy all answer, and 52 of the 90 traces name a
+  changed file. A trace takes 68 ms in the mean there, which is what it takes
+  in the unchanged copy. It had taken 6 ms because the search for the lines
+  that name a symbol gave up at the first changed file.
+- The trace, the outline, the ask, and the symbol search gained `staleFiles`.
+  Where no file changed, their results are what they were.
 
 Still not covered:
 
@@ -187,5 +235,9 @@ Still not covered:
   finding can be a coincidence, and it says "hold their names" for that
   reason.
 - A read that does not refresh does not notice a change of the configuration.
+- `staleFiles` names only files whose text the answer needed. A changed file
+  that it did not read, and a symbol or a word that is new in one, go
+  unnoticed. Rows of a configuration table and bridges come from the index
+  alone, and their results name no file.
 - A committed file over the size limit that shrinks below it is found only by
   a read that asks Git, and without Git only by the next scan.

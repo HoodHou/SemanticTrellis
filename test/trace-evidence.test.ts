@@ -226,6 +226,27 @@ describe("a trace of a method without resolved callers", () => {
     });
   });
 
+  it("keeps the uses of the owner in a file that changed, without their text", async () => {
+    const root = await repository();
+    await trace(root, "Bag.Drop");
+    const moved = `// A line above the others.\n${(FILES["src/Runner.cs"] ?? []).join("\n")}\n`;
+    await writeFile(join(root, "src", "Runner.cs"), moved, "utf8");
+    const dropped = await traceProjectStructure(root, "Bag.Drop", "incoming", 1, false, {
+      includeBody: true,
+      repairStale: false,
+    });
+
+    // The lines are those of the index. What is on them now says nothing.
+    expect(dropped.owner?.referenced.map((use) => [use.member.name, use.total, use.line, use.text])).toEqual([
+      ["Add", 2, lineOf("src/Runner.cs", "Pack.Add()"), null],
+      ["Clear", 1, lineOf("src/Runner.cs", "Pack.Clear()"), null],
+    ]);
+    expect(dropped.owner?.mentions?.groups.map((group) => group.path)).toEqual(["src/Session.cs"]);
+    expect(dropped.staleFiles).toEqual(["src/Runner.cs"]);
+    const compact = compactTrace(dropped);
+    expect(structuralTraceOutputSchema.parse(compact)).toEqual(compact);
+  });
+
   it("lists a line that writes the name behind a member that holds the type", async () => {
     const root = await repository();
     const sold = await trace(root, "Bag.Sell");

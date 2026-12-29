@@ -53,6 +53,15 @@
 
 ### Fixed
 
+- With `--no-refresh`, a trace, an outline, or an ask failed when it had to
+  show source from a file that had changed or was deleted since the index was
+  built. In a read-only sandbox they failed the same way, and so did every
+  search that read such a file. They now answer with everything else and name
+  the file in `staleFiles`; a search still reads the file as it is. The lines
+  that name a symbol without callers were all missing when one of their files
+  had changed, and a search in Chinese, Japanese, or Korean skipped such a
+  file without a word. In a C# and Lua tree with every tenth file edited, 14
+  of 90 traces failed and 38 more lost those lines. See ADR 0061.
 - A file that Git reports as changed and that a scan leaves out, because it
   is deleted or over the size limit, made every read refresh the index: 70 to
   150 ms a read in a repository of two files, where a read of an unchanged one

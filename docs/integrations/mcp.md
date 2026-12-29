@@ -93,7 +93,7 @@ curation need full mode. See
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
 | Tools | 31 | 9 |
-| Tool list, characters | 89,003 | 6,489 |
+| Tool list, characters | 89,662 | 6,489 |
 | Of which names, descriptions, and input schemas | 19,312 | 5,455 |
 | A result | text and structured content | text |
 
@@ -113,11 +113,20 @@ of the CLI take the same option.
 
 What such a read makes of a repository that changed since the index was built:
 
-| Read | A file that changed |
+| Read | A file that changed or was deleted |
 |---|---|
-| Trace, outline, ask, symbol search | Is answered for as it was. A read that has to return its source fails with "Structural index is stale for <path>." and works with `includeBody: false` |
+| Trace, outline, ask, symbol search | Its symbols and references are those of the last build. Its text is left out, and `staleFiles` names it when the answer needed that text: as source, for the lines that name a symbol, or for the words of a question in Chinese, Japanese, or Korean |
 | Grep | Is searched as it is now and named in `staleFiles`. A word that is new in it can be missed |
+| Configuration tables, bridges | Is answered for as it was, and is not named |
 | Impact | Is named in `staleChangedFiles`, and the tier is at least `verify` |
+
+Open a file that `staleFiles` names to see what it holds now, and look for a
+symbol there by its name: except in a grep, the lines in the answer are those
+of the last build. At most 20 files are listed, those the answer shows
+something of first, and `omittedStaleFiles` counts the others. A changed file
+whose text the answer did not need is not named. A server whose index cannot
+be written, as in a read-only sandbox, answers in the same way, and so does
+any read when a file changes while it runs.
 
 A file created since then is not known to any of them. An index of another
 schema version is refused with the advice to run `strellis structure`. See
@@ -241,6 +250,11 @@ declares is not listed: that file says its type. See
 An edge exists where a reference was resolved. A call through a protocol
 number or a command value has none; search for the value with grep. See
 [ADR 0034](../adr/0034-trace-answers-a-call-chain-in-one-call.md).
+
+`staleFiles`, beside `trace`, names files that are newer than the index. Their
+source is missing from the trace, and so is what `mentions` and `owner` would
+quote from them. See
+[Servers that do not refresh](#servers-that-do-not-refresh).
 
 The CLI and the library can start a trace from such a value: a query that
 names no symbol is searched as text, and the trace starts from the symbols
@@ -495,7 +509,7 @@ nothing to say:
 | Field | Meaning |
 |---|---|
 | `unlistedFiles` | Only when nothing matched: the files that could be indexed and are not, because the project configuration does not list their type, counted by extension. The text may be in one of them; see [What is indexed](#what-is-indexed) |
-| `staleFiles` | Only without a refresh: the files that changed since the index was built. Their hits are current; the symbol a hit is put under is the one that was at that line |
+| `staleFiles` | The files that are newer than the index, as without a refresh or where the index cannot be written. Their hits are current; the symbol a hit is put under is the one that was at that line. At most 20 are listed, and `omittedStaleFiles` counts the others |
 | `unindexedTruncated` | Only without a refresh, where a search also reads text files that no adapter reads, such as JSON and YAML: at most the 2,000 nearest to the root, or to `pathPrefix`, and 16 MiB of them. Set when some were left out; a narrower `pathPrefix` leaves out fewer |
 
 A search that refreshes reads indexed files alone. `strellis grep` reads every
@@ -532,6 +546,10 @@ An outline that fits has none of these fields. The budget is not an input of
 the tool; `strellis symbols` takes it as `--max-symbol-characters`. A file
 name that several files have is refused with up to eight of their paths. See
 [ADR 0050](../adr/0050-an-outline-has-a-bound.md).
+
+When source was asked for and the file is newer than the index, the outline is
+that of the last build, without source, and names the file in `staleFiles`. See
+[Servers that do not refresh](#servers-that-do-not-refresh).
 
 ## What is indexed
 
