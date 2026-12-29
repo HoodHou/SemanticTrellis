@@ -43,10 +43,26 @@ runtime with a prebuilt Tree-sitter Python grammar and represents dynamically
 ambiguous calls as conservative `invoke` references. Lua uses a prebuilt
 Tree-sitter Lua grammar
 and models module tables, callbacks, `require` imports, and dynamic invocation in
-the same contribution format. Markdown contributes heading, table, and relative
+the same contribution format. Erlang, Protocol Buffers, and CSV have adapters
+with small parsers of their own. Erlang functions are told apart by their
+arity, and headers, records, macros, and OTP behaviours are facts of their
+own. Markdown contributes heading, table, and relative
 link facts. `.strellis.json` projections contribute sheet, field, and row-id
 facts. Code literals that uniquely name those facts become `references` edges.
 Other languages plug into the same registry.
+
+A configuration table, whether a CSV file, a projection of a workbook, or an
+Erlang data module, contributes its fields and the tables they refer to as
+facts. Its rows are kept in a table of their own beside the symbols, so that
+a table may have any number of them. See
+[ADR 0059](../adr/0059-config-table-schema-and-row-index.md).
+
+Some references cross a layer by a name alone: an xLua hotfix that replaces a
+C# method, a protocol that one side sends and the other handles, a table that
+code reads. They have kinds of their own and name the layer of their target,
+as in `proto::CS_LOGIN`, so both ends can be listed even where the other end
+is in another repository. See
+[ADR 0058](../adr/0058-xlua-hotfix-host-aliases-and-bridge-anchors.md).
 
 A reference resolves by name to a declaration of its own language. Lua is the
 one exception: inside a C# host it reaches C# declarations through the host's
@@ -98,7 +114,10 @@ affected files are re-resolved; an unchanged refresh skips edge resolution and
 writes nothing.
 
 A refresh scans only the files a language adapter reads; other eligible text
-is neither read nor hashed. Without Git it lists several directories at a time.
+is neither read nor hashed. A file that an adapter reads and whose extension
+the project configuration does not list is counted, and the index keeps the
+counts, so that a status and a search without a hit can name what was left
+out. Without Git it lists several directories at a time.
 It holds one file's source at a time and the contributions of at most one
 batch of parsed files, which are committed together. It yields to the event
 loop as parsing proceeds, once a bounded amount of source has been parsed or a
@@ -176,6 +195,12 @@ resolve in the same index snapshot and share one walk, with one copy of each
 symbol and edge. Each name identifies its own focus positions. The source
 budget goes to those definitions first, then their nearest neighbors.
 
+A read can also leave the index as it is stored. A host that keeps several
+servers over one repository and refreshes the index itself starts them so.
+Such a read checks no file and, once there is an index, writes nothing. A
+search then names the files it found changed and also reads a bounded number
+of text files outside the index, those nearest to the root.
+
 A trace follows callers upward and callees downward from its focus and does
 not turn around at a symbol it reached, so a shared helper does not pull in
 everything that uses it. Its source comes in reading order: the focus, then
@@ -232,6 +257,14 @@ CLI and the library do this. The MCP tool keeps such a query a miss: in an
 agent test, sessions that traced a number or a label made no fewer requests
 and cost more. See ADR 0042.
 
+An impact analysis takes the changed files of a review and says how much
+review they need. It reads the edges that lead to them, the hotfixes,
+protocols, and tables they touch, and the curated nodes that own them. Where
+no edge is left, as after a deletion, it asks the word index which files hold
+the name and looks at the references in them that lead nowhere. What it could
+not examine is a finding of its own, so that its all-clear means it looked.
+See [ADR 0061](../adr/0061-an-answer-says-what-it-did-not-look-at.md).
+
 ### Curator proposals
 
 An AI curator never writes the graph directly. It emits a patch containing
@@ -246,6 +279,11 @@ the write by itself.
 The curated graph represents systems, subsystems, components, concepts,
 invariants, files, and external dependencies. It is deliberately smaller and
 more stable than the symbol graph.
+
+A trace, an outline, and an ask attach the curated nodes that own the files
+they show, with their invariants and the skills that govern them, so that a
+reader meets a rule where the code is. See
+[ADR 0060](../adr/0060-curated-context-invariants-aliases-and-impact.md).
 
 ## Application lifecycle
 

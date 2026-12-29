@@ -14,6 +14,12 @@ did not check for changed files, so a symbol added since then is a miss and a
 moved line can be off. `strellis structure`, run where the index can be
 written, brings it up to date.
 
+A trace, an outline, and an ask add `curated` when the curated graph of the
+repository owns the files they show: the `nodes`, with `locked` on those that
+change only by an explicit decision, the `invariants` the code must keep, and
+the names of `skills` that govern it. Read the invariants before you propose a
+change to that code.
+
 ## trace
 
 `trace.symbols` lists each symbol once: the focus first, then its callers and
@@ -65,6 +71,14 @@ production file matches. Each hit has its `line` and `text`; `truncated` marks a
 shown around the match. `totalHits` and `truncatedHits` appear when hits were
 cut. With `--include-body` a group also carries the `source` of its symbol.
 
+What a search did not look at is in fields of its own:
+
+| Field | Meaning |
+|---|---|
+| `unlistedFiles` | Given when nothing matched: files of a type that the project configuration does not list, counted by extension. The text may be in one of them, so search those files directly |
+| `staleFiles` | With `--no-refresh`: files that changed since the index was built. Their hits are current, but a new word in them can be missed |
+| `unindexedTruncated` | With `--no-refresh`, which also searches the text files outside the index that are nearest to the root: some were left out. `--in` leaves out fewer, and `--include-unindexed` none |
+
 Look first for named handlers of a numeric code. A file header that
 matches can include a sample of `callables` written as `name:line`.
 Trace a name without its line suffix. A sample may be incomplete.
@@ -88,3 +102,39 @@ unless the entry gives an `id`. A long outline is cut: `omittedSymbols` and
 ## search-symbols
 
 `hits` as in ask, without source.
+
+## query-config
+
+`tables` lists the tables whose name matched, or all of them, each with its
+`path`, `rowCount`, `fields`, and `foreignKeys`, the tables its fields refer
+to. `rows` holds the matching rows, each with `tableName`, `rowId`, `line`,
+and the `row` as one object. With `--table`, `codeReaders` names the code that
+reads the table. Follow a foreign key with another `query-config` on that
+table.
+
+## bridges
+
+Each of the `entries` has its `kind`, the `path` and `line` of the reference,
+the symbol it is in (`ownerSymbolId`, which a trace accepts), and what it
+refers to: `targetName`, and `targetQualifier` with its layer in front, such
+as `cs::Game.Unit.Hit` or `proto::CS_CAST_SKILL`. No entry means that no
+reference was recognized, not that there is none: a project can send, handle,
+or read through functions of other names.
+
+## impact
+
+| Field | Meaning |
+|---|---|
+| `reviewTier` | `must-review`, `verify`, or `fast`. `fast` means that every changed file was examined and nothing uses or governs it |
+| `reasons` | Why, the gravest first. A file that could not be examined is a reason of its own |
+| `totalUpstreamCallers`, `upstreamCallers` | The references from files outside the change, each with where it comes from and what it leads to |
+| `missingChangedFiles` | Files that are not on disk: deleted, renamed, or mistyped. Check the spelling before you call one deleted |
+| `staleChangedFiles` | With `--no-refresh`: files that are newer than the index. Their present content was not examined |
+| `hotfixRisks`, `protocolTouches`, `configTouches` | Hotfixes, protocols, and tables that the change involves |
+| `curatedContext` | The curated nodes that own the files, with their invariants and skills |
+
+An entry of `upstreamCallers` whose `toSymbolId` ends in `#file` and whose
+`toName` is a name such as `Bag.Open` was found by that name: the index holds
+no single declaration for it. It can have been removed by the change, so look
+for it in the changed file. Uses that do not name the file, its type, or its
+table are not found.

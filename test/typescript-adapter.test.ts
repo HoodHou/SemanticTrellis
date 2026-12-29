@@ -41,6 +41,30 @@ function helper(): void {}
     );
   });
 
+  it("records every way in which a file loads a module by name", () => {
+    const contribution = new TypeScriptLanguageAdapter().extract({
+      path: "src/loads.ts",
+      hash: "hash",
+      source: [
+        'import { a } from "./a.js";',
+        'export * from "./b.js";',
+        'export { c } from "./c.js";',
+        'import d = require("./d");',
+        'const e = require("./e");',
+        'const f = () => import("./f.js");',
+        "const g = (name: string) => import(`./${name}.js`);",
+        "export { a, e };",
+        "",
+      ].join("\n"),
+    });
+    expect(contribution.references
+      .filter((reference) => reference.kind === "import")
+      .map((reference) => [reference.targetName, reference.line, reference.ownerSymbolId])).toEqual(
+      ["./a.js", "./b.js", "./c.js", "./d", "./e", "./f.js"]
+        .map((name, position) => [name, position + 1, "src/loads.ts#file"]),
+    );
+  });
+
   it("creates stable scopes for string-labelled test callbacks", () => {
     const contribution = new TypeScriptLanguageAdapter().extract({
       path: "test/example.test.ts",

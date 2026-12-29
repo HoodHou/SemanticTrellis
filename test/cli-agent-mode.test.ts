@@ -41,8 +41,8 @@ async function fixture(): Promise<string> {
   return root;
 }
 
-async function connect(root: string): Promise<Client> {
-  const server = createSemanticTrellisMcpServer(root, { mode: "query" });
+async function connect(root: string, repairStale = true, mode: "full" | "query" = "query"): Promise<Client> {
+  const server = createSemanticTrellisMcpServer(root, { mode, repairStale });
   const client = new Client({ name: "semantic-trellis-cli-agent-test", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
@@ -140,6 +140,80 @@ describe("strellis --agent", () => {
       expect(untimed(run.out[0]), args.join(" ")).toBe(untimed(await tool(client, name, input)));
       expect(() => JSON.parse(run.out[0] ?? "")).not.toThrow();
     }
+  });
+
+  it("prints the text of the MCP tool for tables, bridges, and impact too", async () => {
+    const root = await fixture();
+    await writeFile(join(root, "src", "Skill.csv"), "id,name\n101,Slash\n102,Heal\n", "utf8");
+    await writeFile(
+      join(root, "src", "skill.lua"),
+      'local M = {}\nfunction M.Cast(id)\n  SendProto("CS_CAST", Config.Skill.get(id))\nend\nreturn M\n',
+      "utf8",
+    );
+    const client = await connect(root);
+    const cases: Array<[string[], string, Record<string, unknown>]> = [
+      [
+        ["query-config", root, "--table", "skill", "--id", "101"],
+        "semantic_trellis_query_config",
+        { table: "skill", rowId: "101" },
+      ],
+      [["query-config", root, "--query", "heal"], "semantic_trellis_query_config", { query: "heal" }],
+      [["bridges", root], "semantic_trellis_bridges", {}],
+      [
+        ["bridges", root, "--kinds", "sends_proto", "--target", "cast"],
+        "semantic_trellis_bridges",
+        { kinds: ["sends_proto"], target: "cast" },
+      ],
+      [
+        ["impact", root, "--files", "src/value.ts,src/gone.ts"],
+        "semantic_trellis_impact",
+        { files: ["src/value.ts", "src/gone.ts"] },
+      ],
+    ];
+    // The first read finds the two new files and says that it refreshed.
+    const refreshing = await cli([...(cases[0]?.[0] ?? []), "--agent"]);
+    expect(JSON.parse(refreshing.out[0] ?? "{}")).toMatchObject({ rows: [{ rowId: "101" }], refreshed: { parsedFiles: 2 } });
+    for (const [args, name, input] of cases) {
+      const run = await cli([...args, "--agent"]);
+      expect(run.error, args.join(" ")).toEqual([]);
+      expect(run.out, args.join(" ")).toHaveLength(1);
+      expect(untimed(run.out[0]), args.join(" ")).toBe(untimed(await tool(client, name, input)));
+      // The metrics of the index are no part of an answer; --json keeps them.
+      expect(JSON.parse(run.out[0] ?? "{}"), args.join(" ")).not.toHaveProperty("build");
+      expect(JSON.parse((await cli([...args, "--json"])).out.join("\n")), args.join(" ")).toHaveProperty("build");
+    }
+  });
+
+  it("leaves the index as it is stored with --no-refresh, whatever the read", async () => {
+    const root = await fixture();
+    const client = await connect(root, false);
+    // Added since the build, so a read that refreshes finds it.
+    await writeFile(
+      join(root, "src", "later.ts"),
+      'import { value } from "./value.js";\nexport function later(): number {\n  return value() + 2;\n}\n',
+      "utf8",
+    );
+    const cases: Array<[string[], string, Record<string, unknown>]> = [
+      [["trace", "value"], "semantic_trellis_trace", { query: "value" }],
+      [["search-symbols", "later value"], "semantic_trellis_symbol_search", { query: "later value" }],
+      [["ask", "later value"], "semantic_trellis_ask", { query: "later value" }],
+      [["symbols", "src/value.ts"], "semantic_trellis_file_symbols", { file: "src/value.ts" }],
+      [["grep", "value()"], "semantic_trellis_grep", { pattern: "value()" }],
+    ];
+    for (const [args, name, input] of cases) {
+      const run = await cli([...args, root, "--agent", "--no-refresh"]);
+      expect(run.error, args.join(" ")).toEqual([]);
+      const answer = run.out[0] ?? "";
+      expect(answer, args.join(" ")).not.toContain("refreshed");
+      expect(untimed(answer), args.join(" ")).toBe(untimed(await tool(client, name, input)));
+      // Only a search looks at files outside the index, and it takes this one
+      // for a file without symbols.
+      expect(answer.includes("#function:later"), args.join(" ")).toBe(false);
+    }
+    // No read above put the file in the index; the first that may, does.
+    expect((await cli(["symbols", "src/later.ts", root, "--agent", "--no-refresh"])).error.join("\n"))
+      .toContain("No indexed file matches src/later.ts");
+    expect((await cli(["trace", "value", root, "--agent"])).out[0]).toContain("#function:later");
   });
 
   it("traces two levels both ways with source, unlike the plain trace", async () => {
@@ -289,6 +363,24 @@ describe("strellis --agent", () => {
     const stale = await cli(["trace", "later", root, "--agent"]);
     expect(stale.code).toBe(0);
     expect(JSON.parse(stale.out[0] ?? "{}")).toMatchObject({ readOnlyIndex: true, trace: { found: false } });
+
+    // A client that checks results against the schemas takes the mark too.
+    const client = await connect(root, true, "full");
+    await client.listTools();
+    const reads: Array<[string, Record<string, unknown>]> = [
+      ["trace", { query: "caller" }],
+      ["grep", { pattern: "value()" }],
+      ["file_symbols", { file: "src/caller.ts" }],
+      ["symbol_search", { query: "caller value" }],
+      ["ask", { query: "adds one" }],
+      ["query_config", {}],
+      ["bridges", {}],
+      ["impact", { files: ["src/value.ts"] }],
+    ];
+    for (const [name, args] of reads) {
+      const result = await client.callTool({ name: `semantic_trellis_${name}`, arguments: args });
+      expect(result.structuredContent, name).toMatchObject({ readOnlyIndex: true });
+    }
 
     // A build says why it cannot run.
     const build = await cli(["structure", root]);

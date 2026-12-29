@@ -1,6 +1,6 @@
 ---
 name: semantic-trellis
-description: Use before grep or reading files whenever a repository has a `.semantic-trellis/` folder and the question is about how its code connects - who calls a function or method, what it calls, what a change would affect one or two levels up, or which code handles a feature, message text, or protocol number. Also use when the user names SemanticTrellis or strellis. Runs the `strellis` CLI, whose trace returns a function with its callers, its callees, and their source in one command, for C#, Lua, Python, TypeScript, and JavaScript.
+description: Use before grep or reading files whenever a repository has a `.semantic-trellis/` folder and the question is about how its code connects - who calls a function or method, what it calls, what a change would affect one or two levels up, how much review it needs, which code handles a feature, message text, or protocol number, or what a configuration table holds and which code reads it. Also use when the user names SemanticTrellis or strellis. Runs the `strellis` CLI, whose trace returns a function with its callers, its callees, and their source in one command, for C#, Lua, Python, Erlang, TypeScript, and JavaScript.
 ---
 
 # SemanticTrellis
@@ -13,7 +13,8 @@ and Lua repository, agents that traced first used about 30% fewer tokens and
 half the tool calls for answers of the same quality.
 
 Every read prints one line of JSON with `--agent`. Run the commands from the
-repository root; each also takes the repository path as its second argument.
+repository root; each also takes the path of the repository, after its query
+where it has one.
 
 ## Setup
 
@@ -33,6 +34,10 @@ works; do not spend a request on checking first.
   built, so files changed since then are not seen. Where the index is missing
   or the result is out of date, ask the user to run `strellis structure`
   where it can write, and read files directly meanwhile.
+- **`unlistedFiles`, or "No .erl file is indexed":** the project was set up
+  by a version that did not read this file type yet. Search those files
+  directly, and tell the user that `strellis init --add-extensions .erl,.hrl`
+  indexes them. It changes the versioned config, so ask before running it.
 
 ## Which read answers which question
 
@@ -42,12 +47,15 @@ works; do not spend a request on checking first.
 | Only a description, message text, protocol number, config key, or UI string | `strellis grep "<exact text>" --agent`, then trace the symbols it names |
 | A concept with no literal text to search for | `strellis ask "<words>" --agent` |
 | A file whose contents you need to see | `strellis symbols <path> --agent` |
+| A configuration table, a row id, or a text of a row | `strellis query-config --table <name> --id <row id> --agent`, or `--query "<words>"` |
+| One side of a protocol, a table name, or a C# method that Lua may replace | `strellis bridges --target <name> --agent` lists who sends, handles, reads, or replaces it |
+| Changed files, and the question how much review they need | `strellis impact --files <path>,<path> --agent` |
 | Words that should rank symbol names | `strellis search-symbols "<words>" --agent` |
 
 A name can be an id from an earlier result (`<path>#<kind>:<qualified name>`),
-a qualified name, the end of one (`Session.Submit`), or a Lua method with its
-colon (`Proxy:Send`). A trace needs a name: a text that names no symbol is a
-miss, so search text with grep.
+a qualified name, the end of one (`Session.Submit`), a Lua method with its
+colon (`Proxy:Send`), or an Erlang function (`login:handle/2`). A trace needs a
+name: a text that names no symbol is a miss, so search text with grep.
 
 ## How to read a repository
 
@@ -80,7 +88,7 @@ miss, so search text with grep.
    confirming what you have already read. Cite repository-relative paths and
    line numbers from the results.
 
-## Mistakes seen in agent runs
+## Mistakes to avoid
 
 - **Raising the budgets to read everything at once.** Agents that raised
   `--max-source-characters` or `--depth` still read the files afterwards and
@@ -92,6 +100,10 @@ miss, so search text with grep.
   resolved reference. Read `mentions`, the lines that name the symbol, and
   `owner`, how its class is used: a call through a string, reflection, or an
   untyped receiver shows up there.
+- **Taking no hits for no such text.** A search reads indexed files only.
+  JSON and YAML are never indexed: add `--include-unindexed` to search them.
+  `unlistedFiles` counts files of a type that the project does not list. No
+  option of a search reads those, so search them with another tool.
 - **Treating a common name as one symbol.** A trace of a name that several
   symbols carry sets `ambiguous` and covers all of them. Trace the id of the
   one you mean.

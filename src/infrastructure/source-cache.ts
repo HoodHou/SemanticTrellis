@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { digestBytes } from "./digest.js";
+import { digestBytes, digestFile } from "./digest.js";
 import { decodeSourceText } from "./text-decoder.js";
 
 interface CachedSource {
@@ -133,6 +133,25 @@ export async function readVerifiedSource(
     source,
   }, options.sweep !== true);
   return source;
+}
+
+/**
+ * Whether a file still holds what it was indexed with. Its size and time say
+ * so when both are those of the index, as they do for a scan; after a change
+ * of the time alone, its content does.
+ */
+export async function holdsIndexedSource(
+  root: string,
+  indexed: { path: string; hash: string; sourceSize: number; sourceMtimeMs: number },
+): Promise<boolean> {
+  const absolutePath = resolve(root, indexed.path);
+  try {
+    const { size, mtimeMs } = await stat(absolutePath);
+    if (size !== indexed.sourceSize) return false;
+    return mtimeMs === indexed.sourceMtimeMs || await digestFile(absolutePath) === indexed.hash;
+  } catch {
+    return false;
+  }
 }
 
 export function rememberVerifiedSource(

@@ -19,7 +19,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return { ...original, stat };
 });
 
-const { appendFile, mkdir, mkdtemp, rm, writeFile } = await import("node:fs/promises");
+const { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } = await import("node:fs/promises");
 const {
   ensureStructuralIndex,
   initializeProject,
@@ -206,6 +206,42 @@ describe("answering reads from a watch of the tree", () => {
 
     expect(await found(root, "delta")).toBe(true);
     await ensureStructuralIndex(root);
+    expect(await checkedFiles(root)).toEqual([]);
+    expect(structuralWatchState(root).state).toBe("watching");
+  });
+
+  it("starts the watch again when the source policy changes", async () => {
+    const root = await tree();
+    await put(root, "generated/delta.ts", "export function delta(): number { return 5; }\n");
+    const configFile = join(root, ".semantic-trellis", "config.json");
+    const config = JSON.parse(await readFile(configFile, "utf8")) as {
+      source: { excludeDirectories: string[] };
+    };
+    const { excludeDirectories } = config.source;
+    const exclude = async (names: string[]): Promise<void> => {
+      config.source.excludeDirectories = names;
+      await writeFile(configFile, JSON.stringify(config), "utf8");
+    };
+    await exclude([...excludeDirectories, "generated"]);
+    const watch = controlledWatch();
+    const excluded: string[][] = [];
+    watchStructuralChanges(root, {
+      watch: (_root, options) => {
+        excluded.push([...options.excludeDirectories]);
+        return watch.start();
+      },
+    });
+    await ensureStructuralIndex(root);
+    expect(await checkedFiles(root)).toEqual([]);
+    expect(await found(root, "delta")).toBe(false);
+    expect(watch.state.started).toBe(1);
+
+    // The running watch says nothing about a directory it leaves out.
+    await exclude(excludeDirectories);
+    expect(await found(root, "delta")).toBe(true);
+    await ensureStructuralIndex(root);
+    expect(watch.state.started).toBe(2);
+    expect(excluded.map((names) => names.includes("generated"))).toEqual([true, false]);
     expect(await checkedFiles(root)).toEqual([]);
     expect(structuralWatchState(root).state).toBe("watching");
   });

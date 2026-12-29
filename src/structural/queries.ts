@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, extname } from "node:path";
 import {
   isLowerCaseTestPath,
   regularSymbolId,
@@ -1095,7 +1095,16 @@ export function symbolsForFile(source: StructuralIndexSource, fileQuery: string)
   if (reader.file(normalized) !== null) return reader.symbolsInFile(normalized);
 
   const matches = reader.filesByBasename(basename(normalized));
-  if (matches.length === 0) throw new Error(`No indexed file matches ${fileQuery}.`);
+  if (matches.length === 0) {
+    const extension = extname(normalized).toLowerCase();
+    throw new Error(
+      `No indexed file matches ${fileQuery}.` +
+        (Object.hasOwn(reader.header().unlistedFiles, extension)
+          ? ` No ${extension} file is indexed: source.extensions in .semantic-trellis/config.json ` +
+            "does not list the extension."
+          : ""),
+    );
+  }
   if (matches.length > 1) {
     // A name such as `index.ts` is the name of hundreds of files, and the
     // answer to it is a path: a few of them say what to write.

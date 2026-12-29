@@ -22,6 +22,16 @@ export interface StructuralIndexHeader {
    * existed.
    */
   sourceTreeStamp: string | null;
+  /**
+   * A digest of the source policy that the last scan followed. Null for an
+   * index stored before the digest existed.
+   */
+  sourcePolicy: string | null;
+  /**
+   * The files that an adapter reads and that the last scan left out because
+   * the source policy does not list their extension, counted by extension.
+   */
+  unlistedFiles: Record<string, number>;
   /** False while a build has stored rows that it has not finished resolving. */
   complete: boolean;
 }
@@ -155,6 +165,12 @@ export interface StructuralIndexReader {
    * whose reference the index does not hold is left out.
    */
   referencesOfEdges(edges: readonly StructuralEdge[]): Map<string, StructuralReference>;
+  /**
+   * The references in the files that no edge was made from, because nothing in
+   * the index answers to them or more than one declaration does. Ordered by
+   * path and then by position in the file.
+   */
+  openReferences(paths: readonly string[]): StructuralReference[];
   /** Incoming edge counts; ids without incoming edges are absent. */
   inDegrees(symbolIds: readonly string[]): Map<string, number>;
 
@@ -279,6 +295,9 @@ export interface StructuralIndexHeaderUpdate {
   extractorFingerprint: string;
   /** Left out or null when Git named the files. */
   sourceTreeStamp?: string | null | undefined;
+  sourcePolicy?: string | null | undefined;
+  /** Left out when no such file was met. */
+  unlistedFiles?: Record<string, number> | undefined;
 }
 
 /**

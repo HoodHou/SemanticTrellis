@@ -1,4 +1,7 @@
 import type { CuratedPathContext } from "../domain/query.js";
+import type { StructuralBridgesResult } from "./bridges.js";
+import type { ProjectConfigQueryResult } from "./config-query.js";
+import type { ProjectImpactReport } from "./impact.js";
 import type {
   FileSymbolsResult,
   StructuralSymbolSource,
@@ -402,6 +405,8 @@ export function compactGrep(result: StructuralGrepResult) {
     ...(result.staleFiles !== undefined && result.staleFiles.length > 0
       ? { staleFiles: result.staleFiles }
       : {}),
+    ...(result.unindexedTruncated === true ? { unindexedTruncated: true as const } : {}),
+    ...(result.unlistedFiles === undefined ? {} : { unlistedFiles: result.unlistedFiles }),
     ...readOnlyIndex(result),
     groups: result.groups.map((group) => ({
       symbol: group.symbolId,
@@ -457,6 +462,23 @@ export function compactSymbolSearch(result: StructuralSymbolSearchResult) {
     ...refreshed(result.build),
     ...readOnlyIndex(result.build),
   };
+}
+
+/** These three results say each fact once already; only the metrics of the index go. */
+function withoutMetrics<T extends { build: StructuralBuildMetrics }>({ build, ...answer }: T) {
+  return { ...answer, ...refreshed(build), ...readOnlyIndex(build) };
+}
+
+export function compactConfigQuery(result: ProjectConfigQueryResult) {
+  return withoutMetrics(result);
+}
+
+export function compactBridges(result: StructuralBridgesResult) {
+  return withoutMetrics(result);
+}
+
+export function compactImpact(result: ProjectImpactReport) {
+  return withoutMetrics(result);
 }
 
 export function compactAsk(result: StructuralAskResult) {

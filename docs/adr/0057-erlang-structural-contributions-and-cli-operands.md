@@ -43,7 +43,9 @@ to be interpreted as the search pattern.
 ## Consequences
 
 - Existing indexes advance their `INDEX_FINGERPRINT` (`erlang:erlang-v1`,
-  `RESOLVER_VERSION = 7`) and incrementally index `.erl`/`.hrl` files while
-  re-resolving existing files without re-parsing unchanged languages.
+  `RESOLVER_VERSION = 7`) and re-resolve existing files without re-parsing
+  unchanged languages. They index `.erl`/`.hrl` files once
+  `source.extensions` of the project lists them, which `strellis init` does
+  for a new project; see ADR 0061 for one that was set up earlier.
 - Programs that call the CLI can safely pass leading-dash patterns like
   `strellis grep --no-refresh --json -- -record( <repo>`.

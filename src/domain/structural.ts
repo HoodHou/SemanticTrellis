@@ -259,6 +259,13 @@ export interface StructuralBuildMetrics {
   unknownReceiverReferences: number;
   durationMs: number;
   /**
+   * Files that an adapter reads and that are not indexed because
+   * `source.extensions` of the project configuration does not list their
+   * extension, counted by extension at the last scan. Left out when there
+   * are none.
+   */
+  unlistedFiles?: Record<string, number> | undefined;
+  /**
    * Set when the index could not be written where the read ran, as in a
    * read-only sandbox: it was read as it is stored, without checking for
    * files that changed since it was built.
@@ -367,6 +374,17 @@ export interface StructuralGrepResult {
   readOnly?: true | undefined;
   /** Paths whose disk content differed from the stored index during a stale-tolerant read. */
   staleFiles?: string[] | undefined;
+  /**
+   * Set when the search was to include text files outside the index and left
+   * some of them unread. A narrower path prefix leaves out fewer.
+   */
+  unindexedTruncated?: true | undefined;
+  /**
+   * Given when nothing matched and the project configuration keeps files out
+   * of the index that an adapter reads: how many of each extension. The text
+   * may be in one of them.
+   */
+  unlistedFiles?: Record<string, number> | undefined;
 }
 
 export interface StructuralSymbolSearchHit {

@@ -116,6 +116,8 @@ class MemoryIndexReader implements StructuralIndexReader {
       untrackedPaths: this.index.untrackedPaths,
       extractorFingerprint: this.index.extractorFingerprint,
       sourceTreeStamp: null,
+      sourcePolicy: null,
+      unlistedFiles: {},
       complete: true,
     };
   }
@@ -295,6 +297,14 @@ class MemoryIndexReader implements StructuralIndexReader {
       if (reference !== undefined) found.set(edge.id, reference);
     }
     return found;
+  }
+
+  openReferences(paths: readonly string[]): StructuralReference[] {
+    this.edgeMaps();
+    return [...new Set(paths)].sort().flatMap((path) =>
+      (this.index.contributions[path]?.references ?? []).filter((reference) =>
+        !(this.outgoing?.get(reference.ownerSymbolId) ?? [])
+          .some((edge) => edge.referenceId === reference.id)));
   }
 
   private edgesOf(

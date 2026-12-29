@@ -92,7 +92,8 @@ describe("Curated guardrails (invariants, aliases, skills) and pre-review impact
             tags: ["combat"],
             status: "approved" as const,
             locked: true,
-            aliases: ["大招", "奥义", "怒气技"],
+            // "ultimate move", "secret art", "rage skill"
+            aliases: ["\u5927\u62db", "\u5965\u4e49", "\u6012\u6c14\u6280"],
             skills: ["combat-frame-sync", "xlua-hotfix-safety"],
           },
         },
@@ -129,9 +130,9 @@ describe("Curated guardrails (invariants, aliases, skills) and pre-review impact
     await applyValidatedCurationPatch(repo, patch, validated.validationToken);
     await buildStructuralIndex(repo);
 
-    // 1. Glossary alias search finds Ultimate Skill System via Chinese term "大招"
+    // 1. Glossary alias search finds Ultimate Skill System via the Chinese term for "ultimate move"
     const graph = await loadGraph(repo);
-    const aliasHits = searchGraph(graph, "大招", 5);
+    const aliasHits = searchGraph(graph, "\u5927\u62db", 5);
     expect(aliasHits[0]?.node.id).toBe("sys-combat-ult");
     expect(aliasHits[0]?.matchedFields).toContain("aliases");
 
@@ -149,7 +150,7 @@ describe("Curated guardrails (invariants, aliases, skills) and pre-review impact
     const outlined = await getFileSymbols(repo, "Assets/Scripts/UltimateSkill.cs", false);
     expect(outlined.curatedContext?.invariants[0]?.name).toBe("Deterministic Combat Rule");
 
-    const asked = await askProject(repo, "大招", { repairStale: false });
+    const asked = await askProject(repo, "\u5927\u62db", { repairStale: false });
     expect(asked.curatedNodes[0]?.node.id).toBe("sys-combat-ult");
     expect(asked.curatedContext?.invariants[0]?.id).toBe("inv-deterministic-combat");
 

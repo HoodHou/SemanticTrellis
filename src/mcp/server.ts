@@ -2,7 +2,6 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { resolve } from "node:path";
 import * as z from "zod/v4";
 import {
-  analyzeProjectImpact,
   applyValidatedCurationPatch,
   auditProject,
   buildStructuralIndex,
@@ -16,8 +15,6 @@ import {
   listUnsupportedArtifacts,
   previewAgentBootstrap,
   projectStatus,
-  queryProjectConfig,
-  queryStructuralBridges,
   registerArtifactProjection,
   startAgentBootstrap,
   submitBootstrapChunkSummaries,
@@ -43,8 +40,11 @@ import {
   AGENT_TRACE_SOURCE_CHARACTERS,
   AGENT_TRACE_SYMBOLS,
   agentAsk,
+  agentBridges,
+  agentConfigQuery,
   agentFileSymbols,
   agentGrep,
+  agentImpact,
   agentSymbolSearch,
   agentTrace,
 } from "../application/agent-read.js";
@@ -889,23 +889,7 @@ export function createSemanticTrellisMcpServer(
       },
     },
     async ({ table, rowId, query: textQuery, limit }) =>
-      safe(async () => {
-        const result = await queryProjectConfig(root, {
-          table,
-          rowId,
-          query: textQuery,
-          limit,
-          repairStale,
-        });
-        return {
-          table: result.table,
-          rowId: result.rowId,
-          query: result.query,
-          tables: result.tables,
-          rows: result.rows,
-          codeReaders: result.codeReaders,
-        };
-      }),
+      safe(async () => agentConfigQuery(root, { table, rowId, query: textQuery, limit, repairStale })),
   );
 
   registerTool(
@@ -926,19 +910,7 @@ export function createSemanticTrellisMcpServer(
       },
     },
     async ({ kinds, target, limit }) =>
-      safe(async () => {
-        const result = await queryStructuralBridges(root, {
-          kinds,
-          target,
-          limit,
-          repairStale,
-        });
-        return {
-          kinds: result.kinds,
-          targetFilter: result.targetFilter,
-          entries: result.entries,
-        };
-      }),
+      safe(async () => agentBridges(root, { kinds, target, limit, repairStale })),
   );
 
   registerTool(
@@ -958,21 +930,7 @@ export function createSemanticTrellisMcpServer(
       },
     },
     async ({ files, maxCallers }) =>
-      safe(async () => {
-        const result = await analyzeProjectImpact(root, { files, maxCallers, repairStale });
-        return {
-          changedFiles: result.changedFiles,
-          indexedChangedFiles: result.indexedChangedFiles,
-          reviewTier: result.reviewTier,
-          reasons: result.reasons,
-          totalUpstreamCallers: result.totalUpstreamCallers,
-          upstreamCallers: result.upstreamCallers,
-          hotfixRisks: result.hotfixRisks,
-          protocolTouches: result.protocolTouches,
-          configTouches: result.configTouches,
-          curatedContext: result.curatedContext,
-        };
-      }),
+      safe(async () => agentImpact(root, { files, maxCallers, repairStale })),
   );
 
   registerTool(

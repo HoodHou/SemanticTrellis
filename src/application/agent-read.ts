@@ -1,11 +1,17 @@
 import type { TraceDirection } from "../domain/structural.js";
 import {
   compactAsk,
+  compactBridges,
+  compactConfigQuery,
   compactFileSymbols,
   compactGrep,
+  compactImpact,
   compactSymbolSearch,
   compactTrace,
 } from "./agent-views.js";
+import { queryStructuralBridges, type QueryBridgesOptions } from "./bridges.js";
+import { queryProjectConfig, type QueryConfigOptions } from "./config-query.js";
+import { analyzeProjectImpact, type AnalyzeImpactOptions } from "./impact.js";
 import { grepStructure, type StructuralGrepOptions } from "./structural-grep.js";
 import { getFileSymbols, traceProjectStructure } from "./structural-query.js";
 import { askProject, searchProjectSymbols } from "./structural-search.js";
@@ -100,6 +106,11 @@ export interface AgentGrepOptions {
   contextLines?: number | undefined;
   includeBody?: boolean | undefined;
   maxSourceCharacters?: number | undefined;
+  /**
+   * As in `StructuralGrepOptions`. Unless given, a search of the stored index
+   * includes the nearest unindexed files and any other search none.
+   */
+  includeUnindexed?: StructuralGrepOptions["includeUnindexed"] | undefined;
   repairStale?: boolean | undefined;
 }
 
@@ -121,7 +132,7 @@ export async function agentGrep(root: string, pattern: string, options: AgentGre
       refresh: false,
       repairStale,
       allowStale: !repairStale,
-      includeUnindexed: !repairStale,
+      includeUnindexed: options.includeUnindexed ?? (repairStale ? false : "nearest"),
     }),
   );
 }
@@ -188,4 +199,19 @@ export async function agentAsk(root: string, query: string, options: AgentAskOpt
       repairStale: options.repairStale ?? true,
     }),
   );
+}
+
+// The three reads below keep the defaults of the library: their results are
+// lists with a limit and carry no source.
+
+export async function agentConfigQuery(root: string, options: Omit<QueryConfigOptions, "refresh"> = {}) {
+  return compactConfigQuery(await queryProjectConfig(root, options));
+}
+
+export async function agentBridges(root: string, options: Omit<QueryBridgesOptions, "refresh"> = {}) {
+  return compactBridges(await queryStructuralBridges(root, options));
+}
+
+export async function agentImpact(root: string, options: Omit<AnalyzeImpactOptions, "refresh">) {
+  return compactImpact(await analyzeProjectImpact(root, options));
 }

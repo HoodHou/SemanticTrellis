@@ -8,6 +8,7 @@ import {
   traceProjectStructure,
 } from "../src/application/index.js";
 import { queryStructuralBridges } from "../src/application/bridges.js";
+import { runCli } from "../src/cli/index.js";
 import { loadConfig, saveConfig } from "../src/infrastructure/project-store.js";
 
 const tempDirs: string[] = [];
@@ -113,5 +114,13 @@ describe("xLua hotfixes, global host aliases, and cross-boundary bridges", () =>
     expect(bridges.entries.filter((e) => e.kind === "hotfixes")).toHaveLength(2);
     expect(bridges.entries.some((e) => e.kind === "sends_proto" && e.targetName === "CS_CAST_SKILL")).toBe(true);
     expect(bridges.entries.some((e) => e.kind === "reads_config" && e.targetName === "SkillTable")).toBe(true);
+
+    // The command line lists the kinds it is asked for and refuses one that does not exist
+    const lines: string[] = [];
+    const io = { out: (line: string) => lines.push(line), error: (line: string) => lines.push(line) };
+    expect(await runCli(["bridges", repo, "--kinds", "hotfixes", "--json"], io)).toBe(0);
+    expect(JSON.parse(lines.splice(0).join("\n"))).toMatchObject({ kinds: ["hotfixes"], entries: [{}, {}] });
+    expect(await runCli(["bridges", repo, "--kinds", "hotfixes,hotfix"], io)).toBe(1);
+    expect(lines).toEqual(["Unknown reference kind: hotfix"]);
   });
 });

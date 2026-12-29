@@ -3,6 +3,7 @@ import { SCHEMA_VERSION, type ProjectConfig } from "./model.js";
 const DEFAULT_EXTENSIONS = [
   ".c",
   ".cc",
+  ".cjs",
   ".cpp",
   ".cs",
   ".csv",
@@ -119,6 +120,17 @@ export function isPathExcludedByDirectory(
     if (normalized === prefix || normalized.startsWith(`${prefix}/`)) return true;
   }
   return false;
+}
+
+/** An extension as a source policy lists it: `.erl` for `erl` or `.ERL`. */
+export function normalizeExtension(value: string): string {
+  const name = value.trim().toLowerCase();
+  const extension = name.startsWith(".") ? name : `.${name}`;
+  // Only what follows the last dot of a file name counts as its extension.
+  if (!/^\.[^\s./\\*?]+$/.test(extension)) {
+    throw new Error(`Not a file extension: "${value}". Write it like .erl.`);
+  }
+  return extension;
 }
 
 export function normalizeProjectId(name: string): string {

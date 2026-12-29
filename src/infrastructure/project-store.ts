@@ -330,6 +330,26 @@ export async function saveConfig(root: string, config: ProjectConfig): Promise<v
   await writeJsonFile(projectLayout(root).configFile, config);
 }
 
+/**
+ * Lists extensions in the source policy of a project and returns those it
+ * did not list before. The rest of the file stays as it is, with what this
+ * version does not know.
+ */
+export async function addSourceExtensions(
+  root: string,
+  extensions: readonly string[],
+): Promise<string[]> {
+  const { source } = await loadConfig(root);
+  const listed = new Set(source.extensions.map((extension) => extension.toLowerCase()));
+  const added = [...new Set(extensions)].filter((extension) => !listed.has(extension));
+  if (added.length === 0) return [];
+  const path = projectLayout(root).configFile;
+  const stored = await readJsonFile(path) as { source: Record<string, unknown> };
+  stored.source.extensions = [...source.extensions, ...added];
+  await writeJsonFile(path, stored);
+  return added;
+}
+
 export async function saveGraph(root: string, graph: CuratedGraph): Promise<void> {
   const path = projectLayout(root).graphFile;
   await writeJsonFile(path, graph);

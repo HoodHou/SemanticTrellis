@@ -4,8 +4,11 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   agentAsk,
+  agentBridges,
+  agentConfigQuery,
   agentFileSymbols,
   agentGrep,
+  agentImpact,
   agentSymbolSearch,
   agentTrace,
   analyzeProjectImpact,
@@ -38,7 +41,7 @@ import { VERSION } from "../version.js";
 const HELP = `SemanticTrellis ${VERSION}
 
 Usage:
-  strellis init [repository]
+  strellis init [repository] [--add-extensions <.ext,.ext>]
   strellis bootstrap [repository] [--allow-source-disclosure] [--max-chunk-characters N]
   strellis bootstrap-preview [repository]
   strellis bootstrap-status [repository]
@@ -48,21 +51,22 @@ Usage:
   strellis audit [repository]
   strellis status [repository]
   strellis structure [repository] [--json]
-  strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--max-hit-characters N] [--json | --agent]
-  strellis symbols <file> [repository] [--offset N] [--max-symbol-characters N] [--include-body] [--json | --agent]
-  strellis trace <symbol or text> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--json]
-  strellis trace <symbol> [repository] --agent [--also <symbol>]... [--direction incoming|outgoing|both] [--depth N] [--limit N] [--no-body]
-  strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--json | --agent]
-  strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--json | --agent]
-  strellis query-config [repository] [--table <name>] [--id <rowId>] [--query <text>] [--limit N] [--no-refresh] [--json]
-  strellis bridges [repository] [--kinds <kind,kind>] [--target <text>] [--limit N] [--no-refresh] [--json]
-  strellis impact --files <path,path> [repository] [--max-callers N] [--no-refresh] [--json]
+  strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--max-hit-characters N] [--no-refresh] [--include-unindexed] [--json | --agent]
+  strellis symbols <file> [repository] [--offset N] [--max-symbol-characters N] [--include-body] [--no-refresh] [--json | --agent]
+  strellis trace <symbol or text> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--no-refresh] [--json]
+  strellis trace <symbol> [repository] --agent [--also <symbol>]... [--direction incoming|outgoing|both] [--depth N] [--limit N] [--no-body] [--no-refresh]
+  strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--no-refresh] [--json | --agent]
+  strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--no-refresh] [--json | --agent]
+  strellis query-config [repository] [--table <name>] [--id <rowId>] [--query <text>] [--limit N] [--no-refresh] [--json | --agent]
+  strellis bridges [repository] [--kinds <kind,kind>] [--target <text>] [--limit N] [--no-refresh] [--json | --agent]
+  strellis impact --files <path,path> [repository] [--max-callers N] [--no-refresh] [--json | --agent]
   strellis mcp [repository] [--mode query] [--no-refresh]
   strellis version
   strellis help
 
 Lifecycle:
-  init       Create versioned project metadata and an empty curated graph.
+  init       Create versioned project metadata and an empty curated graph, or
+             list more file types in an existing configuration.
   bootstrap  Freeze the repository and start or resume full Agent-driven AI review.
   bootstrap-preview  Show the source-disclosure manifest without returning source.
   bootstrap-status  Show full-review coverage and current bootstrap stage.
@@ -77,7 +81,17 @@ Lifecycle:
   trace      Walk resolved structural references around a symbol, or around the symbols that hold a text.
   search-symbols  Rank structural symbols by natural-language terms and graph importance.
   ask        Return ranked symbols, callee cruxes, curated nodes, and bounded source.
+  query-config  Find rows of indexed configuration tables by table, row ID, or text.
+  bridges    List references that cross a layer: xLua hotfixes, protocols, and table reads.
+  impact     Say how much review a change to some files needs, and why.
   mcp        Serve SemanticTrellis tools and resources over stdio.
+
+Reads that do not refresh:
+  --no-refresh  Answer from the index as it is stored: no file is checked and
+                nothing is repaired. Only a missing index is built. A grep
+                then also searches the text files outside the index that are
+                nearest to the root, and says when it left some out.
+                --include-unindexed searches all of them, refreshed or not.
 
 For agents:
   --agent    Print one line of the compact JSON that the MCP read tools return,
@@ -98,6 +112,21 @@ const consoleIo: CliIo = {
 
 function rootFrom(argument: string | undefined): string {
   return resolve(argument ?? process.cwd());
+}
+
+/**
+ * Names the file types that the configuration keeps out of the index, with
+ * the command that lists them. The command names the repository: run anywhere
+ * else without it, it would start a project there.
+ */
+function unlistedNotice(root: string, unlistedFiles: Record<string, number> | undefined): string | null {
+  const counts = Object.entries(unlistedFiles ?? {});
+  if (counts.length === 0) return null;
+  const files = counts.reduce((total, [, count]) => total + count, 0);
+  const types = counts.map(([extension, count]) => `${extension} (${count})`).join(", ");
+  const extensions = counts.map(([extension]) => extension).join(",");
+  return `Not indexed: ${files} file(s) whose type source.extensions does not list: ${types}.\n` +
+    `To index them: strellis init --add-extensions "${extensions}" "${root}"`;
 }
 
 function formatIssue(issue: AuditIssue): string {
@@ -161,7 +190,7 @@ function optionalInteger(parsed: ParsedArguments, option: string): number | unde
   return value === undefined ? undefined : positiveInteger(value, 0, option);
 }
 
-function symbolKindsOf(parsed: ParsedArguments): string[] | undefined {
+function kindsOf(parsed: ParsedArguments): string[] | undefined {
   const value = parsed.options.get("--kinds");
   return value === undefined
     ? undefined
@@ -184,9 +213,15 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         io.out(VERSION);
         return 0;
       case "init": {
-        const result = await initializeProject(rootFrom(rest[0]));
+        const parsed = parseArguments(rest, new Set(["--add-extensions"]));
+        const result = await initializeProject(rootFrom(parsed.positionals[0]), {
+          addExtensions: parsed.options.get("--add-extensions")?.split(","),
+        });
         io.out(`Initialized ${result.projectId} at ${result.root}`);
-        io.out(`Config: ${result.createdConfig ? "created" : "unchanged"}`);
+        const added = result.addedExtensions.length > 0
+          ? `added ${result.addedExtensions.join(", ")} to source.extensions`
+          : null;
+        io.out(`Config: ${[result.createdConfig ? "created" : null, added].filter(Boolean).join(", ") || "unchanged"}`);
         io.out(`Graph: ${result.createdGraph ? "created" : "unchanged"}`);
         return 0;
       }
@@ -285,18 +320,22 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         return result.errors === 0 ? 0 : 1;
       }
       case "status": {
-        const result = await projectStatus(rootFrom(rest[0]));
+        const root = rootFrom(rest[0]);
+        const result = await projectStatus(root);
         io.out(`Project: ${result.projectId}`);
         io.out(`Inventory snapshot: ${result.bootstrapped ? "yes" : "no"}`);
         io.out(`AI bootstrap: ${result.aiBootstrapStage ?? "not started"}`);
         io.out(`Files: ${result.files}`);
         io.out(`Curated graph: ${result.nodes} nodes, ${result.edges} edges`);
         io.out(`Pending reviews: ${result.pendingReviews}`);
+        const notice = unlistedNotice(root, result.unlistedFiles);
+        if (notice !== null) io.out(notice);
         return 0;
       }
       case "structure": {
         const parsed = parseArguments(rest);
-        const result = await buildStructuralIndex(rootFrom(parsed.positionals[0]));
+        const root = rootFrom(parsed.positionals[0]);
+        const result = await buildStructuralIndex(root);
         if (parsed.flags.has("--json")) {
           io.out(JSON.stringify(result.metrics, null, 2));
         } else {
@@ -316,6 +355,8 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
               `${result.metrics.removedFiles} removed, ${result.metrics.resolvedFiles} re-resolved ` +
               `(${result.metrics.durationMs} ms).`,
           );
+          const notice = unlistedNotice(root, result.metrics.unlistedFiles);
+          if (notice !== null) io.out(notice);
         }
         return 0;
       }
@@ -339,13 +380,14 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             fixed: parsed.flags.has("--fixed") || !parsed.flags.has("--regex"),
             ignoreCase: parsed.flags.has("--ignore-case") || parsed.flags.has("-i"),
             pathPrefix: parsed.options.get("--in"),
-            symbolKinds: symbolKindsOf(parsed),
+            symbolKinds: kindsOf(parsed),
             limit: optionalInteger(parsed, "--limit"),
             maxHitsPerGroup: optionalInteger(parsed, "--max-hits-per-group"),
             maxHitCharacters: optionalInteger(parsed, "--max-hit-characters"),
             contextLines: optionalInteger(parsed, "--context-lines"),
             includeBody: parsed.flags.has("--include-body"),
             maxSourceCharacters: optionalInteger(parsed, "--max-source-characters"),
+            ...(parsed.flags.has("--include-unindexed") ? { includeUnindexed: true } : {}),
             repairStale: !parsed.flags.has("--no-refresh"),
           })));
           return 0;
@@ -364,7 +406,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           refresh: parsed.flags.has("--refresh"),
           repairStale: !noRefresh,
           allowStale: noRefresh,
-          includeUnindexed: noRefresh || parsed.flags.has("--include-unindexed"),
+          includeUnindexed: parsed.flags.has("--include-unindexed") || (noRefresh ? "nearest" : false),
           contextLines: positiveInteger(
             parsed.options.get("--context-lines"),
             0,
@@ -394,6 +436,16 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             `${JSON.stringify(pattern)}: ${result.totalHits} hits in ${result.groups.length} symbols ` +
               `across ${result.filesSearched} files.`,
           );
+          if (result.unindexedTruncated === true) {
+            io.out(
+              "Not every text file outside the index was searched. " +
+                (parsed.flags.has("--include-unindexed")
+                  ? "Some directories could not be read."
+                  : "Narrow the search with --in, or read all of them with --include-unindexed."),
+            );
+          }
+          const notice = unlistedNotice(rootFrom(parsed.positionals[1]), result.unlistedFiles);
+          if (notice !== null) io.out(notice);
           for (const group of result.groups) {
             io.out(
               `${group.symbolName} · ${group.symbolKind} · ${group.path} · ` +
@@ -421,6 +473,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             offset: optionalInteger(parsed, "--offset"),
             includeBody: parsed.flags.has("--include-body"),
             maxSourceCharacters: optionalInteger(parsed, "--max-source-characters"),
+            repairStale: !parsed.flags.has("--no-refresh"),
           })));
           return 0;
         }
@@ -490,6 +543,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             limit: optionalInteger(parsed, "--limit"),
             includeBody: !parsed.flags.has("--no-body"),
             maxSourceCharacters: optionalInteger(parsed, "--max-source-characters"),
+            repairStale: !parsed.flags.has("--no-refresh"),
           })));
           return 0;
         }
@@ -629,6 +683,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           io.out(JSON.stringify(await agentSymbolSearch(rootFrom(parsed.positionals[1]), query, {
             limit: optionalInteger(parsed, "--limit"),
             pathPrefix: parsed.options.get("--in"),
+            repairStale: !parsed.flags.has("--no-refresh"),
           })));
           return 0;
         }
@@ -665,6 +720,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             includeBody: !parsed.flags.has("--no-body"),
             fullBody: parsed.flags.has("--full"),
             maxSourceCharacters: optionalInteger(parsed, "--max-source-characters"),
+            repairStale: !parsed.flags.has("--no-refresh"),
           })));
           return 0;
         }
@@ -712,16 +768,21 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
       }
       case "query-config": {
         const parsed = parseArguments(rest, new Set(["--table", "--id", "--query", "--limit"]));
-        const result = await queryProjectConfig(rootFrom(parsed.positionals[0]), {
+        const root = rootFrom(parsed.positionals[0]);
+        const options = {
           table: parsed.options.get("--table"),
           rowId: parsed.options.get("--id"),
           query: parsed.options.get("--query"),
           limit: positiveInteger(parsed.options.get("--limit"), 20, "--limit"),
-          refresh: parsed.flags.has("--refresh"),
           repairStale: !parsed.flags.has("--no-refresh"),
-        });
-        if (parsed.flags.has("--json") || parsed.flags.has("--agent")) {
-          io.out(JSON.stringify(result, null, parsed.flags.has("--agent") ? undefined : 2));
+        };
+        if (parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(await agentConfigQuery(root, options)));
+          return 0;
+        }
+        const result = await queryProjectConfig(root, { ...options, refresh: parsed.flags.has("--refresh") });
+        if (parsed.flags.has("--json")) {
+          io.out(JSON.stringify(result, null, 2));
         } else {
           io.out(`Config tables: ${result.tables.length}, matched rows: ${result.rows.length}.`);
           for (const table of result.tables) {
@@ -738,20 +799,24 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
       }
       case "bridges": {
         const parsed = parseArguments(rest, new Set(["--kinds", "--target", "--limit"]));
-        const rawKinds = parsed.options.get("--kinds");
-        const validKinds = new Set<string>(STRUCTURAL_REFERENCE_KINDS);
-        const kinds = rawKinds === undefined
-          ? undefined
-          : rawKinds.split(",").map((k) => k.trim()).filter((k): k is StructuralReferenceKind => validKinds.has(k));
-        const result = await queryStructuralBridges(rootFrom(parsed.positionals[0]), {
+        const kinds = kindsOf(parsed) as StructuralReferenceKind[] | undefined;
+        for (const kind of kinds ?? []) {
+          if (!STRUCTURAL_REFERENCE_KINDS.includes(kind)) throw new Error(`Unknown reference kind: ${kind}`);
+        }
+        const root = rootFrom(parsed.positionals[0]);
+        const options = {
           kinds,
           target: parsed.options.get("--target"),
           limit: positiveInteger(parsed.options.get("--limit"), 100, "--limit"),
-          refresh: parsed.flags.has("--refresh"),
           repairStale: !parsed.flags.has("--no-refresh"),
-        });
-        if (parsed.flags.has("--json") || parsed.flags.has("--agent")) {
-          io.out(JSON.stringify(result, null, parsed.flags.has("--agent") ? undefined : 2));
+        };
+        if (parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(await agentBridges(root, options)));
+          return 0;
+        }
+        const result = await queryStructuralBridges(root, { ...options, refresh: parsed.flags.has("--refresh") });
+        if (parsed.flags.has("--json")) {
+          io.out(JSON.stringify(result, null, 2));
         } else {
           io.out(`Bridges: ${result.entries.length} entries.`);
           for (const entry of result.entries) {
@@ -769,14 +834,19 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           ? []
           : rawFiles.split(",").map((f) => f.trim()).filter(Boolean);
         if (files.length === 0) throw new Error("impact requires --files <path,path>.");
-        const result = await analyzeProjectImpact(rootFrom(parsed.positionals[0]), {
+        const root = rootFrom(parsed.positionals[0]);
+        const options = {
           files,
           maxCallers: positiveInteger(parsed.options.get("--max-callers"), 40, "--max-callers"),
-          refresh: parsed.flags.has("--refresh"),
           repairStale: !parsed.flags.has("--no-refresh"),
-        });
-        if (parsed.flags.has("--json") || parsed.flags.has("--agent")) {
-          io.out(JSON.stringify(result, null, parsed.flags.has("--agent") ? undefined : 2));
+        };
+        if (parsed.flags.has("--agent")) {
+          io.out(JSON.stringify(await agentImpact(root, options)));
+          return 0;
+        }
+        const result = await analyzeProjectImpact(root, { ...options, refresh: parsed.flags.has("--refresh") });
+        if (parsed.flags.has("--json")) {
+          io.out(JSON.stringify(result, null, 2));
         } else {
           io.out(`Impact review tier: ${result.reviewTier} (${result.indexedChangedFiles.length}/${result.changedFiles.length} indexed files).`);
           for (const reason of result.reasons) io.out(`  - ${reason}`);

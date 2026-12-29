@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readFile, stat } from "node:fs/promises";
 import { posix, resolve } from "node:path";
 import {
   compileDirectoryExclusions,
@@ -56,6 +56,7 @@ import {
 import { decodeSourceText } from "../infrastructure/text-decoder.js";
 import type { LanguageAdapter } from "../ports/language-adapter.js";
 import type {
+  StructuralIndexHeader,
   StructuralIndexHeaderUpdate,
   StructuralIndexReader,
   StructuralIndexWriter,
@@ -67,7 +68,11 @@ import {
   type CatalogChange,
   type CrossLayerCatalog,
 } from "../structural/cross-layer.js";
-import { INDEX_FINGERPRINT, pathMayHaveStructure } from "../structural/freshness.js";
+import {
+  INDEX_FINGERPRINT,
+  pathMayHaveStructure,
+  unlistedExtension,
+} from "../structural/freshness.js";
 import { resolutionLookupKeys, resolveFileReferences } from "../structural/resolver.js";
 import { sourceTermsOf, sourceWordsOf } from "../structural/source-evidence.js";
 
@@ -149,10 +154,37 @@ function effectiveIndexFingerprint(configDigest: string | null): string {
   return configDigest === null ? INDEX_FINGERPRINT : `${INDEX_FINGERPRINT}\ncfg:${configDigest}`;
 }
 
+/** Names the source policy a scan follows, whatever the order of its lists. */
+function sourcePolicyDigest(policy: SourcePolicy): string {
+  const canonical = JSON.stringify({
+    extensions: [...new Set(policy.extensions.map((extension) => extension.toLowerCase()))].sort(),
+    excludeDirectories: [...new Set(policy.excludeDirectories)].sort(),
+    maxFileBytes: policy.maxFileBytes,
+  });
+  return digestBytes(Buffer.from(canonical, "utf8")).slice(0, 12);
+}
+
+/** The counts of the extensions that an adapter reads, in the order of their names. */
+function unlistedStructure(unlisted: ReadonlyMap<string, number>): Record<string, number> {
+  return Object.fromEntries(
+    [...unlisted]
+      .filter(([extension]) => pathMayHaveStructure(`file${extension}`))
+      .sort(([left], [right]) => (left < right ? -1 : 1)),
+  );
+}
+
+/** The part of the metrics that says which files the configuration leaves out. */
+function unlistedMetric(
+  unlistedFiles: Record<string, number>,
+): Pick<StructuralBuildMetrics, "unlistedFiles"> {
+  return Object.keys(unlistedFiles).length > 0 ? { unlistedFiles } : {};
+}
+
 function indexedMetrics(reader: StructuralIndexReader, durationMs: number): StructuralBuildMetrics {
   const totals = reader.totals();
+  const header = reader.header();
   return {
-    discoveryMode: reader.header().discoveryMode,
+    discoveryMode: header.discoveryMode,
     filesDiscovered: totals.files,
     filesSupported: totals.files,
     parsedFiles: 0,
@@ -166,6 +198,7 @@ function indexedMetrics(reader: StructuralIndexReader, durationMs: number): Stru
     edges: totals.edges,
     ...totals.resolution,
     durationMs,
+    ...unlistedMetric(header.unlistedFiles),
   };
 }
 
@@ -210,9 +243,25 @@ interface FreshTree {
    * cannot be stamped, so every probe asks Git.
    */
   stamp: string | null;
+  /**
+   * The changed files that a scan left out, such as one over the size limit.
+   * No index row and no stamp tells when their content lets them in, so a
+   * probe looks at them itself.
+   */
+  leftOut: readonly string[];
 }
 
 const freshTrees = new Map<string, FreshTree>();
+
+/** Whether a scan would read the file at this path, by its kind and size. */
+async function readableByScan(root: string, path: string, maxFileBytes: number): Promise<boolean> {
+  try {
+    const entry = await lstat(resolve(root, path));
+    return entry.isFile() && entry.size <= maxFileBytes;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * The last walk this process made of a tree without Git, for a probe or as
@@ -470,6 +519,8 @@ interface WatchedTree {
   trustMs: number;
   /** Null until the first probe starts it and whenever it failed. */
   watch: ChangeWatch | null;
+  /** The digest of the source policy that the watch was started under. */
+  sourcePolicy: string | null;
   /** False once the factory said that no watch is possible here. */
   possible: boolean;
   /**
@@ -514,6 +565,7 @@ export function watchStructuralChanges(root: string, options: StructuralWatchOpt
     factory: options.watch ?? watchChanges,
     trustMs: options.trustMs ?? WATCH_TRUST_MS,
     watch: null,
+    sourcePolicy: null,
     possible: true,
     filesCheckedAt: null,
     retired: false,
@@ -548,12 +600,24 @@ export function structuralWatchState(root: string): StructuralWatchState {
   return { state: tree.watch?.alive() === true ? "watching" : "off", answered: tree.answered };
 }
 
-/** The watch of a tree this process was asked to watch, started on first use. */
-async function changeWitness(root: string): Promise<WatchedTree | null> {
+/**
+ * The watch of a tree this process was asked to watch, started on first use.
+ *
+ * `sourcePolicy` is the digest of the policy that holds now, from a caller
+ * that knows it.
+ */
+async function changeWitness(
+  root: string,
+  sourcePolicy: string | null = null,
+): Promise<WatchedTree | null> {
   const tree = watchedTrees.get(root);
   if (tree === undefined || tree.retired || !tree.possible) return null;
-  if (tree.watch !== null && !tree.watch.alive()) {
-    // A failed watch says nothing about what happened since; start again.
+  // A watch reports nothing from the directories that were excluded when it
+  // was started, so it cannot answer for another policy.
+  const outdated = sourcePolicy !== null && tree.sourcePolicy !== sourcePolicy;
+  if (tree.watch !== null && (outdated || !tree.watch.alive())) {
+    // Nor does a failed watch say what happened since; start again.
+    tree.watch.close();
     tree.watch = null;
     tree.filesCheckedAt = null;
   }
@@ -568,6 +632,7 @@ async function changeWitness(root: string): Promise<WatchedTree | null> {
         indexable: pathMayHaveStructure,
         ignoreRules,
       });
+      tree.sourcePolicy = sourcePolicyDigest(policy);
       tree.filesCheckedAt = null;
       if (tree.watch === null) tree.possible = false;
     }
@@ -616,8 +681,8 @@ async function checkBeside(root: string, tree: WatchedTree): Promise<void> {
     if (store === null) return;
     try {
       const header = store.header();
-      const expected = await expectedIndexFingerprint(root);
-      if (!header.complete || header.extractorFingerprint !== expected) {
+      const expected = await expectedIndex(root);
+      if (builtOtherwise(header, expected)) {
         tree.leftToRead = true;
         return;
       }
@@ -626,7 +691,7 @@ async function checkBeside(root: string, tree: WatchedTree): Promise<void> {
         tree.possible = false;
         return;
       }
-      if (await changeWitness(root) !== tree) return;
+      if (await changeWitness(root, expected.sourcePolicy) !== tree) return;
       const startedAt = performance.now();
       if (await staleWithoutGit(root, store, header.sourceTreeStamp, false)) {
         tree.leftToRead = true;
@@ -695,9 +760,10 @@ async function staleWithoutGitWatched(
   root: string,
   reader: StructuralIndexReader,
   storedStamp: string | null,
+  sourcePolicy: string | null,
   exact: boolean,
 ): Promise<boolean> {
-  const witness = await changeWitness(root);
+  const witness = await changeWitness(root, sourcePolicy);
   if (witness === null) return staleWithoutGit(root, reader, storedStamp, exact);
 
   witness.readAt = performance.now();
@@ -738,29 +804,54 @@ async function staleWithoutGitWatched(
   return true;
 }
 
+/** What an index of this repository would be built with now. */
+interface ExpectedIndex {
+  configDigest: string | null;
+  fingerprint: string;
+  /** Null when the configuration cannot be read, so that nothing is compared with it. */
+  sourcePolicy: string | null;
+}
+
+async function expectedIndex(root: string): Promise<ExpectedIndex> {
+  try {
+    const config = await loadConfig(root);
+    const configDigest = structuralConfigDigest(config.structural);
+    return {
+      configDigest,
+      fingerprint: effectiveIndexFingerprint(configDigest),
+      sourcePolicy: sourcePolicyDigest(config.source),
+    };
+  } catch {
+    return { configDigest: null, fingerprint: INDEX_FINGERPRINT, sourcePolicy: null };
+  }
+}
+
+/**
+ * Whether an index is unfinished or was built by other rules than hold now:
+ * by other adapters, with other settings, or from files that another source
+ * policy chose. An index stored before the policy was recorded is scanned
+ * once to record it.
+ */
+function builtOtherwise(header: StructuralIndexHeader, expected: ExpectedIndex): boolean {
+  return !header.complete ||
+    header.extractorFingerprint !== expected.fingerprint ||
+    (expected.sourcePolicy !== null && header.sourcePolicy !== expected.sourcePolicy);
+}
+
 /**
  * Decides whether the index still describes the repository.
  *
  * `exact` is for a caller that asked for a refresh: it does not settle for
  * what an earlier walk of a large tree without Git found.
  */
-async function expectedIndexFingerprint(root: string): Promise<string> {
-  try {
-    const config = await loadConfig(root);
-    return effectiveIndexFingerprint(structuralConfigDigest(config.structural));
-  } catch {
-    return INDEX_FINGERPRINT;
-  }
-}
-
 async function probeStaleness(
   root: string,
   reader: StructuralIndexReader,
   exact = false,
 ): Promise<StalenessProbe> {
   const header = reader.header();
-  const expected = await expectedIndexFingerprint(root);
-  if (!header.complete || header.extractorFingerprint !== expected) {
+  const expected = await expectedIndex(root);
+  if (builtOtherwise(header, expected)) {
     freshTrees.delete(root);
     return { stale: true };
   }
@@ -769,7 +860,13 @@ async function probeStaleness(
     // here or by the refresh that follows. A scan still notices when Git
     // names the files, and the next probe then asks it.
     return {
-      stale: await staleWithoutGitWatched(root, reader, header.sourceTreeStamp, exact),
+      stale: await staleWithoutGitWatched(
+        root,
+        reader,
+        header.sourceTreeStamp,
+        expected.sourcePolicy,
+        exact,
+      ),
       gitState: null,
     };
   }
@@ -800,7 +897,11 @@ async function probeStaleness(
       fresh.revision === header.repositoryRevision &&
       fresh.stamp === stamp
     ) {
-      return { stale: false };
+      const { maxFileBytes } = policy;
+      const enters = await Promise.all(
+        fresh.leftOut.map((path) => readableByScan(root, path, maxFileBytes)),
+      );
+      if (!enters.includes(true)) return { stale: false };
     }
   }
   const gitState = await readGitRepositoryState(root);
@@ -810,49 +911,53 @@ async function probeStaleness(
     }
     policy ??= (await loadConfig(root)).source;
     const excluded = compileDirectoryExclusions(policy.excludeDirectories);
+    const { extensions, maxFileBytes } = policy;
+    const indexable = (path: string): boolean =>
+      directoryAllowed(path, excluded) &&
+      pathMayHaveStructure(path) &&
+      unlistedExtension(path, extensions) === null;
     const untracked = new Set(gitState.untrackedPaths);
     const relevantTracked = gitState.changedPaths.filter((path) =>
       !untracked.has(path) &&
-      directoryAllowed(path, excluded) &&
-      (pathMayHaveStructure(path) || reader.file(path) !== null),
+      (indexable(path) || reader.file(path) !== null),
     );
-    const structuralUntracked = gitState.untrackedPaths.filter((path) =>
-      directoryAllowed(path, excluded) && pathMayHaveStructure(path),
-    );
+    const structuralUntracked = gitState.untrackedPaths.filter(indexable);
     if (relevantTracked.length === 0 && structuralUntracked.length === 0) {
-      freshTrees.set(root, { revision: header.repositoryRevision ?? "", stamp });
+      freshTrees.set(root, { revision: header.repositoryRevision ?? "", stamp, leftOut: [] });
       return { stale: false, gitState };
     }
     const { createDefaultLanguageRegistry } = await import("../structural/registry.js");
     const registry = createDefaultLanguageRegistry();
-    const allowed = (path: string): boolean =>
-      directoryAllowed(path, excluded) &&
-      registry.adapterFor(path) !== null;
+    // Whether a scan would take the file as it is now. One that it leaves out,
+    // because it is deleted, too large, or of a type that is not listed, never
+    // enters the index: were it expected there, every read would refresh.
+    const scannable = async (path: string): Promise<boolean> =>
+      indexable(path) &&
+      registry.adapterFor(path) !== null &&
+      await readableByScan(root, path, maxFileBytes);
     const untrackedPaths: string[] = [];
     for (const path of gitState.untrackedPaths) {
-      if (!allowed(path)) continue;
-      try {
-        if ((await stat(resolve(root, path))).size <= policy.maxFileBytes) {
-          untrackedPaths.push(path);
-        }
-      } catch {
-        // A disappearing untracked file will be handled by the next probe.
-      }
+      if (await scannable(path)) untrackedPaths.push(path);
     }
     untrackedPaths.sort();
     if (JSON.stringify(untrackedPaths) !== JSON.stringify(header.untrackedPaths)) {
       return { stale: true, gitState };
     }
+    const leftOut: string[] = [];
     for (const path of gitState.changedPaths) {
       const indexed = reader.file(path);
       const adapter = registry.adapterFor(path);
-      if (!allowed(path)) {
+      if (adapter === null || !(await scannable(path))) {
         if (indexed !== null) {
           return { stale: true, gitState };
         }
+        if (indexable(path)) leftOut.push(path);
         continue;
       }
-      if (indexed === null || adapter?.version !== indexed.extractorVersion) {
+      if (
+        indexed === null ||
+        effectiveExtractorVersion(adapter, expected.configDigest) !== indexed.extractorVersion
+      ) {
         return { stale: true, gitState };
       }
       try {
@@ -864,7 +969,7 @@ async function probeStaleness(
         return { stale: true, gitState };
       }
     }
-    freshTrees.set(root, { revision: header.repositoryRevision ?? "", stamp });
+    freshTrees.set(root, { revision: header.repositoryRevision ?? "", stamp, leftOut });
     return { stale: false, gitState };
   }
   // Git named the files of this index and no longer answers. The indexed
@@ -1218,6 +1323,8 @@ function sameHeader(
     current.repositoryRevision === next.repositoryRevision &&
     current.extractorFingerprint === next.extractorFingerprint &&
     current.sourceTreeStamp === (next.sourceTreeStamp ?? null) &&
+    current.sourcePolicy === (next.sourcePolicy ?? null) &&
+    JSON.stringify(current.unlistedFiles) === JSON.stringify(next.unlistedFiles ?? {}) &&
     JSON.stringify(current.untrackedPaths) === JSON.stringify(next.untrackedPaths);
 }
 
@@ -1409,6 +1516,7 @@ async function refreshStructuralIndex(
     catalog = null;
 
     let resolvedFiles = await resolvePendingFiles(store);
+    const unlistedFiles = unlistedStructure(scan.unlisted);
     const header: StructuralIndexHeaderUpdate = {
       discoveryMode: scan.discoveryMode,
       repositoryRevision: repositoryState?.revision ?? null,
@@ -1416,6 +1524,8 @@ async function refreshStructuralIndex(
         .filter((path) => store.file(path) !== null),
       extractorFingerprint: expectedFingerprint,
       sourceTreeStamp: scan.tree?.digest ?? null,
+      sourcePolicy: sourcePolicyDigest(config.source),
+      unlistedFiles,
     };
     if (!sameHeader(store.header(), header)) {
       let finished = store.finish(header);
@@ -1462,6 +1572,7 @@ async function refreshStructuralIndex(
       edges: totals.edges,
       ...totals.resolution,
       durationMs: elapsed(started),
+      ...unlistedMetric(unlistedFiles),
     });
   } catch (error) {
     pending.flushAfterFailure();

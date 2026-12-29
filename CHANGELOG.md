@@ -1,15 +1,82 @@
 # Changelog
 
-## Unreleased
+## 0.19.0 - 2026-12-29
 
+### Added
+
+- `strellis impact --files <path,path>` and `semantic_trellis_impact` say how
+  much review a change needs: `must-review`, `verify`, or `fast`, with the
+  reasons. They look at what uses the changed files, at the xLua hotfixes,
+  protocols, and configuration tables that the change touches, and at the
+  curated nodes, invariants, and skills that own the files. `fast` is given
+  only when every changed file could be examined as it is on disk and nothing
+  uses or governs it. What still calls a deleted file, or a function that the
+  change removed, is found by the name it uses. On 535 files of a private C#
+  and Lua tree, each taken as a change of its own, 175 need review, 258 a
+  look, and 102 are `fast`, in a median of 6 ms. See ADR 0060 and ADR 0061.
+- Erlang files, `.erl` and `.hrl`, are indexed: modules, functions by arity,
+  records, types, macros, headers, and OTP behaviours, with calls between
+  modules. A trace takes `module:function/arity`. See ADR 0057.
+- References that cross a layer by a name are recorded: an xLua hotfix that
+  replaces a C# method, a protocol that Lua or Erlang sends or handles, and a
+  configuration table that code reads. `strellis bridges` and
+  `semantic_trellis_bridges` list them. Messages, enums, and services of
+  `.proto` files are indexed. A project names its own functions for this, and
+  the global Lua variables that stand for a C# type, under `structural` in
+  its configuration. See ADR 0058.
+- Configuration tables are indexed by row: `.csv` files, projections of
+  workbooks, and Erlang data modules. `strellis query-config` and
+  `semantic_trellis_query_config` find rows by table, id, or text and name the
+  fields, the tables they refer to, and the code that reads the table. See
+  ADR 0059.
+- A trace, an outline, and an ask carry `curated` when nodes of the curated
+  graph own the files they show: the nodes, their invariants, and the skills
+  that govern them. A node takes optional `aliases`, which a search of the
+  graph finds, and `skills`. See ADR 0060.
+- `strellis mcp --no-refresh`, or `SEMANTIC_TRELLIS_NO_REFRESH=1`, serves
+  reads from the index as it is stored, for a host that pools servers and
+  refreshes the index itself. A search without a refresh also reads the text
+  files outside the index that are nearest to the root, at most 2,000 files
+  and 16 MiB, and says when it left some out. `strellis grep
+  --include-unindexed` reads all of them.
+- `strellis init --add-extensions .erl,.hrl` lists more file types in an
+  existing project. `strellis structure`, `strellis status`, and a search
+  without a hit name the types that could be indexed and are not listed.
+  They are never added unasked, because the list also decides which files
+  are put up for review and which an AI bootstrap may disclose. See ADR 0061.
+- An entry of `source.excludeDirectories` that holds a slash, such as
+  `tools/build`, is a path from the root of the repository.
 - Trace related names in a single indexed read with MCP `also` or repeated
   `strellis trace --agent --also` options. The result maps names to focus
   symbols and shares one source budget across the whole call chain.
   See [ADR 0055](docs/adr/0055-group-related-trace-names.md).
+
+### Fixed
+
+- A file that Git reports as changed and that a scan leaves out, because it
+  is deleted or over the size limit, made every read refresh the index: 70 to
+  150 ms a read in a repository of two files, where a read of an unchanged one
+  takes 2 to 6 ms. A read now judges a changed file by the rule of the scan.
+- A change of `source.extensions`, `source.excludeDirectories`, or
+  `source.maxFileBytes` went unnoticed until something else made the index
+  stale. The next read that refreshes now scans again.
+- `export … from`, `import x = require("…")`, `import("…")`, and
+  `require("…")` in JavaScript and TypeScript were not recorded as imports,
+  and `./ui` did not lead to `ui/index.js`. A trace of such a module did not
+  show the files that load it.
+- A string with a long run of escapes and no end could stop a build: 24
+  escapes took 3 seconds and each further one doubled that.
+- `--no-refresh` had no effect together with `--agent`.
+- A client that checks results against their schemas rejected every read of an
+  MCP server in full mode whose index cannot be written: no schema declared
+  the `readOnlyIndex` that such a result carries.
+- An argument after `--` was taken for an option when it began with a dash, so
+  `strellis grep -- "-record(" <repository>` did not search for that text.
 - Source excerpts now cite only the lines that fit the character budget.
   Traces, outlines and answers reuse the lines of a file within a read.
-- MCP grep instructions spell out literal matching and how to request a
-  regular expression for alternatives.
+
+### Changed
+
 - Agent searches prioritize named handlers, numeric dispatch sites and
   file descriptions. They list six hits per symbol by default, within
   6,000 characters of hits and 8,000 of optional source. Raise the limits
@@ -18,6 +85,16 @@
   inside its existing source budget. Possible calls stay separate from
   resolved references.
   See [ADR 0056](docs/adr/0056-evidence-for-agent-reads.md).
+- MCP grep instructions spell out literal matching and how to request a
+  regular expression for alternatives.
+- `strellis init` lists `.cjs`, `.csv`, `.erl`, and `.hrl` too in a new
+  project. An existing project keeps its list; `strellis status` says what it
+  leaves out.
+- The full MCP server offers 31 tools where it offered 28, and query mode
+  nine where it offered six. The tool list of query mode has 6,489 characters
+  where it had 4,801.
+- The structural cache schema is version 15 and the resolver version 9. Every
+  index is rebuilt once.
 
 ## 0.18.0 - 2026-12-10
 

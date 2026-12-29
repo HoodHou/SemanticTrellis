@@ -1,10 +1,7 @@
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import {
-  compileDirectoryExclusions,
-  isPathExcludedByDirectory,
-} from "../domain/config.js";
+import type { SourcePolicy } from "../domain/model.js";
 import {
   STRUCTURAL_SYMBOL_KINDS,
   type SourceContext,
@@ -12,9 +9,11 @@ import {
   type StructuralGrepResult,
   type StructuralSymbolKind,
 } from "../domain/structural.js";
-import { projectLayout } from "../infrastructure/layout.js";
-import { loadConfig, loadGraph, loadSnapshot } from "../infrastructure/project-store.js";
-import { scanRepositoryDetailed } from "../infrastructure/repository-scanner.js";
+import { loadConfig, loadGraph } from "../infrastructure/project-store.js";
+import {
+  listRepositoryFiles,
+  type RepositoryFileList,
+} from "../infrastructure/repository-scanner.js";
 import {
   readVerifiedSource,
   SourceHashMismatchError,
@@ -49,10 +48,13 @@ export interface StructuralGrepOptions {
    */
   allowStale?: boolean;
   /**
-   * When true, also search eligible repository text files outside the
-   * structural index (attributed as `file` groups).
+   * Also search the text files that the source policy lists and no adapter
+   * reads, each as one group of kind `file`. Every one of them has to be read
+   * for every search. `"nearest"` therefore reads a bounded number of them,
+   * from the root of the repository or of `pathPrefix` downwards, and the
+   * result says when it left some out; true reads all.
    */
-  includeUnindexed?: boolean;
+  includeUnindexed?: boolean | "nearest";
   contextLines?: number;
   includeBody?: boolean;
   maxSourceCharacters?: number;
@@ -67,6 +69,8 @@ export interface StructuralGrepOptions {
 
 // Files read and searched together. Only this many sources are held at once.
 const FILE_WINDOW = 16;
+// Files whose size is asked for at once.
+const STAT_CONCURRENCY = 32;
 // Files asked of the index at once when it names the ones that can match.
 // Each page costs a look through the term index, and their text is still
 // read a window at a time.
@@ -374,25 +378,55 @@ function searchTerms(
   return [...terms];
 }
 
-interface UnindexedListCache {
-  key: string;
-  cachedAt: number;
-  maxFileBytes: number;
-  paths: string[];
+interface UnindexedList extends RepositoryFileList {
+  /** The source policy it was made under. */
+  policy: string;
+  listedAt: number;
+  /** How long it is used again. */
+  reuseMs: number;
 }
 
-const unindexedCache = new Map<string, UnindexedListCache>();
-const UNINDEXED_SCAN_TTL_MS = 30_000;
+/** Lists of the text files outside the index, by root, path prefix, and limit. */
+const unindexedLists = new Map<string, UnindexedList>();
+const UNINDEXED_LISTS = 16;
+/** A list is used again for at least this long. A file created since is not seen. */
+const UNINDEXED_LIST_MS = 30_000;
+/** And for this many times what making it took, so that listing stays a small part of the time. */
+const UNINDEXED_REST_FACTOR = 10;
+/**
+ * What a search that includes the nearest unindexed files reads of them: at
+ * most this many files, and of those the smallest until so many bytes are
+ * spent. Text outside the index has no term index, so every file costs a
+ * read. In a tree of 41,693 such files this takes about 75 ms, where reading
+ * all of them takes 1.5 seconds at best. See ADR 0061.
+ */
+export const NEAREST_UNINDEXED_FILES = 2_000;
+export const NEAREST_UNINDEXED_BYTES = 16 * 1024 * 1024;
 
+/**
+ * The size of a regular file, or null when there is none at the path. A
+ * symbolic link is none, as in a scan: Git lists the links it tracks, and one
+ * can lead out of the repository.
+ */
+async function regularFileSize(absolutePath: string): Promise<number | null> {
+  try {
+    const entry = await lstat(absolutePath);
+    return entry.isFile() ? entry.size : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The text of a file, or null when it is gone, too large, a link, or not text. */
 async function readDiskText(
   root: string,
   relativePath: string,
   maxFileBytes: number,
 ): Promise<string | null> {
   const fullPath = resolve(root, relativePath);
+  const size = await regularFileSize(fullPath);
+  if (size === null || size > maxFileBytes) return null;
   try {
-    const fileStat = await stat(fullPath);
-    if (!fileStat.isFile() || fileStat.size > maxFileBytes) return null;
     const raw = await readFile(fullPath);
     if (raw.subarray(0, 4096).includes(0)) return null;
     return decodeSourceText(raw);
@@ -401,63 +435,89 @@ async function readDiskText(
   }
 }
 
-async function candidateUnindexedFiles(
+/**
+ * The files that the source policy lists and that no adapter reads, those
+ * nearest the root first.
+ */
+async function listUnindexedFiles(
   root: string,
-  index: StructuralIndexReader,
+  source: SourcePolicy,
+  git: boolean,
   prefix: string | null,
-): Promise<{ paths: string[]; maxFileBytes: number }> {
-  const config = await loadConfig(root);
-  const excluded = compileDirectoryExclusions(config.source.excludeDirectories);
-  const maxFileBytes = config.source.maxFileBytes;
-  const layout = projectLayout(root);
-
-  let allPaths: string[] | null = null;
-  try {
-    const snapStat = await stat(layout.snapshotFile);
-    const snapKey = `snap:${snapStat.mtimeMs}:${snapStat.size}`;
-    const cached = unindexedCache.get(root);
-    if (cached !== undefined && cached.key === snapKey) {
-      allPaths = cached.paths;
-    } else {
-      const snapshot = await loadSnapshot(root);
-      if (snapshot !== null && snapshot.files.length > 0) {
-        allPaths = snapshot.files
-          .map((entry) => entry.path)
-          .filter((path) => !isPathExcludedByDirectory(path, excluded));
-        if (unindexedCache.size >= 16) unindexedCache.clear();
-        unindexedCache.set(root, { key: snapKey, cachedAt: performance.now(), maxFileBytes, paths: allPaths });
-      }
-    }
-  } catch {
-    // No snapshot.json; fall back to repository scan for non-structural text files.
+  limit: number,
+): Promise<RepositoryFileList> {
+  const key = [root, prefix ?? "", limit].join("\0");
+  const policy = JSON.stringify(source);
+  const known = unindexedLists.get(key);
+  const started = performance.now();
+  if (known !== undefined && known.policy === policy && started - known.listedAt < known.reuseMs) {
+    return known;
   }
+  const list = await listRepositoryFiles(root, source, {
+    include: (path) => !pathMayHaveStructure(path),
+    pathPrefix: prefix,
+    limit,
+    git,
+  });
+  const listedAt = performance.now();
+  if (unindexedLists.size >= UNINDEXED_LISTS) unindexedLists.clear();
+  unindexedLists.set(key, {
+    ...list,
+    policy,
+    listedAt,
+    reuseMs: Math.max(UNINDEXED_LIST_MS, (listedAt - started) * UNINDEXED_REST_FACTOR),
+  });
+  return list;
+}
 
-  if (allPaths === null) {
-    const cached = unindexedCache.get(root);
-    const now = performance.now();
-    if (
-      cached !== undefined &&
-      cached.key === "scan" &&
-      now - cached.cachedAt < UNINDEXED_SCAN_TTL_MS
-    ) {
-      allPaths = cached.paths;
-    } else {
-      const scanned = await scanRepositoryDetailed(root, config.source, {
-        include: (relativePath) => !pathMayHaveStructure(relativePath),
-      });
-      allPaths = scanned.files.map((entry) => entry.path);
-      if (unindexedCache.size >= 16) unindexedCache.clear();
-      unindexedCache.set(root, { key: "scan", cachedAt: now, maxFileBytes, paths: allPaths });
-    }
-  }
+interface UnindexedSearch {
+  paths: string[];
+  maxFileBytes: number;
+  /** Eligible files were left out. */
+  truncated: boolean;
+}
 
-  const filtered: string[] = [];
-  for (const path of allPaths) {
-    if (prefix !== null && path !== prefix && !path.startsWith(`${prefix}/`)) continue;
-    if (index.file(path) !== null) continue;
-    filtered.push(path);
-  }
-  return { paths: filtered, maxFileBytes };
+/** Chooses the unindexed files a search reads: all of them, or a bounded number. */
+async function unindexedToSearch(
+  root: string,
+  git: boolean,
+  prefix: string | null,
+  bounded: boolean,
+): Promise<UnindexedSearch> {
+  const { source } = await loadConfig(root);
+  const { maxFileBytes } = source;
+  const list = await listUnindexedFiles(
+    root,
+    source,
+    git,
+    prefix,
+    bounded ? NEAREST_UNINDEXED_FILES : Number.POSITIVE_INFINITY,
+  );
+  if (!bounded) return { paths: list.paths, maxFileBytes, truncated: !list.complete };
+
+  const sizes = await mapWithConcurrency(
+    list.paths,
+    STAT_CONCURRENCY,
+    (path) => regularFileSize(resolve(root, path)),
+  );
+  // A file over the limit of the policy is no source file, so it is not
+  // missed. Of the others the smallest go first: configuration that people
+  // write is small, and one export can be as large as a thousand such files.
+  const order = list.paths
+    .map((path, position) => ({ path, position, size: sizes[position] ?? null }))
+    .filter((file): file is { path: string; position: number; size: number } =>
+      file.size !== null && file.size <= maxFileBytes)
+    .sort((left, right) => left.size - right.size || left.position - right.position);
+  let bytes = 0;
+  const chosen = order.filter((file) => {
+    bytes += file.size;
+    return bytes <= NEAREST_UNINDEXED_BYTES;
+  });
+  return {
+    paths: chosen.sort((left, right) => left.position - right.position).map((file) => file.path),
+    maxFileBytes,
+    truncated: !list.complete || chosen.length < order.length,
+  };
 }
 
 /**
@@ -478,7 +538,7 @@ export async function grepIndex(
   const fixed = options.fixed ?? true;
   const ignoreCase = options.ignoreCase ?? false;
   const allowStale = options.allowStale === true;
-  const includeUnindexed = options.includeUnindexed === true;
+  const includeUnindexed = options.includeUnindexed ?? false;
   const prefix = normalizePrefix(options.pathPrefix);
   const kinds = symbolKindFilter(options.symbolKinds);
   const limit = Math.max(1, Math.floor(options.limit ?? 2_000));
@@ -669,9 +729,16 @@ export async function grepIndex(
   // The files that were not read are answered for by the index.
   if (terms !== null) filesSearched = index.fileCount(prefix);
 
-  // Optionally also search eligible text files outside the structural index.
-  if (includeUnindexed && (kinds === null || kinds.has("file"))) {
-    const unindexed = await candidateUnindexedFiles(root, index, prefix);
+  // Text outside the index has no symbols: its hits belong to the file.
+  let unindexedTruncated = false;
+  if (includeUnindexed !== false && (kinds === null || kinds.has("file"))) {
+    const unindexed = await unindexedToSearch(
+      root,
+      index.header().discoveryMode === "git",
+      prefix,
+      includeUnindexed === "nearest",
+    );
+    unindexedTruncated = unindexed.truncated;
     for (let start = 0; start < unindexed.paths.length; start += FILE_WINDOW) {
       const batch = unindexed.paths.slice(start, start + FILE_WINDOW);
       const sources = await mapWithConcurrency(
@@ -681,12 +748,11 @@ export async function grepIndex(
       );
       batch.forEach((path, position) => {
         const text = sources[position];
-        if (text !== null && text !== undefined) {
-          searchFile({ path, hash: "" }, text, true);
-        }
+        if (text === null || text === undefined) return;
+        filesSearched += 1;
+        searchFile({ path, hash: "" }, text, true);
       });
     }
-    filesSearched += unindexed.paths.length;
   }
 
   const selected = production.groups > 0 ? production : tests;
@@ -788,6 +854,7 @@ export async function grepIndex(
   const totalHits = selected.totalHits;
   const storedHits = selectedGroups.reduce((total, group) => total + group.hits.length, 0);
   const staleFiles = [...staleFilesSet].sort();
+  const unlistedFiles = totalHits === 0 ? index.header().unlistedFiles : {};
   return {
     pattern,
     filesSearched,
@@ -799,6 +866,8 @@ export async function grepIndex(
     curatedAttributionRate: totalHits === 0 ? 0 : selected.curatedAttributed / totalHits,
     queryDurationMs: Number((performance.now() - queryStarted).toFixed(3)),
     ...(staleFiles.length > 0 ? { staleFiles } : {}),
+    ...(unindexedTruncated ? { unindexedTruncated: true as const } : {}),
+    ...(Object.keys(unlistedFiles).length > 0 ? { unlistedFiles } : {}),
   };
 }
 

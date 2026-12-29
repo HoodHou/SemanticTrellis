@@ -1120,7 +1120,7 @@ function decodeErlangLiteral(slice: readonly Token[]): string | number | boolean
     const n = -Number(slice[1].value.replace(/_/g, ""));
     return Number.isFinite(n) ? n : `-${slice[1].value}`;
   }
-  // Binary UTF-8 string (`<<"冰霜新星"/utf8>>`, `<<"text">>`) or byte-array binary (`<<228,184,173>>`)
+  // Binary string (`<<"text">>`, `<<"text"/utf8>>`) or byte-array binary (`<<228,184,173>>`)
   if (slice[0]?.text === "<<" && slice.at(-1)?.text === ">>") {
     if (slice[1]?.kind === "string") return slice[1].value;
     const decodedBytes = decodeErlangBinaryBytes(slice.slice(1, -1));

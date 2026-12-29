@@ -391,7 +391,93 @@ function moduleCandidates(sourcePath: string, target: string): string[] {
     `${withoutRuntimeExtension}.jsx`,
     `${withoutRuntimeExtension}/index.ts`,
     `${withoutRuntimeExtension}/index.tsx`,
+    `${withoutRuntimeExtension}/index.js`,
+    `${withoutRuntimeExtension}/index.jsx`,
   ];
+}
+
+/** File names that stand for their directory: `ui/index.ts` is imported as `ui`. */
+const DIRECTORY_MODULES = new Set(["__init__", "index", "init"]);
+
+/**
+ * The name other files know a file by: its own up to the first dot, or that
+ * of its directory when the file stands for the directory.
+ */
+export function moduleNameOf(path: string): string {
+  const own = posix.basename(path).split(".")[0] ?? "";
+  if (!DIRECTORY_MODULES.has(own)) return own;
+  const directory = posix.basename(posix.dirname(path));
+  return directory === "." ? own : directory;
+}
+
+/** Languages whose code names the type, module, or table a file is called after, not its path. */
+const NAMED_AFTER_FILE = new Set(["cs", "erl", "lua"]);
+/** Such a word is as likely a variable, or a word of a comment, as what a file is called after. */
+const PLAIN_WORD = /^[a-z][a-z0-9]*$/;
+const DECLARED_TYPE_KINDS = new Set<StructuralSymbol["kind"]>([
+  ...TYPE_TARGET_KINDS,
+  "enum",
+  "delegate",
+]);
+/** References whose target is itself a type, a module, or a table. */
+const NAMES_TARGET_ITSELF = new Set<StructuralReference["kind"]>(["construct", "extends", "implements"]);
+
+/**
+ * The names by which the code of other files knows what a file declares: the
+ * one it is called after and, in C#, those of its top-level types. A language
+ * that names files by their paths has none, and a plain word of Lua is left
+ * out, because it names a local variable as often as a table.
+ */
+export function declaredNamesOf(path: string, symbols: readonly StructuralSymbol[]): string[] {
+  const family = languageFamily(path);
+  if (!NAMED_AFTER_FILE.has(family)) return [];
+  const own = moduleNameOf(path);
+  if (family === "lua" && PLAIN_WORD.test(own)) return [];
+  if (family !== "cs") return [own];
+  const types = symbols.filter((symbol) => DECLARED_TYPE_KINDS.has(symbol.kind));
+  const ids = new Set(types.map((type) => type.id));
+  return [...new Set([
+    own,
+    ...types.filter((type) => !ids.has(type.parentId ?? "")).map((type) => type.name),
+  ])];
+}
+
+/** What a reference is written to, without the language it may name: `Bag.Open`. */
+export function writtenTarget(reference: StructuralReference): string {
+  return qualifierName(reference.targetQualifier) ?? reference.targetName;
+}
+
+/**
+ * Whether a reference, as its file writes it, names another file: an import
+ * or a link by the path, and C#, Erlang, or Lua code by one of the names that
+ * `declaredNamesOf` gives for the file.
+ *
+ * It is for a reference that leads nowhere. What it means, or meant before a
+ * declaration was removed, can only be told from what is written.
+ */
+export function referenceNamesFile(
+  reference: StructuralReference,
+  path: string,
+  names: readonly string[],
+): boolean {
+  if (reference.kind === "import") {
+    return moduleCandidates(reference.path, reference.targetName)
+      .some((candidate) => path === candidate || path.endsWith(`/${candidate}`));
+  }
+  const target = crossLayerTargetName(reference).replace(/^\.\/+/, "").split("#")[0];
+  if (target === path) return true;
+  if (names.length === 0) return false;
+  const language = qualifierLanguage(reference.targetQualifier);
+  if (language === null ? !nameReaches(reference.path, path) : languageFamily(path) !== language) {
+    return false;
+  }
+  // `Bag.Open()` names the type or table `Bag`, and `Open` is what it calls
+  // there. Only `Bag()`, `new Bag()`, and a base class name it as the target.
+  const owner = qualifierName(reference.targetQualifier)?.split(/[.:]/).at(-2);
+  if (owner !== undefined && names.includes(owner)) return true;
+  return names.includes(reference.targetName) &&
+    (NAMES_TARGET_ITSELF.has(reference.kind) ||
+      (reference.kind === "invoke" && reference.targetQualifier === null));
 }
 
 function headingSlug(value: string): string {

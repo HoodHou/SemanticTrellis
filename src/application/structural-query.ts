@@ -977,17 +977,7 @@ function chainWithinSource(
   };
 }
 
-/**
- * The outline of one file: its modules, types, functions, methods, and
- * headings in file order, and after them its fields, properties, events, and
- * variables.
- *
- * The outline has a budget, `maxSymbolCharacters`. A file that a generator
- * wrote holds thousands of symbols, and an agent pays for each of them in
- * every later request. An outline that does not fit is cut where the budget
- * ends and says how many symbols of which kinds are left; `offset` goes on
- * from there.
- */
+/** What the curated graph says about the paths. A read goes on without it when it cannot be read. */
 async function loadCuratedContext(
   root: string,
   paths: Iterable<string>,
@@ -1000,6 +990,17 @@ async function loadCuratedContext(
   }
 }
 
+/**
+ * The outline of one file: its modules, types, functions, methods, and
+ * headings in file order, and after them its fields, properties, events, and
+ * variables.
+ *
+ * The outline has a budget, `maxSymbolCharacters`. A file that a generator
+ * wrote holds thousands of symbols, and an agent pays for each of them in
+ * every later request. An outline that does not fit is cut where the budget
+ * ends and says how many symbols of which kinds are left; `offset` goes on
+ * from there.
+ */
 export async function getFileSymbols(
   root: string,
   file: string,

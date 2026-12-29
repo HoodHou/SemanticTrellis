@@ -102,6 +102,7 @@ export const statusOutputSchema = z.object({
   nodes: z.number().int().nonnegative(),
   edges: z.number().int().nonnegative(),
   pendingReviews: z.number().int().nonnegative(),
+  unlistedFiles: z.record(z.string(), z.number().int().positive()).optional(),
 });
 
 export const graphOutputSchema = z.object({
@@ -315,7 +316,11 @@ export const structuralBuildMetricsSchema = z.object({
   ambiguousReferences: z.number().int().nonnegative(),
   unknownReceiverReferences: z.number().int().nonnegative(),
   durationMs: z.number().nonnegative(),
+  unlistedFiles: z.record(z.string(), z.number().int().positive()).optional(),
 });
+
+/** Given when the index was read as it is stored, because its folder cannot be written. */
+const readOnlyIndexSchema = z.literal(true).optional();
 
 export const structuralGrepOutputSchema = z.object({
   pattern: z.string(),
@@ -325,7 +330,10 @@ export const structuralGrepOutputSchema = z.object({
   symbolAttributionRate: z.number().min(0).max(1),
   curatedAttributionRate: z.number().min(0).max(1),
   queryDurationMs: z.number().nonnegative(),
+  readOnlyIndex: readOnlyIndexSchema,
   staleFiles: z.array(z.string()).optional(),
+  unindexedTruncated: z.literal(true).optional(),
+  unlistedFiles: z.record(z.string(), z.number().int().positive()).optional(),
   groups: z.array(
     z.object({
       symbol: z.string(),
@@ -373,6 +381,7 @@ export const fileSymbolsOutputSchema = z.object({
   sourceContexts: z.array(compactSourceSchema),
   curated: compactCuratedSchema.optional(),
   refreshed: compactRefreshSchema.optional(),
+  readOnlyIndex: readOnlyIndexSchema,
 });
 
 const searchedPatternSchema = z.object({
@@ -446,6 +455,7 @@ export const structuralTraceOutputSchema = z.object({
   }),
   curated: compactCuratedSchema.optional(),
   refreshed: compactRefreshSchema.optional(),
+  readOnlyIndex: readOnlyIndexSchema,
 });
 
 export const structuralSymbolSearchOutputSchema = z.object({
@@ -457,6 +467,7 @@ export const structuralSymbolSearchOutputSchema = z.object({
     curatedNodeIds: z.array(z.string()).optional(),
   })),
   refreshed: compactRefreshSchema.optional(),
+  readOnlyIndex: readOnlyIndexSchema,
 });
 
 export const structuralAskOutputSchema = structuralSymbolSearchOutputSchema.extend({
@@ -494,6 +505,8 @@ export const queryConfigOutputSchema = z.object({
     ownerName: z.string(),
     line: z.number().int().positive(),
   })),
+  refreshed: compactRefreshSchema.optional(),
+  readOnlyIndex: readOnlyIndexSchema,
 });
 
 export const bridgesOutputSchema = z.object({
@@ -508,11 +521,15 @@ export const bridgesOutputSchema = z.object({
     targetQualifier: z.string().nullable(),
     line: z.number().int().positive(),
   })),
+  refreshed: compactRefreshSchema.optional(),
+  readOnlyIndex: readOnlyIndexSchema,
 });
 
 export const impactOutputSchema = z.object({
   changedFiles: z.array(z.string()),
   indexedChangedFiles: z.array(z.string()),
+  missingChangedFiles: z.array(z.string()),
+  staleChangedFiles: z.array(z.string()),
   reviewTier: z.enum(["must-review", "verify", "fast"]),
   reasons: z.array(z.string()),
   totalUpstreamCallers: z.number().int().nonnegative(),
@@ -565,6 +582,8 @@ export const impactOutputSchema = z.object({
     })),
     skills: z.array(z.string()),
   }).nullable(),
+  refreshed: compactRefreshSchema.optional(),
+  readOnlyIndex: readOnlyIndexSchema,
 });
 
 export const projectionRefreshMetricsSchema = z.object({

@@ -349,6 +349,21 @@ function fileFromRow(row: Row): IndexedFile {
   };
 }
 
+function referenceFromRow(row: Row): StructuralReference {
+  const owner = row.owner_id as string;
+  return {
+    id: row.owner_prefixed === 1 ? `${owner}${row.ref_id as string}` : row.ref_id as string,
+    path: row.path as string,
+    ownerSymbolId: owner,
+    kind: row.kind as StructuralReferenceKind,
+    targetName: row.target_name as string,
+    targetQualifier: (row.target_qualifier ?? null) as string | null,
+    argumentCount: (row.argument_count ?? null) as number | null,
+    line: row.line_number as number,
+    column: row.column_number as number,
+  };
+}
+
 /** Orders rows the way a build stores contributions: by path, then by position. */
 function orderedSymbols(rows: Row[]): StructuralSymbol[] {
   return rows
@@ -606,6 +621,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     }
     const untracked = values.get("untracked_paths");
     const treeStamp = values.get("source_tree_stamp");
+    const sourcePolicy = values.get("source_policy");
     return {
       discoveryMode: values.get("discovery_mode") === "git" ? "git" : "filesystem",
       repositoryRevision: (values.get("repository_revision") ?? null) as string | null,
@@ -613,6 +629,9 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       extractorFingerprint: (values.get("extractor_fingerprint") ?? "") as string,
       // An index stored before the stamp existed has no such row.
       sourceTreeStamp: typeof treeStamp === "string" ? treeStamp : null,
+      // Nor one stored before the source policy was recorded.
+      sourcePolicy: typeof sourcePolicy === "string" ? sourcePolicy : null,
+      unlistedFiles: (values.get("unlisted_files") ?? {}) as Record<string, number>,
       complete: values.get("build_state") === "complete",
     };
   }
@@ -1076,6 +1095,21 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     return degrees;
   }
 
+  openReferences(paths: readonly string[]): StructuralReference[] {
+    return [...batches([...new Set(paths)].sort(), ID_BATCH)].flatMap((batch) =>
+      this.all(
+        `SELECT r.ref_id, r.owner_prefixed, o.value AS owner_id, f.path, r.kind, r.target_name,
+                r.target_qualifier, r.argument_count, r.line_number, r.column_number
+           FROM json_each(?) AS wanted
+          CROSS JOIN files f ON f.path = wanted.value
+          CROSS JOIN refs r ON r.file_id = f.id
+           JOIN symbol_ids o ON o.id = r.owner_key
+          WHERE r.target_key IS NULL
+          ORDER BY f.path, r.ordinal`,
+        JSON.stringify(batch),
+      ).map(referenceFromRow));
+  }
+
   referencesByKind(
     kinds: readonly StructuralReferenceKind[],
     targetFilter?: string | null,
@@ -1113,20 +1147,7 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
         `%${escapeLike(needle)}%`,
         bounded,
       );
-    return rows.map((row) => {
-      const owner = row.owner_id as string;
-      return {
-        id: row.owner_prefixed === 1 ? `${owner}${row.ref_id as string}` : row.ref_id as string,
-        path: row.path as string,
-        ownerSymbolId: owner,
-        kind: row.kind as StructuralReferenceKind,
-        targetName: row.target_name as string,
-        targetQualifier: (row.target_qualifier ?? null) as string | null,
-        argumentCount: (row.argument_count ?? null) as number | null,
-        line: row.line_number as number,
-        column: row.column_number as number,
-      };
-    });
+    return rows.map(referenceFromRow);
   }
 
   configTables(tableFilter?: string | null, limit = 100): ConfigTableSummary[] {
@@ -1917,6 +1938,8 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       this.setMeta("untracked_paths", header.untrackedPaths);
       this.setMeta("extractor_fingerprint", header.extractorFingerprint);
       this.setMeta("source_tree_stamp", header.sourceTreeStamp ?? null);
+      this.setMeta("source_policy", header.sourcePolicy ?? null);
+      this.setMeta("unlisted_files", header.unlistedFiles ?? {});
       this.setMeta("totals", this.computeTotals());
       this.setMeta("build_state", "complete");
       return true;

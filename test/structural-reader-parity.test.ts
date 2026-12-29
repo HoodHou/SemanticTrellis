@@ -261,7 +261,9 @@ describe("structural readers", () => {
     const sortEdges = <T extends { id: string }>(edges: T[]): T[] =>
       [...edges].sort((left, right) => left.id.localeCompare(right.id));
     await withStore((reader) => {
-      expect(reader.header()).toEqual(memory.header());
+      // The store also records the source policy of the scan that filled it.
+      expect(reader.header().sourcePolicy).toMatch(/^[0-9a-f]{12}$/);
+      expect({ ...reader.header(), sourcePolicy: null }).toEqual(memory.header());
       expect(reader.totals()).toEqual(memory.totals());
       expect(reader.fileCount()).toBe(memory.fileCount());
       expect(reader.fileCount("src/domain")).toBe(3);
@@ -274,6 +276,10 @@ describe("structural readers", () => {
       expect(sortEdges(reader.edgesFrom(ids))).toEqual(sortEdges(memory.edgesFrom(ids)));
       expect(sortEdges(reader.edgesTo(ids))).toEqual(sortEdges(index.edges));
       expect(reader.inDegrees(ids)).toEqual(memory.inDegrees(ids));
+      const paths = ["src/absent.ts", ...Object.keys(FILES)];
+      expect(memory.openReferences(paths).length).toBeGreaterThan(0);
+      expect(reader.openReferences(paths)).toEqual(memory.openReferences(paths));
+      expect(reader.openReferences([])).toEqual([]);
       expect(reader.termFrequencies(["total", "order", "zzz"], null)).toEqual(
         memory.termFrequencies(["total", "order", "zzz"], null),
       );

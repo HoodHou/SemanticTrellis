@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { lstat, readFile, stat } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -8,14 +9,24 @@ import {
   isPathExcludedByDirectory,
   type DirectoryExclusionRules,
 } from "../domain/config.js";
+import { ignoredBy, type IgnoreScope } from "../domain/ignore-rules.js";
 import type { FileRecord, SourcePolicy } from "../domain/model.js";
-import { walkSourceTree, type SourceTreeStamp } from "./source-tree-stamp.js";
+import {
+  IGNORE_RULE_FILES,
+  ignoreScopeOf,
+  walkSourceTree,
+  type SourceTreeStamp,
+} from "./source-tree-stamp.js";
 import { decodeSourceText } from "./text-decoder.js";
 
 const execFileAsync = promisify(execFile);
 
 /** Files whose metadata is read at the same time. */
 const METADATA_CONCURRENCY = 32;
+/** Directories listed at the same time while the files nearest the root are looked for. */
+const LISTING_CONCURRENCY = 16;
+/** Directories listed before it is looked whether enough files were found. */
+const LISTING_BATCH = 64;
 
 interface Candidate {
   absolutePath: string;
@@ -43,6 +54,8 @@ interface ScanPolicy {
   include: ((relativePath: string) => boolean) | null;
   /** The file names that a walk without Git records in its tree stamp. */
   stamped: (name: string) => boolean;
+  /** Counts, by extension, the files that only their extension keeps out. */
+  unlisted: Map<string, number>;
 }
 
 function scanPolicy(
@@ -59,6 +72,7 @@ function scanPolicy(
     sourcesOnly,
     include,
     stamped,
+    unlisted: new Map(),
   };
 }
 
@@ -73,7 +87,11 @@ function extensionAllowed(relativePath: string, policy: ScanPolicy): boolean {
 /** Whether the scan wants this file at all; decided from the path alone. */
 function wanted(relativePath: string, policy: ScanPolicy): boolean {
   if (!policy.sourcesOnly) return true;
-  if (!extensionAllowed(relativePath, policy)) return false;
+  const extension = extname(relativePath).toLowerCase();
+  if (!policy.extensions.has(extension)) {
+    policy.unlisted.set(extension, (policy.unlisted.get(extension) ?? 0) + 1);
+    return false;
+  }
   return policy.include === null || policy.include(relativePath);
 }
 
@@ -234,6 +252,11 @@ export interface RepositoryScan {
    * when Git named the files, because no directory was read.
    */
   tree?: SourceTreeStamp | undefined;
+  /**
+   * How many files of each extension, in lower case, were left out because
+   * the source policy does not list it. Counted by name alone.
+   */
+  unlisted: ReadonlyMap<string, number>;
 }
 
 export interface RepositoryInventoryArtifact {
@@ -332,10 +355,8 @@ export async function scanRepositoryDetailed(
 ): Promise<RepositoryScan> {
   const absoluteRoot = resolve(root);
   // Paths the scan does not want are dropped before their metadata is read.
-  const discovered = await discoverCandidates(
-    absoluteRoot,
-    scanPolicy(policy, true, options.include ?? null, options.stampIndexable),
-  );
+  const prepared = scanPolicy(policy, true, options.include ?? null, options.stampIndexable);
+  const discovered = await discoverCandidates(absoluteRoot, prepared);
   const candidates = discovered.candidates.filter(
     (candidate) => candidate.size <= policy.maxFileBytes,
   );
@@ -377,6 +398,7 @@ export async function scanRepositoryDetailed(
     files,
     sources,
     tree: discovered.tree,
+    unlisted: prepared.unlisted,
   };
 }
 
@@ -386,4 +408,144 @@ export async function scanRepository(
   options: RepositoryScanOptions = {},
 ): Promise<FileRecord[]> {
   return (await scanRepositoryDetailed(root, policy, options)).files;
+}
+
+export interface RepositoryFileListOptions {
+  /** Keeps only the eligible paths this accepts. */
+  include: (path: string) => boolean;
+  /** Lists only what is at or below this repository-relative path. */
+  pathPrefix?: string | null | undefined;
+  /** The most paths to list. */
+  limit?: number | undefined;
+  /** False when Git is known not to name the files, so that it is not asked. */
+  git?: boolean | undefined;
+}
+
+export interface RepositoryFileList {
+  /** Repository-relative, those nearest the root first and otherwise by path. */
+  paths: string[];
+  /** False when more files exist than were listed, or a directory could not be read. */
+  complete: boolean;
+}
+
+/** Orders split paths by their depth and then name by name, as a walk level by level meets them. */
+function nearestFirst(left: readonly string[], right: readonly string[]): number {
+  if (left.length !== right.length) return left.length - right.length;
+  for (let index = 0; index < left.length; index += 1) {
+    const from = left[index] ?? "";
+    const to = right[index] ?? "";
+    if (from !== to) return from < to ? -1 : 1;
+  }
+  return 0;
+}
+
+interface ListedDirectory {
+  /** Repository-relative with forward slashes; empty for the root. */
+  relative: string;
+  scope: IgnoreScope | null;
+}
+
+interface DirectoryListing {
+  files: string[];
+  directories: ListedDirectory[];
+  readable: boolean;
+}
+
+/**
+ * The wanted files of one directory and the directories to list next, both in
+ * order of their names. It leaves out what a scan without Git leaves out.
+ */
+async function listDirectory(
+  root: string,
+  directory: ListedDirectory,
+  policy: ScanPolicy,
+  prefix: string | null,
+): Promise<DirectoryListing> {
+  const absolute = resolve(root, directory.relative);
+  let entries: Dirent[];
+  try {
+    entries = await readdir(absolute, { withFileTypes: true });
+  } catch (error) {
+    return { files: [], directories: [], readable: isMissing(error) };
+  }
+  const present = IGNORE_RULE_FILES.filter((name) =>
+    entries.some((entry) => entry.name === name && entry.isFile()));
+  const scope = present.length === 0
+    ? directory.scope
+    : await ignoreScopeOf(absolute, directory.relative, present, directory.scope);
+  const files: string[] = [];
+  const directories: ListedDirectory[] = [];
+  entries.sort((left, right) => (left.name < right.name ? -1 : 1));
+  for (const entry of entries) {
+    const path = directory.relative === "" ? entry.name : `${directory.relative}/${entry.name}`;
+    const below = prefix === null || path === prefix || path.startsWith(`${prefix}/`);
+    if (entry.isDirectory()) {
+      if (!below && !prefix.startsWith(`${path}/`)) continue;
+    } else if (!entry.isFile() || !below || !wanted(path, policy)) {
+      continue;
+    }
+    if (!directoryAllowed(path, policy)) continue;
+    if (scope !== null && ignoredBy(scope, path, entry.isDirectory())) continue;
+    if (entry.isDirectory()) directories.push({ relative: path, scope });
+    else files.push(path);
+  }
+  return { files, directories, readable: true };
+}
+
+/**
+ * Lists the eligible files of a repository without reading any of them, not
+ * even their metadata.
+ *
+ * With a limit, a tree that Git does not describe is walked level by level
+ * and only until more files than that were seen, so that the cost depends on
+ * the limit and not on the size of the tree.
+ */
+export async function listRepositoryFiles(
+  root: string,
+  source: SourcePolicy,
+  options: RepositoryFileListOptions,
+): Promise<RepositoryFileList> {
+  const absoluteRoot = resolve(root);
+  const policy = scanPolicy(
+    { ...source, excludeDirectories: [...source.excludeDirectories, ".git"] },
+    true,
+    options.include,
+  );
+  const prefix = options.pathPrefix ?? null;
+  const limit = options.limit ?? Number.POSITIVE_INFINITY;
+
+  const gitPaths = options.git === false ? null : await gitVisiblePaths(absoluteRoot);
+  if (gitPaths !== null) {
+    const paths = [...new Set(gitPaths.map(toPosixPath))]
+      .filter((path) =>
+        (prefix === null || path === prefix || path.startsWith(`${prefix}/`)) &&
+        wanted(path, policy) &&
+        directoryAllowed(path, policy))
+      .map((path) => path.split("/"))
+      .sort(nearestFirst)
+      .map((parts) => parts.join("/"));
+    return { paths: paths.slice(0, limit), complete: paths.length <= limit };
+  }
+
+  const paths: string[] = [];
+  let complete = true;
+  let level: ListedDirectory[] = [{ relative: "", scope: null }];
+  while (level.length > 0) {
+    const next: ListedDirectory[] = [];
+    for (let start = 0; start < level.length; start += LISTING_BATCH) {
+      const listings = await mapWithConcurrency(
+        level.slice(start, start + LISTING_BATCH),
+        LISTING_CONCURRENCY,
+        (directory) => listDirectory(absoluteRoot, directory, policy, prefix),
+      );
+      for (const listing of listings) {
+        for (const path of listing.files) paths.push(path);
+        for (const directory of listing.directories) next.push(directory);
+        if (!listing.readable) complete = false;
+      }
+      if (paths.length > limit) return { paths: paths.slice(0, limit), complete: false };
+    }
+    level = next;
+  }
+  return { paths, complete };
 }

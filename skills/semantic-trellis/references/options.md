@@ -8,6 +8,11 @@ The defaults were measured with agents. Change one only for a reason the
 result gives you, such as an `omittedSymbols` count that hides a caller you
 need.
 
+Every read brings the index up to date before it answers. `--no-refresh` keeps
+a read from that: it answers from the index as it is stored. Use it only when
+the user asks for it or something else refreshes the index, because files that
+changed since are not seen as they are now.
+
 ## trace
 
 ```text
@@ -29,7 +34,7 @@ calls does not bring in the helper's other callers. Trace the helper for them.
 ## grep
 
 ```text
-strellis grep "<text>" [repository] --agent [--regex] [--ignore-case] [--in <path>] [--kinds <kind,kind>] [--context-lines N] [--include-body]
+strellis grep "<text>" [repository] --agent [--regex] [--ignore-case] [--in <path>] [--kinds <kind,kind>] [--context-lines N] [--include-body] [--include-unindexed]
 ```
 
 The pattern is fixed text unless `--regex` is given. For alternatives, use
@@ -42,6 +47,11 @@ By default an agent search lists six hits per symbol, up to 6,000
 characters of hit text and ids, and 8,000 characters of requested source.
 Use `--max-hits-per-group`, `--max-hit-characters` and
 `--max-source-characters` to raise a limit when relevant matches were cut.
+
+A search reads the files of the index: source, `.md`, `.csv`, and `.proto`.
+`--include-unindexed` also reads the other text files of the project, such as
+JSON and YAML. Each of them costs a read, so add `--in <path>` in a large
+repository.
 
 ## ask
 
@@ -66,3 +76,36 @@ strellis search-symbols "<words>" [repository] --agent [--limit N] [--in <path>]
 ```
 
 Twenty hits by default.
+
+## query-config
+
+```text
+strellis query-config [repository] --agent [--table <name>] [--id <row id>] [--query "<words>"] [--limit N]
+```
+
+Finds rows of configuration tables: CSV files, workbook projections, and
+Erlang data modules. `--table` takes a part of a table name in any letter
+case, `--id` the exact id of a row, and `--query` words that a row must all
+hold. Without any of them the tables are listed, and no rows. Twenty rows by
+default.
+
+## bridges
+
+```text
+strellis bridges [repository] --agent [--kinds <kind,kind>] [--target <text>] [--limit N]
+```
+
+Lists references that cross a layer. The kinds are `hotfixes` for a C# method
+that Lua replaces, `sends_proto` and `handles_proto` for the two ends of a
+protocol, and `reads_config` for code that reads a table. `--target` takes a
+part of the name that is referred to. A hundred entries by default.
+
+## impact
+
+```text
+strellis impact --files <path>,<path> [repository] --agent [--max-callers N]
+```
+
+Takes the changed files as repository-relative paths, such as those that
+`git diff --name-only` prints, joined by commas. A deleted file can be named
+too. Forty callers are listed by default.

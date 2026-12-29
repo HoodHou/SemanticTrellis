@@ -26,9 +26,10 @@ projection rule last; see [Artifact projections](../artifact-projections.md).
 What an agent must read stands in the first 247 characters, because a host may
 show its model no more; see [Rules for the agent](#rules-for-the-agent).
 
-Structural tools support TypeScript, JavaScript, C#, Python, Python stubs, and
-Lua through the same fixed-repository index. Python and Lua dynamic calls are
-exposed as conservative `invoke` edges.
+Structural tools read TypeScript, JavaScript, C#, Python, Lua, and Erlang
+source, Protocol Buffers definitions, and CSV tables through the same
+fixed-repository index; see [What is indexed](#what-is-indexed). Dynamic calls
+of Python, Lua, and Erlang are exposed as conservative `invoke` edges.
 
 ## Tools
 
@@ -60,6 +61,9 @@ exposed as conservative `invoke` edges.
 | `semantic_trellis_trace` | Follow callers upward and callees downward from one symbol, with bounded source and miss suggestions; the line of each reference, the members a call goes through, the members of a class, and for a symbol without callers the lines that mention it and how its owner is used |
 | `semantic_trellis_symbol_search` | Rank symbols by natural-language terms, signatures, graph importance, and curated provenance |
 | `semantic_trellis_ask` | Return a ranked top-4 with query-aware eight-line cruxes; full bodies are opt-in |
+| `semantic_trellis_query_config` | Find rows of configuration tables by table, row id, or text, with the fields of each table, the tables it refers to, and the code that reads it |
+| `semantic_trellis_bridges` | List references that cross a layer: xLua hotfixes, protocols sent and handled, and tables read |
+| `semantic_trellis_impact` | Say how much review a change to some files needs, and why |
 | `semantic_trellis_validate_patch` | Validate a patch without writing |
 | `semantic_trellis_apply_patch` | Apply the exact validated patch to the canonical graph |
 
@@ -70,10 +74,12 @@ node dist/mcp/stdio.js /absolute/path/to/repository --mode query
 ```
 
 Query mode is for an agent that reads a repository and never curates it. The
-server then registers six tools: `semantic_trellis_ask`,
+server then registers nine tools: `semantic_trellis_ask`,
 `semantic_trellis_trace`, `semantic_trellis_grep`,
-`semantic_trellis_file_symbols`, `semantic_trellis_symbol_search`, and
-`semantic_trellis_graph`. None of them writes. They declare no output schema
+`semantic_trellis_file_symbols`, `semantic_trellis_symbol_search`,
+`semantic_trellis_graph`, `semantic_trellis_query_config`,
+`semantic_trellis_bridges`, and `semantic_trellis_impact`. None of them
+changes the graph or the source. They declare no output schema
 and return each result once, as the one-line JSON text that the full server
 sends next to its structured copy. Inputs, descriptions, and results are
 otherwise those of the full server.
@@ -86,10 +92,37 @@ curation need full mode. See
 
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
-| Tools | 28 | 6 |
-| Tool list, characters | 75,375 | 4,853 |
-| Of which names, descriptions, and input schemas | 17,814 | 4,167 |
+| Tools | 31 | 9 |
+| Tool list, characters | 89,003 | 6,489 |
+| Of which names, descriptions, and input schemas | 19,312 | 5,455 |
 | A result | text and structured content | text |
+
+## Servers that do not refresh
+
+```bash
+node dist/mcp/stdio.js /absolute/path/to/repository --mode query --no-refresh
+```
+
+A server repairs a stale index before each read. A host that keeps several
+servers over one repository, or that refreshes the index itself, can start
+them with `--no-refresh`, or with `SEMANTIC_TRELLIS_NO_REFRESH=1` in the
+environment. Reads then answer from the index as it is stored. They check no
+file, repair nothing, and start no watch; only a missing index is built, by
+the first read. `strellis structure` brings the index up to date. The reads
+of the CLI take the same option.
+
+What such a read makes of a repository that changed since the index was built:
+
+| Read | A file that changed |
+|---|---|
+| Trace, outline, ask, symbol search | Is answered for as it was. A read that has to return its source fails with "Structural index is stale for <path>." and works with `includeBody: false` |
+| Grep | Is searched as it is now and named in `staleFiles`. A word that is new in it can be missed |
+| Impact | Is named in `staleChangedFiles`, and the tier is at least `verify` |
+
+A file created since then is not known to any of them. An index of another
+schema version is refused with the advice to run `strellis structure`. See
+[ADR 0060](../adr/0060-curated-context-invariants-aliases-and-impact.md) and
+[ADR 0061](../adr/0061-an-answer-says-what-it-did-not-look-at.md).
 
 ## Tracing a call chain
 
@@ -456,6 +489,19 @@ than 1,024 words hold, reads every file as before. The result is the same
 either way, and `filesSearched` counts every indexed file under the prefix.
 See [ADR 0051](../adr/0051-a-search-reads-the-files-that-can-match.md).
 
+A search says what it did not look at. These fields are absent when there is
+nothing to say:
+
+| Field | Meaning |
+|---|---|
+| `unlistedFiles` | Only when nothing matched: the files that could be indexed and are not, because the project configuration does not list their type, counted by extension. The text may be in one of them; see [What is indexed](#what-is-indexed) |
+| `staleFiles` | Only without a refresh: the files that changed since the index was built. Their hits are current; the symbol a hit is put under is the one that was at that line |
+| `unindexedTruncated` | Only without a refresh, where a search also reads text files that no adapter reads, such as JSON and YAML: at most the 2,000 nearest to the root, or to `pathPrefix`, and 16 MiB of them. Set when some were left out; a narrower `pathPrefix` leaves out fewer |
+
+A search that refreshes reads indexed files alone. `strellis grep` reads every
+other text file too with `--include-unindexed`, which in a tree of 41,693 such
+files takes 1.5 seconds or more a search.
+
 ## The outline of a file
 
 `semantic_trellis_file_symbols` lists the symbols of one file, each with its
@@ -486,6 +532,155 @@ An outline that fits has none of these fields. The budget is not an input of
 the tool; `strellis symbols` takes it as `--max-symbol-characters`. A file
 name that several files have is refused with up to eight of their paths. See
 [ADR 0050](../adr/0050-an-outline-has-a-bound.md).
+
+## What is indexed
+
+| Files | What is read from them |
+|---|---|
+| `.ts` `.tsx` `.js` `.jsx` `.mjs` `.cjs` | TypeScript and JavaScript: declarations, calls, and imports, with `export … from`, `import("…")`, and `require("…")` among them |
+| `.cs` | C#: types, members, calls, and the types that members are declared with |
+| `.py` `.pyi` | Python modules, packages, and stubs |
+| `.lua` | Lua modules, classes, and calls, into a C# host as well |
+| `.erl` `.hrl` | Erlang modules, functions, records, types, macros, and OTP behaviours. Trace a function as `module:function/arity` |
+| `.proto` | Protocol Buffers messages, enums, services, their methods and fields, and imports |
+| `.csv` | Configuration tables with their fields and rows |
+| `.md` | Headings, tables, and links |
+| `.strellis.json` `.strellis.md` | Projections of files that cannot be read as text |
+
+A file is indexed when `source.extensions` in `.semantic-trellis/config.json`
+lists its extension. `strellis init` writes the list that its version knows,
+so a project set up by an older version does not index the types that were
+added later. `strellis structure` and `strellis status` name them:
+
+```text
+Not indexed: 3 file(s) whose type source.extensions does not list: .erl (2), .hrl (1).
+To index them: strellis init --add-extensions ".erl,.hrl" "/path/to/repository"
+```
+
+They are not added without that command, because the list also decides which
+files `semantic_trellis_sync` puts up for review and which files an AI
+bootstrap may disclose. A read that refreshes sees a change of the
+configuration and scans again. See
+[ADR 0057](../adr/0057-erlang-structural-contributions-and-cli-operands.md)
+and [ADR 0061](../adr/0061-an-answer-says-what-it-did-not-look-at.md).
+
+`source.excludeDirectories` leaves directories out. A name such as `build`
+matches a directory of that name anywhere; an entry with a slash, such as
+`tools/build`, is a path from the root of the repository and matches only
+there.
+
+## Configuration tables
+
+`semantic_trellis_query_config` finds rows in the tables that code reads: CSV
+files, `.strellis.json` projections of workbooks, and Erlang modules that hold
+a data table, such as `data_skill.erl`.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `table` | none | A part of a table name, in any letter case |
+| `rowId` | none | The exact id of a row |
+| `query` | none | Texts separated by spaces, in any letter case. A row must hold all of them, in a value, the name or description of a field, or the name of its table |
+| `limit` | 20 | Rows to list, up to 200 |
+
+| Field | Meaning |
+|---|---|
+| `tables` | Each table that `table` matches, or every table without it, up to 100: `tableName`, `path`, `rowCount`, `fields`, and `foreignKeys`, the tables its fields refer to |
+| `rows` | The rows that match everything asked for, each with its `rowId`, its `line`, and the `row` itself. Without any input none are listed |
+| `codeReaders` | With `table`: the code that reads a table of such a name, up to 50 places |
+
+A CSV table is called after its file. Its first row names the fields. A row
+of types and a row of descriptions may follow and are recognized. The id of a
+row is in the column named `id`, `key`, or `code`, else in the first one. A
+field refers to another table when its type says so, as in `ref:Buff`, or its
+name does, as in `buff_id` or `buffId`. The text has to be UTF-8, or UTF-16
+with a byte order mark. See
+[ADR 0059](../adr/0059-config-table-schema-and-row-index.md).
+
+## References that cross a layer
+
+Some links between the parts of a program are a name and not a call: a Lua
+script replaces a C# method, a client sends a protocol that a server handles,
+code reads a table by its name. The index records them as references of a
+kind of their own, and `semantic_trellis_bridges` lists them.
+
+| Kind | Recorded for |
+|---|---|
+| `hotfixes` | Lua: `xlua.hotfix(CS.Game.Unit, "Hit", …)` and its form with a table of functions |
+| `sends_proto` | Lua and Erlang: a call of a function that sends, with the protocol it names |
+| `handles_proto` | Lua: a call that registers a handler. Erlang: a function whose head matches a record such as `cs_login`, `s2c_login`, or `m_101_tos`, or a handler function whose head matches a protocol number |
+| `reads_config` | Lua: `GetConfig("Skill")`, `Config.Skill.get(…)`, `data_skill.get(…)`, and the like. Erlang: a call into a module named like `data_skill`, `cfg_skill`, or `skill_config` |
+
+| Input | Default | Meaning |
+|---|---|---|
+| `kinds` | the four above | Kinds of reference to list |
+| `target` | none | A part of the name that is referred to |
+| `limit` | 100 | Entries to list, up to 500 |
+
+An entry has its `kind`, the `path` and `line` of the reference, the symbol it
+is in, and what it refers to: `targetName`, and `targetQualifier` with the
+layer in front, such as `proto::CS_CAST_SKILL`. The names of both ends of a
+protocol can be compared even when the client and the server are different
+repositories.
+
+Which functions send, handle, and read is recognized by name. A project that
+calls them otherwise says so in `.semantic-trellis/config.json`; its names are
+added to the known ones:
+
+```json
+"structural": {
+  "luaHostAliases": { "NetMgr": "Game.NetManager" },
+  "protoSenders": ["Net.Push"],
+  "protoHandlers": ["Net.Listen"],
+  "configReaders": ["Sheets.Load"]
+}
+```
+
+`luaHostAliases` names the global Lua variables that stand for a C# type, as
+after `NetMgr = CS.Game.NetManager` in a start-up file, so that a call on one
+resolves to the C# member. See
+[ADR 0058](../adr/0058-xlua-hotfix-host-aliases-and-bridge-anchors.md).
+
+## The impact of a change
+
+`semantic_trellis_impact` takes the repository-relative paths of the changed
+files, up to 500, and says how much review the change needs. The answer is
+computed from the index and the curated graph; no model is asked.
+
+| `reviewTier` | Given when |
+|---|---|
+| `must-review` | Five or more references from other files lead to what changed; a changed file is gone and something still refers to it; the change touches an xLua hotfix, a protocol, a table that code reads, a locked curated node, or an invariant |
+| `verify` | Up to four references from other files lead to it; other files only hold its name; it touches another table, a curated node, or the files of a skill; more than two files changed; or something could not be examined |
+| `fast` | None of that, and every changed file was examined as it is on disk |
+
+`reasons` says why, the gravest first. What could not be examined is a reason
+of its own: a file that is not in the index, that is newer than the index,
+that the parser could not read in full, or that is not on disk.
+
+| Field | Meaning |
+|---|---|
+| `changedFiles`, `indexedChangedFiles` | The files asked about, and those that the index holds |
+| `missingChangedFiles` | Those that are not on disk: deleted, renamed, or mistyped |
+| `staleChangedFiles` | Those that are newer than the index, only without a refresh |
+| `totalUpstreamCallers`, `upstreamCallers` | References from other files, up to `maxCallers` of them, 40 unless given |
+| `hotfixRisks`, `protocolTouches`, `configTouches` | The hotfixes, protocols, and tables involved, each with its place |
+| `curatedContext` | The curated nodes that own the files, their invariants, and their skills |
+
+A use is found by a resolved reference or, where there is none, by the name
+it is written with. This is what still finds the callers of a file or a
+function that the change deleted: the entry then has the name as
+`toName`, and `toSymbolId` is the file. The name has to say so. After a
+refresh, `impact` does not notice that a changed file lost a global Lua
+function, a C# extension method, or a C# type that is not called after its
+file. See [ADR 0061](../adr/0061-an-answer-says-what-it-did-not-look-at.md).
+
+## Curated knowledge in a read
+
+A trace, an outline, and an ask carry `curated` when nodes of the curated
+graph own the files they show: `nodes` with their `id`, `name`, `kind`, and
+`locked`, `invariants` with a summary each, and the `skills` that govern those
+files. A repository without a curated graph gets no such field. How a node is
+given its skills, and other names it is known by, is described in
+[Curation patches](../curation-patches.md).
 
 ## Codex project configuration
 

@@ -25,6 +25,11 @@ export class LanguageRegistry {
     }
   }
 
+  /** Every extension that some adapter reads, in lower case. */
+  extensions(): string[] {
+    return [...this.byExtension.keys()].sort();
+  }
+
   adapterFor(path: string): LanguageAdapter | null {
     const adapter = this.byExtension.get(extname(path).toLowerCase()) ?? null;
     if (adapter === null) return null;
