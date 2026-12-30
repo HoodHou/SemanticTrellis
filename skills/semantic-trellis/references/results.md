@@ -78,7 +78,10 @@ reads a field, and that is most of it.
 | `omittedMentions` | How many of `totalMentions` are not listed |
 
 The files known to use a class are `totalFiles` and `totalMentions` together.
-With both at 0 no other indexed file names the class in its code.
+With both at 0 no other indexed file names the class in its code. A file that
+only reads a field or a property of an object it got elsewhere, as in
+`session.Clock.IsPaused`, and does not name the class is in neither. Search for
+the member that hands the object out, here `Clock`, when that matters.
 
 Mentions are text, not references: a line that names the symbol may mean
 another symbol of the same name. A method that nothing is seen to call may

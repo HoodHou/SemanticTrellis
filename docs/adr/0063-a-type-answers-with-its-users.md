@@ -148,10 +148,31 @@ What an agent is sent, for 300 types with the most users and 300 random ones:
   field was removed and no value changed, except that `staleFiles` also names
   a changed file that the list of users would have quoted.
 
+Codex CLI 0.178 answered two questions about that project, in three sessions
+with each version. All twelve answers named every file. Means of three:
+
+| | 0.20.0 | 0.21.0 |
+| --- | --- | --- |
+| Which code reads a table that is a class, commands | 17.0 | 11.3 |
+| The same, tokens | 382,590 | 310,490 |
+| Which files use a class, commands | 14.0 | 13.7 |
+| The same, tokens | 231,446 | 273,222 |
+
+- For the table, each session with 0.20.0 first asked `bridges` or
+  `query-config` and got an empty list. With 0.21.0 each traced the class
+  first, as the skill now says, so none of them met the new answer of
+  `bridges`.
+- Objects of the other class are handed out by a property. Every session
+  searched the text for that property, with the list of users and without it.
+  The list saved no request there. Three sessions are too few to tell what it
+  costs.
+
 Still not covered:
 
 - Code that is handed an object of a type and does not name the type, `out var
-  item`, counts only where the index resolves what it does with the object.
+  item`, counts only where the index resolves what it does with the object. It
+  resolves calls. A file that only reads a field or a property of the object,
+  `session.Clock.IsPaused`, is in neither list.
 - A call of a member that a base class declares counts for the base class.
 - Files that only name a type are not counted when another type has the same
   name, and the answer does not say how many there may be.

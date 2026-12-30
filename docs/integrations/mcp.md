@@ -296,7 +296,9 @@ A trace still answers where there is no edge to follow:
   Up to 20 files are listed, or the first 8 of more, and up to 12 or the first
   6 of those that only name the class. A `limit` other than the default lists
   as many files as it says. At most eight classes are answered for, and
-  `omittedUsers` counts the others. See
+  `omittedUsers` counts the others. A file that only reads a field or a
+  property of an object it got elsewhere, as in `session.Clock.IsPaused`, and
+  does not name the class is in neither list. See
   [ADR 0063](../adr/0063-a-type-answers-with-its-users.md).
 - A focus without a resolved caller lists its `mentions`: the lines of text
   that name it outside its own declarations, grouped by the symbol they are
