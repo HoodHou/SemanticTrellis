@@ -217,7 +217,7 @@ describe("impact of a change to what other files name", () => {
     expect(result.reviewTier).toBe("must-review");
     expect(result.reasons).toEqual([
       "High fan-in: 6 external callers depend on changed symbols. 6 of them name what the index holds " +
-        `no single declaration for; check that the change did not remove it: ${name}.`,
+        `no declaration for; check that the change did not remove it: ${name}.`,
     ]);
     expect(result.upstreamCallers.map((caller) => [caller.fromPath, caller.toSymbolId, caller.toName]))
       .toEqual(Object.keys(users).map((user) => [user, `${path}#file`, name]));
@@ -264,6 +264,100 @@ describe("impact of a change to what other files name", () => {
     }
   });
 
+  it("lists the files that name a changed type beside those that call it", async () => {
+    const root = await project({
+      "cs/Slot.cs": "namespace N {\n  public struct Slot { public static int Size() { return 1; } }\n  public class SlotNoteAttribute : System.Attribute { }\n}\n",
+      "cs/Caller.cs": "namespace N { public class Caller { public int Run() { return Slot.Size(); } } }\n",
+      "cs/Holder.cs": "namespace N {\n  // A Slot is held here.\n  public class Holder { private Slot[] slots; /* Slot */ }\n}\n",
+      "cs/Marked.cs": "namespace N {\n  [SlotNote]\n  public class Marked { }\n}\n",
+      "cs/Speaker.cs": "namespace N {\n  /// <summary>Like a Slot, but not one.</summary>\n  public class Speaker { }\n}\n",
+      "lua/names.lua": "return { \"Slot\" }\n",
+      "docs/slot.md": "# Slot\n",
+    });
+    const result = await analyzeProjectImpact(root, { files: ["cs/Slot.cs"] });
+    expect(result.upstreamCallers.map((caller) => caller.fromPath)).toEqual(["cs/Caller.cs"]);
+    expect(result.totalMentions).toBe(3);
+    expect(result.mentions).toEqual([
+      { path: "cs/Holder.cs", line: 3, name: "Slot", text: "public class Holder { private Slot[] slots; }" },
+      { path: "cs/Marked.cs", line: 2, name: "SlotNote", text: "[SlotNote]" },
+      { path: "lua/names.lua", line: 1, name: "Slot", text: "return { \"Slot\" }" },
+    ]);
+    expect(result.reviewTier).toBe("verify");
+    expect(result.reasons).toEqual([
+      "1 external caller(s) depend on changed symbols.",
+      "3 other file(s) name what the change declares, where the index holds no reference: " +
+        "cs/Holder.cs, cs/Marked.cs, lua/names.lua.",
+    ]);
+
+    const first = await analyzeProjectImpact(root, { files: ["cs/Slot.cs"], maxCallers: 1 });
+    expect([first.mentions.length, first.totalMentions]).toEqual([1, 3]);
+    // A file of the same change is reviewed anyway.
+    const both = await analyzeProjectImpact(root, { files: ["cs/Slot.cs", "cs/Holder.cs"] });
+    expect(both.mentions.map((mention) => mention.path)).toEqual(["cs/Marked.cs", "lua/names.lua"]);
+
+    const lines: string[] = [];
+    const io = { out: (line: string) => lines.push(line), error: (line: string) => lines.push(line) };
+    expect(await runCli(["impact", "--files", "cs/Slot.cs", root], io)).toBe(0);
+    expect(lines).toContain("  [names:SlotNote] cs/Marked.cs:L2: [SlotNote]");
+  });
+
+  it("gives no all-clear when more files hold a name than it reads", async () => {
+    const root = await project({
+      "cs/Lamp.cs": "namespace N { public class Lamp { } }\n",
+      ...Object.fromEntries(Array.from({ length: 201 }, (_, part) => [
+        `cs/parts/Part${part}.cs`,
+        `// Works without a Lamp.\nnamespace N { public class Part${part} { } }\n`,
+      ])),
+    });
+    const result = await analyzeProjectImpact(root, { files: ["cs/Lamp.cs"] });
+    expect(result.totalMentions).toBe(0);
+    expect(result.reviewTier).toBe("verify");
+    expect(result.reasons).toEqual([
+      "The names of 1 changed file(s) are in the text of more files than were read, " +
+        "and none of those read holds them in its code: cs/Lamp.cs.",
+    ]);
+
+    await write(root, { "cs/parts/Part0.cs": "namespace N { public class Part0 { Lamp lamp; } }\n" });
+    expect((await analyzeProjectImpact(root, { files: ["cs/Lamp.cs"] })).reasons).toEqual([
+      "1 changed file(s) have no recorded caller, but other files hold their names: cs/parts/Part0.cs and possibly more.",
+    ]);
+  });
+
+  it("reads what a file that changed since the index was built holds now", async () => {
+    const root = await project({
+      "cs/Slot.cs": "namespace N { public enum Slot { One } }\n",
+      "cs/Kept.cs": "namespace N { public class Kept { Slot slot; } }\n",
+      "cs/Freed.cs": "namespace N { public class Freed { Slot slot; } }\n",
+      "cs/Gone.cs": "namespace N { public class Gone { Slot slot; } }\n",
+    });
+    await write(root, {
+      "cs/Kept.cs": "namespace N {\n  public class Kept { Slot other; }\n}\n",
+      "cs/Freed.cs": "namespace N { public class Freed { } }\n",
+    });
+    await rm(join(root, "cs/Gone.cs"));
+    const result = await analyzeProjectImpact(root, { files: ["cs/Slot.cs"], repairStale: false });
+    expect(result.mentions.map((mention) => [mention.path, mention.line])).toEqual([["cs/Kept.cs", 2]]);
+  });
+
+  it("does not say that a function may be gone while something still declares it", async () => {
+    const root = await project({
+      "cs/Host.cs": "namespace N { public class Host { public static int Cap(int kind) { return 1; } public static int Cap(string kind) { return 2; } } }\n",
+      "cs/User.cs": "namespace N { public class User { public int Run(int kind) { return Host.Cap(kind); } } }\n",
+      "lua/BasePage.lua": "BasePage = class(\"BasePage\")\nfunction BasePage:Open() end\n",
+      "lua/BagPage.lua": "BagPage = class(\"BagPage\", BasePage)\nfunction BagPage:Close() end\n",
+      "lua/main.lua": "local function run()\n  local page = BagPage.New()\n  BagPage:Close(1, 2)\n  mod.BagPage:Open()\nend\n",
+    });
+    const host = await analyzeProjectImpact(root, { files: ["cs/Host.cs"] });
+    expect(host.reasons).toEqual(["1 external caller(s) depend on changed symbols."]);
+    const page = await analyzeProjectImpact(root, { files: ["lua/BagPage.lua"] });
+    expect(page.upstreamCallers.map((caller) => caller.toName).sort())
+      .toEqual(["BagPage.Close", "BagPage.New", "mod.BagPage.Open"]);
+    expect(page.reasons).toEqual([
+      "3 external caller(s) depend on changed symbols. 1 of them name what the index holds no declaration for; " +
+        "check that the change did not remove it: BagPage.Close.",
+    ]);
+  });
+
   it("counts a file that loads a script module in another way than an import", async () => {
     const root = await project({
       "src/part.ts": "export const part = 1;\n",
@@ -282,6 +376,230 @@ describe("impact of a change to what other files name", () => {
     ]);
     const widget = await analyzeProjectImpact(root, { files: ["src/widget/index.js"] });
     expect(widget.upstreamCallers.map((caller) => caller.fromPath)).toEqual(["src/page.js"]);
+  });
+});
+
+describe("impact of a change to one part of a C# type", () => {
+  const files = {
+    "src/Orchard.cs": [
+      "namespace Game {",
+      "  public static partial class Orchard {",
+      "    public static int Size() { return 1; }",
+      "  }",
+      "}",
+    ].join("\n"),
+    "src/Orchard.Tree.cs": [
+      "namespace Game {",
+      "  public static partial class Orchard {",
+      "    public static Tree First;",
+      "    public static bool TryGet(int id) { return true; }",
+      "    public static bool TryGet(long id) { return true; }",
+      "    public class Tree {",
+      "      public int Height;",
+      "      public static int Count(int age) { return 1; }",
+      "      public static int Count(long age) { return 1; }",
+      "    }",
+      "  }",
+      "}",
+    ].join("\n"),
+    "src/Orchard.Care.cs": [
+      "namespace Game {",
+      "  public static partial class Orchard {",
+      "    static void Water() { First = null; }",
+      "  }",
+      "}",
+    ].join("\n"),
+    // Each of the two calls has two declarations that take it, so neither leads anywhere.
+    "src/Picker.cs": [
+      "using Field = Game.Orchard;",
+      "class Picker {",
+      "  bool Pick() { return Field.TryGet(1); }",
+      "  int All() { return Field.Tree.Count(1); }",
+      "}",
+    ].join("\n"),
+    "src/Reader.cs": "class Reader {\n  int Tall(Game.Orchard.Tree tree) { return tree.Height; }\n}\n",
+    "src/Sizer.cs": "using Field = Game.Orchard;\nclass Sizer {\n  int Size() { return Field.Size(); }\n}\n",
+    "src/market/Orchard.cs": [
+      "namespace Market {",
+      "  public static class Orchard {",
+      "    public static bool TryGet(int id) { return true; }",
+      "    public static bool TryGet(long id) { return true; }",
+      "  }",
+      "}",
+    ].join("\n"),
+    "src/Buyer.cs": "class Buyer {\n  bool Buy() { return Market.Orchard.TryGet(1); }\n}\n",
+  };
+  const calls = [
+    ["src/Picker.cs", 3, "Game.Orchard.TryGet"],
+    ["src/Picker.cs", 4, "Game.Orchard.Tree.Count"],
+  ];
+  const callersOf = (report: { upstreamCallers: Array<{ fromPath: string; line: number; toName: string }> }) =>
+    report.upstreamCallers.map((caller) => [caller.fromPath, caller.line, caller.toName]);
+  // The index from before the change, as `--no-refresh` reads it, and the one of now.
+  const asItWas = { repairStale: false };
+  const asItIs = { refresh: true };
+
+  it("lists what uses that part, and not all that names the type", async () => {
+    const root = await project(files);
+    const part = await analyzeProjectImpact(root, { files: ["src/Orchard.Tree.cs"] });
+    expect(callersOf(part)).toEqual(calls);
+    // The other part names a member without the type, as code inside of a type does.
+    expect(part.mentions.filter((mention) => mention.path !== "src/Buyer.cs")).toEqual([
+      { path: "src/Orchard.Care.cs", line: 3, name: "First", text: "static void Water() { First = null; }" },
+      { path: "src/Reader.cs", line: 2, name: "Tree", text: "int Tall(Game.Orchard.Tree tree) { return tree.Height; }" },
+    ]);
+
+    // What names the type and no part of it means the file that is called after the type.
+    const main = await analyzeProjectImpact(root, { files: ["src/Orchard.cs"] });
+    expect(callersOf(main)).toEqual([["src/Sizer.cs", 3, "Game.Orchard.Size"]]);
+    expect(main.mentions.map((mention) => mention.path))
+      .toEqual(expect.arrayContaining(["src/Orchard.Care.cs", "src/Orchard.Tree.cs", "src/Picker.cs", "src/Reader.cs"]));
+  });
+
+  it("finds the users of a part that is gone, while the rest of the type is still there", async () => {
+    const root = await project(files);
+    await rm(join(root, "src/Orchard.Tree.cs"));
+    for (const options of [asItWas, asItIs]) {
+      const report = await analyzeProjectImpact(root, { files: ["src/Orchard.Tree.cs"], ...options });
+      expect(callersOf(report)).toEqual(calls);
+      // Nobody declares `Tree` any more. `Size` is still there.
+      expect(report.mentions).toEqual([
+        { path: "src/Reader.cs", line: 2, name: "Tree", text: "int Tall(Game.Orchard.Tree tree) { return tree.Height; }" },
+      ]);
+      expect(report.reasons).toEqual([
+        "src/Orchard.Tree.cs is not on disk any more, but 2 reference(s) in 1 other file(s) still refer to it.",
+        "1 other file(s) name what the change declares, where the index holds no reference: src/Reader.cs.",
+        "2 other file(s) still declare Orchard, a part of which is gone, and can use that without naming the type: " +
+          "src/Orchard.Care.cs, src/Orchard.cs. 3 more file(s) name the type and no member that is gone.",
+      ]);
+    }
+  });
+
+  it("takes no alias of the type for a use of a part that is gone", async () => {
+    // In the index the aliases lead to this file, the first that declares the type.
+    const root = await project(files);
+    await rm(join(root, "src/Orchard.Care.cs"));
+    for (const options of [asItWas, asItIs]) {
+      const report = await analyzeProjectImpact(root, { files: ["src/Orchard.Care.cs"], ...options });
+      expect([callersOf(report), report.mentions, report.reviewTier]).toEqual([[], [], "verify"]);
+    }
+
+    // With the whole type gone, the alias itself is broken, also where nothing uses it.
+    const alone = await project({
+      "src/Kiln.cs": "namespace Game {\n  public static class Kiln {\n    public static void Fire() {}\n  }\n}\n",
+      "src/Potter.cs": "using Oven = Game.Kiln;\nclass Potter {\n  void Work() { Oven.Fire(); }\n}\n",
+      "src/Idler.cs": "using Oven = Game.Kiln;\nclass Idler {\n  void Work() {}\n}\n",
+    });
+    await rm(join(alone, "src/Kiln.cs"));
+    for (const options of [asItWas, asItIs]) {
+      const report = await analyzeProjectImpact(alone, { files: ["src/Kiln.cs"], ...options });
+      const named = [
+        ...report.upstreamCallers.map((caller) => caller.fromPath),
+        ...report.mentions.map((mention) => mention.path),
+      ];
+      expect([...new Set(named)].sort()).toEqual(["src/Idler.cs", "src/Potter.cs"]);
+      expect(callersOf(report)).toContainEqual(["src/Potter.cs", 3, "Game.Kiln.Fire"]);
+      expect(report.reviewTier).toBe("must-review");
+    }
+  });
+
+  it("gives no all-clear when the type is named and nothing of the part is", async () => {
+    const root = await project({
+      "src/Lantern.cs": "public static partial class Lantern {\n  public static int Oil;\n}\n",
+      "src/Lantern.Glow.cs": "public static partial class Lantern {\n  public static int Dim;\n}\n",
+      "src/Night.cs": "class Night {\n  int Light() { return Lantern.Bright; }\n}\n",
+    });
+    const report = await analyzeProjectImpact(root, { files: ["src/Lantern.Glow.cs"] });
+    expect(report.mentions).toEqual([]);
+    expect(report.reviewTier).toBe("verify");
+    expect(report.reasons).toEqual([
+      "Other files name the type that 1 changed file(s) declare a part of, and nothing that is in the part now; " +
+        "check that the change did not remove what they use: src/Lantern.Glow.cs.",
+    ]);
+  });
+
+  it("does not take the name of a file for that of a type which another file declares", async () => {
+    const lever = "public static class Lever {\n  public static void Pull(int by) {}\n  public static void Pull(long by) {}\n}\n";
+    const root = await project({
+      "src/Lever.cs": "public enum LeverKind { Short, Long }\n",
+      "src/engine/Handle.cs": lever,
+      // Code in C# cannot mean what Lua declares.
+      "lua/Lever.lua": "Lever = class(\"Lever\")\nfunction Lever.Pull(by) end\n",
+      "src/Door.cs": "class Door {\n  void Open() { Lever.Pull(1); }\n  void Look() { Lever.Grip.Check(); }\n}\n",
+    });
+    const named = await analyzeProjectImpact(root, { files: ["src/Lever.cs"] });
+    expect(named.reviewTier).toBe("fast");
+    expect(named.totalUpstreamCallers + named.totalMentions).toBe(0);
+
+    // Once nothing declares the type, the file may be the one that did.
+    await rm(join(root, "src/engine/Handle.cs"));
+    const undeclared = await analyzeProjectImpact(root, { files: ["src/Lever.cs"], refresh: true });
+    expect(callersOf(undeclared)).toEqual([["src/Door.cs", 2, "Lever.Pull"], ["src/Door.cs", 3, "Lever.Grip.Check"]]);
+    expect(undeclared.reasons[0]).toContain("2 of them name what the index holds no declaration for");
+  });
+});
+
+describe("impact of a change to a configuration table", () => {
+  const readers = {
+    "lua/shop.lua": "local function price(id)\n  return Config.ShopItem.prices[id]\nend\nlocal function boxes()\n  return Config.ShopItem.boxes\nend\n",
+    "lua/bag.lua": "local function first()\n  return Config.ShopItem.prices[1]\nend\n",
+    "lua/other.lua": "local function other()\n  return Config.Goods.list\nend\n",
+  };
+  const made = "Config = Config or {}\nConfig.ShopItem = Config.ShopItem or {}\nlocal ShopItem = Config.ShopItem\nShopItem.prices = {}\n";
+  const read = [
+    ["lua/bag.lua", 2, "reads_config", "Config.ShopItem.prices"],
+    ["lua/shop.lua", 2, "reads_config", "Config.ShopItem.prices"],
+    ["lua/shop.lua", 5, "reads_config", "Config.ShopItem.boxes"],
+  ];
+  const callersIn = (report: Awaited<ReturnType<typeof analyzeProjectImpact>>): unknown[] =>
+    report.upstreamCallers.map((caller) => [caller.fromPath, caller.line, caller.kind, caller.toName]);
+
+  it("lists the code that reads the table, however the two spell its name", async () => {
+    const root = await project({
+      "data/shop_item.prices.csv": "id,coin\n1,5\n",
+      "data/shop_item.boxes.csv": "id,size\n1,5\n",
+      ...readers,
+    });
+    const one = await analyzeProjectImpact(root, { files: ["data/shop_item.prices.csv"] });
+    expect(callersIn(one)).toEqual(read);
+    expect(one.reviewTier).toBe("must-review");
+    expect(one.reasons).toEqual(["Modifies configuration table(s) actively read by code: shop_item.prices."]);
+    // Both sheets are read by the name of their workbook, and each read is listed once.
+    const both = await analyzeProjectImpact(root, { files: ["data/shop_item.prices.csv", "data/shop_item.boxes.csv"] });
+    expect(callersIn(both)).toEqual(read);
+    expect(both.configTouches.map((touch) => [touch.tableName, touch.codeReaderCount]))
+      .toEqual([["shop_item.prices", 3], ["shop_item.boxes", 3]]);
+    // The files of the change are left out of the callers.
+    const withReader = await analyzeProjectImpact(root, { files: ["data/shop_item.prices.csv", "lua/shop.lua"] });
+    expect(callersIn(withReader)).toEqual(read.slice(0, 1));
+  });
+
+  it("takes a Lua file that makes the table for the table", async () => {
+    const root = await project({ "lua/data/shop_item.lua": made, "lua/data/unread.lua": made.replaceAll("ShopItem", "Unread"), ...readers });
+    const result = await analyzeProjectImpact(root, { files: ["lua/data/shop_item.lua"] });
+    expect(result.configTouches).toEqual([
+      { kind: "config_table_modified", path: "lua/data/shop_item.lua", tableName: "ShopItem", codeReaderCount: 3 },
+    ]);
+    expect(callersIn(result)).toEqual(read);
+    expect(result.reviewTier).toBe("must-review");
+    // A name that is put together at run time reads a table without a trace.
+    const unread = await analyzeProjectImpact(root, { files: ["lua/data/unread.lua"] });
+    expect([unread.reviewTier, unread.reasons]).toEqual(["verify", ["Touches configuration table(s): Unread."]]);
+  });
+
+  it("finds the readers of a table whose Lua file is gone", async () => {
+    const root = await project({ "lua/data/shop_item.lua": made, "lua/view/goods.lua": "local M = {}\nreturn M\n", "lua/data/goods.lua": made.replaceAll("ShopItem", "Goods"), ...readers });
+    await rm(join(root, "lua/data/shop_item.lua"));
+    await rm(join(root, "lua/view/goods.lua"));
+    for (const repairStale of [false, true]) {
+      const result = await analyzeProjectImpact(root, { files: ["lua/data/shop_item.lua"], repairStale });
+      expect(result.reasons).toContain("lua/data/shop_item.lua is not on disk any more, but 3 reference(s) in 2 other file(s) still refer to it.");
+      expect(callersIn(result)).toEqual(read);
+      expect(result.reviewTier).toBe("must-review");
+    }
+    // The other file of that name made no table: `Config.Goods` is still there.
+    const view = await analyzeProjectImpact(root, { files: ["lua/view/goods.lua"] });
+    expect(view.totalUpstreamCallers).toBe(0);
   });
 });
 

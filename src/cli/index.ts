@@ -19,6 +19,7 @@ import {
   getAgentBootstrapStatus,
   getFileSymbols,
   buildReviewContext,
+  changedFilesOf,
   grepStructure,
   initializeProject,
   previewAgentBootstrap,
@@ -29,6 +30,7 @@ import {
   startAgentBootstrap,
   syncProject,
   traceProjectStructure,
+  type TraceMentions,
 } from "../application/index.js";
 import type { AuditIssue } from "../domain/model.js";
 import {
@@ -41,7 +43,7 @@ import { VERSION } from "../version.js";
 const HELP = `SemanticTrellis ${VERSION}
 
 Usage:
-  strellis init [repository] [--add-extensions <.ext,.ext>]
+  strellis init [repository] [--add-extensions "<.ext>,<.ext>"]
   strellis bootstrap [repository] [--allow-source-disclosure] [--max-chunk-characters N]
   strellis bootstrap-preview [repository]
   strellis bootstrap-status [repository]
@@ -51,15 +53,15 @@ Usage:
   strellis audit [repository]
   strellis status [repository]
   strellis structure [repository] [--json]
-  strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds <kind,kind>] [--in <path>] [--context-lines N] [--include-body] [--max-hit-characters N] [--no-refresh] [--include-unindexed] [--json | --agent]
+  strellis grep <pattern> [repository] [--regex] [--ignore-case] [--kinds "<kind>,<kind>"] [--in <path>] [--context-lines N] [--include-body] [--max-hit-characters N] [--no-refresh] [--include-unindexed] [--json | --agent]
   strellis symbols <file> [repository] [--offset N] [--max-symbol-characters N] [--include-body] [--no-refresh] [--json | --agent]
   strellis trace <symbol or text> [repository] [--direction incoming|outgoing|both] [--depth N] [--follow] [--include-body] [--no-refresh] [--json]
   strellis trace <symbol> [repository] --agent [--also <symbol>]... [--direction incoming|outgoing|both] [--depth N] [--limit N] [--no-body] [--no-refresh]
   strellis search-symbols <query> [repository] [--limit N] [--in <path>] [--no-refresh] [--json | --agent]
   strellis ask <query> [repository] [--limit N] [--in <path>] [--full] [--no-body] [--no-refresh] [--json | --agent]
   strellis query-config [repository] [--table <name>] [--id <rowId>] [--query <text>] [--limit N] [--no-refresh] [--json | --agent]
-  strellis bridges [repository] [--kinds <kind,kind>] [--target <text>] [--limit N] [--no-refresh] [--json | --agent]
-  strellis impact --files <path,path> [repository] [--max-callers N] [--no-refresh] [--json | --agent]
+  strellis bridges [repository] [--kinds "<kind>,<kind>"] [--target <text>] [--limit N] [--offset N] [--no-refresh] [--json | --agent]
+  strellis impact --files "<path>,<path>" [repository] [--max-callers N] [--no-refresh] [--json | --agent]
   strellis mcp [repository] [--mode query] [--no-refresh]
   strellis version
   strellis help
@@ -142,6 +144,11 @@ function staleNotice(did: string, staleFiles: readonly string[] | undefined): st
     `${staleFiles.slice(0, STALE_FILES_NAMED).join(", ")}${more > 0 ? ` and ${more} more` : ""}.`;
 }
 
+/** How many there are, and how many of them the lines below leave out. */
+function counted(listed: number, omitted: number): string {
+  return `${listed + omitted}${omitted > 0 ? ` (${omitted} not listed)` : ""}`;
+}
+
 function formatIssue(issue: AuditIssue): string {
   return `${issue.severity.toUpperCase()} ${issue.code} [${issue.subject}] ${issue.message}`;
 }
@@ -203,11 +210,17 @@ function optionalInteger(parsed: ParsedArguments, option: string): number | unde
   return value === undefined ? undefined : positiveInteger(value, 0, option);
 }
 
+/**
+ * The words of a list. PowerShell takes an unquoted `a,b` for two values, and
+ * the launcher that npm writes for it hands them on as `a b`.
+ */
+function listOf(value: string): string[] {
+  return value.trim().split(/[\s,]+/);
+}
+
 function kindsOf(parsed: ParsedArguments): string[] | undefined {
   const value = parsed.options.get("--kinds");
-  return value === undefined
-    ? undefined
-    : value.split(",").map((kind) => kind.trim()).filter(Boolean);
+  return value === undefined ? undefined : listOf(value).filter(Boolean);
 }
 
 export async function runCli(args: string[], io: CliIo = consoleIo): Promise<number> {
@@ -227,8 +240,9 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         return 0;
       case "init": {
         const parsed = parseArguments(rest, new Set(["--add-extensions"]));
+        const extensions = parsed.options.get("--add-extensions");
         const result = await initializeProject(rootFrom(parsed.positionals[0]), {
-          addExtensions: parsed.options.get("--add-extensions")?.split(","),
+          addExtensions: extensions === undefined ? undefined : listOf(extensions),
         });
         io.out(`Initialized ${result.projectId} at ${result.root}`);
         const added = result.addedExtensions.length > 0
@@ -412,9 +426,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           ...(parsed.options.has("--in")
             ? { pathPrefix: parsed.options.get("--in") as string }
             : {}),
-          ...(parsed.options.has("--kinds")
-            ? { symbolKinds: (parsed.options.get("--kinds") as string).split(",").map((kind) => kind.trim()).filter(Boolean) }
-            : {}),
+          ...(parsed.options.has("--kinds") ? { symbolKinds: kindsOf(parsed) as string[] } : {}),
           limit: positiveInteger(parsed.options.get("--limit"), 2_000, "--limit"),
           refresh: parsed.flags.has("--refresh"),
           repairStale: !noRefresh,
@@ -643,11 +655,10 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
               );
             }
           }
-          if (result.mentions !== null) {
-            const { mentions } = result;
+          const printMentions = (why: string, mentions: TraceMentions): void => {
             const listed = mentions.groups.reduce((total, group) => total + group.hits.length, 0);
             io.out(
-              `No resolved reference leads to it. Lines that match ${mentions.pattern}: ` +
+              `${why} Lines that match ${mentions.pattern}: ` +
                 `${mentions.total}${listed < mentions.total ? ` (${listed} listed)` : ""}` +
                 `${mentions.broader === undefined
                   ? ""
@@ -659,7 +670,9 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             if (mentions.narrower !== undefined) {
               io.out(`No line matches ${mentions.narrower.pattern}.`);
             }
-          }
+          };
+          if (result.mentions !== null) printMentions("No resolved reference leads to it.", result.mentions);
+          for (const { mentions } of result.missing ?? []) printMentions("No symbol carries that name.", mentions);
           if (result.owner !== null) {
             const { owner } = result;
             if (owner.mentions !== null) {
@@ -807,7 +820,10 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         if (parsed.flags.has("--json")) {
           io.out(JSON.stringify(result, null, 2));
         } else {
-          io.out(`Config tables: ${result.tables.length}, matched rows: ${result.rows.length}.`);
+          io.out(
+            `Config tables: ${counted(result.tables.length, result.omittedTables)}, ` +
+              `matched rows: ${counted(result.rows.length, result.omittedRows)}.`,
+          );
           for (const table of result.tables) {
             io.out(
               `  ${table.tableName} (${table.rowCount} rows, ${table.fields.length} fields) · ${table.path}` +
@@ -817,11 +833,17 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           for (const row of result.rows) {
             io.out(`  ${row.tableName}#${row.rowId} (${row.path}:L${row.line}) ${JSON.stringify(row.row)}`);
           }
+          if (result.codeReaders.length > 0) {
+            io.out(`Places in code that read them: ${counted(result.codeReaders.length, result.omittedCodeReaders)}.`);
+          }
+          for (const reader of result.codeReaders) {
+            io.out(`  ${reader.ownerName} · ${reader.path}:L${reader.line} · ${reader.reads}`);
+          }
         }
         return 0;
       }
       case "bridges": {
-        const parsed = parseArguments(rest, new Set(["--kinds", "--target", "--limit"]));
+        const parsed = parseArguments(rest, new Set(["--kinds", "--target", "--limit", "--offset"]));
         const kinds = kindsOf(parsed) as StructuralReferenceKind[] | undefined;
         for (const kind of kinds ?? []) {
           if (!STRUCTURAL_REFERENCE_KINDS.includes(kind)) throw new Error(`Unknown reference kind: ${kind}`);
@@ -831,6 +853,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           kinds,
           target: parsed.options.get("--target"),
           limit: positiveInteger(parsed.options.get("--limit"), 100, "--limit"),
+          offset: positiveInteger(parsed.options.get("--offset"), 0, "--offset"),
           repairStale: !parsed.flags.has("--no-refresh"),
         };
         if (parsed.flags.has("--agent")) {
@@ -841,23 +864,27 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         if (parsed.flags.has("--json")) {
           io.out(JSON.stringify(result, null, 2));
         } else {
-          io.out(`Bridges: ${result.entries.length} entries.`);
+          const others = result.offset + result.omittedEntries;
+          io.out(
+            `Bridges: ${result.entries.length + others} entries` +
+              `${others > 0 ? ` (${others} not listed)` : ""}.`,
+          );
           for (const entry of result.entries) {
             io.out(
               `  [${entry.kind}] ${entry.ownerName} (${entry.path}:L${entry.line}) -> ${entry.targetQualifier ?? entry.targetName}`,
             );
+          }
+          if (result.omittedEntries > 0) {
+            io.out(`  To go on: --offset ${result.offset + result.entries.length}`);
           }
         }
         return 0;
       }
       case "impact": {
         const parsed = parseArguments(rest, new Set(["--files", "--max-callers"]));
-        const rawFiles = parsed.options.get("--files");
-        const files = rawFiles === undefined
-          ? []
-          : rawFiles.split(",").map((f) => f.trim()).filter(Boolean);
-        if (files.length === 0) throw new Error("impact requires --files <path,path>.");
         const root = rootFrom(parsed.positionals[0]);
+        const files = await changedFilesOf(root, parsed.options.get("--files") ?? "");
+        if (files.length === 0) throw new Error('impact requires --files "<path>,<path>".');
         const options = {
           files,
           maxCallers: positiveInteger(parsed.options.get("--max-callers"), 40, "--max-callers"),
@@ -878,6 +905,9 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           }
           for (const caller of result.upstreamCallers) {
             io.out(`  [caller:${caller.kind}] ${caller.fromName} (${caller.fromPath}:L${caller.line}) -> ${caller.toName}`);
+          }
+          for (const mention of result.mentions) {
+            io.out(`  [names:${mention.name}] ${mention.path}:L${mention.line}: ${mention.text}`);
           }
         }
         return 0;

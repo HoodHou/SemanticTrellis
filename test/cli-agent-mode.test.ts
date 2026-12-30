@@ -164,6 +164,8 @@ describe("strellis --agent", () => {
         "semantic_trellis_bridges",
         { kinds: ["sends_proto"], target: "cast" },
       ],
+      [["bridges", root, "--limit", "1"], "semantic_trellis_bridges", { limit: 1 }],
+      [["bridges", root, "--limit", "1", "--offset", "1"], "semantic_trellis_bridges", { limit: 1, offset: 1 }],
       [
         ["impact", root, "--files", "src/value.ts,src/gone.ts"],
         "semantic_trellis_impact",

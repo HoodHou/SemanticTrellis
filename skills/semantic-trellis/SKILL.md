@@ -39,7 +39,7 @@ works; do not spend a request on checking first.
   the result, and the lines given for them can be off. Open them directly.
 - **`unlistedFiles`, or "No .erl file is indexed":** the project was set up
   by a version that did not read this file type yet. Search those files
-  directly, and tell the user that `strellis init --add-extensions .erl,.hrl`
+  directly, and tell the user that `strellis init --add-extensions ".erl,.hrl"`
   indexes them. It changes the versioned config, so ask before running it.
 
 ## Which read answers which question
@@ -50,15 +50,18 @@ works; do not spend a request on checking first.
 | Only a description, message text, protocol number, config key, or UI string | `strellis grep "<exact text>" --agent`, then trace the symbols it names |
 | A concept with no literal text to search for | `strellis ask "<words>" --agent` |
 | A file whose contents you need to see | `strellis symbols <path> --agent` |
-| A configuration table, a row id, or a text of a row | `strellis query-config --table <name> --id <row id> --agent`, or `--query "<words>"` |
+| A configuration table: its rows by id or text, and the code that reads it | `strellis query-config --table <name> --id <row id> --agent`, or `--query "<words>"` |
 | One side of a protocol, a table name, or a C# method that Lua may replace | `strellis bridges --target <name> --agent` lists who sends, handles, reads, or replaces it |
-| Changed files, and the question how much review they need | `strellis impact --files <path>,<path> --agent` |
+| Changed or deleted files: what uses them, and how much review they need | `strellis impact --files "<path>,<path>" --agent` |
 | Words that should rank symbol names | `strellis search-symbols "<words>" --agent` |
 
 A name can be an id from an earlier result (`<path>#<kind>:<qualified name>`),
 a qualified name, the end of one (`Session.Submit`), a Lua method with its
 colon (`Proxy:Send`), or an Erlang function (`login:handle/2`). A trace needs a
-name: a text that names no symbol is a miss, so search text with grep.
+name: a text that names no symbol is a miss, so search text with grep. For a
+name that nothing declares any more, a trace lists the lines that still write
+it. Keep the quotes around a list of paths or kinds: PowerShell splits it at
+the commas otherwise.
 
 ## How to read a repository
 

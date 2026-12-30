@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { parse, type Range, type SgNode } from "@ast-grep/napi";
+import { CONFIG_NAMESPACES, configTableIn } from "../../domain/config-tables.js";
 import type { StructuralConfig } from "../../domain/model.js";
 import type {
   FileContribution,
@@ -32,7 +33,7 @@ import {
   type HostTypes,
 } from "./host-types.js";
 
-const VERSION = "ast-grep-napi-0.45.1-lua-0.0.7-v6";
+const VERSION = "ast-grep-napi-0.45.1-lua-0.0.7-v7";
 const EXTENSIONS = new Set([".lua"]);
 
 const DEFAULT_PROTO_SENDERS = new Set([
@@ -75,6 +76,15 @@ const COLLECTED_KINDS = [FUNCTION_DECLARATION_KIND, FUNCTION_DEFINITION_KIND, AS
 const COLLECT_RULE = collectRule(COLLECTED_KINDS, true);
 // For a file that names the host's types: also what the analysis of them reads.
 const HOST_COLLECT_RULE = collectRule([...COLLECTED_KINDS, ...HOST_ANALYSIS_KINDS], true);
+const INDEX_KIND = "dot_index_expression";
+const INDEX_KINDS = new Set([INDEX_KIND, "method_index_expression"]);
+// For a file that may read a configuration table: also `Config.ShopItem`, the
+// start of what is written to read one.
+const NAMESPACES = CONFIG_NAMESPACES.join("|");
+const MAY_READ_TABLES = new RegExp(`\\b(?:${NAMESPACES})\\s*\\.`);
+const TABLE_READ = { kind: INDEX_KIND, regex: `^(?:${NAMESPACES})\\s*\\.\\s*\\w+$` };
+const TABLES_COLLECT_RULE = collectRule(COLLECTED_KINDS, true, [TABLE_READ]);
+const HOST_TABLES_COLLECT_RULE = collectRule([...COLLECTED_KINDS, ...HOST_ANALYSIS_KINDS], true, [TABLE_READ]);
 const IGNORED_EMPTY_KINDS = new Set(["chunk", "comment_content"]);
 
 type NodesByKind = ReadonlyMap<string, LocatedNode[]>;
@@ -473,25 +483,75 @@ function extractConfigTableFromCall(
   }
   // Common Lua generated config module access: `data_skill.get(...)` / `cfg_item.get(...)` / `Table_Skill.Get(...)`
   const head = target.parts[0];
-  if (head !== undefined && target.parts.length >= 2) {
-    if (/^(?:data|cfg|config|Table)_([A-Za-z0-9_]+)$/.test(head)) return head;
-    if ((head === "Cfg" || head === "Config" || head === "Tables") && target.parts.length >= 3) {
-      return target.parts[1] ?? null;
+  return target.parts.length >= 2 && /^(?:data|cfg|config|Table)_([A-Za-z0-9_]+)$/.test(head ?? "")
+    ? head ?? null
+    : null;
+}
+
+/** The configuration tables that a file makes: `ShopItem` for `Config.ShopItem = {}`. */
+function madeTables(declarations: readonly DeclarationCandidate[]): Set<string> {
+  return new Set(declarations.flatMap(({ kind, qualifiedParts }) => {
+    const table = kind === "field" && qualifiedParts?.length === 2 ? configTableIn(qualifiedParts.join(".")) : null;
+    return table === null ? [] : [table];
+  }));
+}
+
+/**
+ * The reads of configuration tables that a project keeps in one Lua table:
+ * `Config.ShopItem`, and all that is written behind it. The nodes are the
+ * first two names of each.
+ *
+ * What a file assigns to is no read, nor is a function of the namespace,
+ * `Config.Get(…)`. A file that makes a table, as an export of a data tool
+ * does, names it on many of its own lines; those are left out too. Of what
+ * one line writes for one table the longest is kept: a guard,
+ * `Config.ShopItem and Config.ShopItem.prices`, reads one thing.
+ */
+function collectTableReads(
+  nodes: readonly LocatedNode[],
+  ownTables: ReadonlySet<string>,
+): ReferenceCandidate[] {
+  const reads = new Map<string, Array<ReferenceCandidate & { targetQualifier: string }>>();
+  const covers = (longer: string, shorter: string): boolean =>
+    longer === shorter || longer.startsWith(`${shorter}.`);
+  for (const { node } of nodes) {
+    let whole = node;
+    let parent = node.parent();
+    while (parent !== null && INDEX_KINDS.has(String(parent.kind()))) {
+      whole = parent;
+      parent = whole.parent();
     }
+    const parts = indexParts(whole) ?? [];
+    const table = configTableIn(parts.join("."));
+    if (table === null || ownTables.has(table)) continue;
+    const user = String(parent?.kind());
+    if (user === "variable_list" || user === FUNCTION_DECLARATION_KIND) continue;
+    const called = user === CALL_KIND && parent !== null && safeField(parent, "name")?.id() === whole.id();
+    if (called && parts.length === 2) continue;
+    const range = whole.range();
+    const targetQualifier = `config::${parts.join(".")}`;
+    const line = `${range.start.line}|${table}`;
+    const known = reads.get(line) ?? [];
+    if (known.some((read) => covers(read.targetQualifier, targetQualifier))) continue;
+    reads.set(line, [
+      ...known.filter((read) => !covers(targetQualifier, read.targetQualifier)),
+      { range, kind: "reads_config", targetName: table, targetQualifier, argumentCount: null },
+    ]);
   }
-  return null;
+  return [...reads.values()].flat();
 }
 
 function collectReferences(
   byKind: NodesByKind,
   hostTypes: HostTypes | null,
   classNames: ReadonlySet<string>,
+  ownTables: ReadonlySet<string>,
   structural?: StructuralConfig,
 ): ReferenceCandidate[] {
   const protoSenders = new Set([...DEFAULT_PROTO_SENDERS, ...(structural?.protoSenders ?? [])]);
   const protoHandlers = new Set([...DEFAULT_PROTO_HANDLERS, ...(structural?.protoHandlers ?? [])]);
   const configReaders = new Set([...DEFAULT_CONFIG_READERS, ...(structural?.configReaders ?? [])]);
-  const references: ReferenceCandidate[] = [];
+  const references: ReferenceCandidate[] = collectTableReads(byKind.get(INDEX_KIND) ?? [], ownTables);
   const selfTypes = new Map<number, string | null>();
   for (const located of byKind.get(CALL_KIND) ?? []) {
     const { node, range } = located;
@@ -736,7 +796,9 @@ export class LuaLanguageAdapter implements LanguageAdapter {
     };
     const globalAliases = input.structural?.luaHostAliases;
     const host = mentionsHostTypes(input.source, globalAliases);
-    const nodes = locateAll(root, host ? HOST_COLLECT_RULE : COLLECT_RULE);
+    const nodes = locateAll(root, MAY_READ_TABLES.test(input.source)
+      ? host ? HOST_TABLES_COLLECT_RULE : TABLES_COLLECT_RULE
+      : host ? HOST_COLLECT_RULE : COLLECT_RULE);
     const byKind = groupByKind(nodes);
     const declarations = collectDeclarations(nodes, byKind);
     const built = buildSymbols(input.path, input.source, fileSymbol, declarations);
@@ -759,6 +821,7 @@ export class LuaLanguageAdapter implements LanguageAdapter {
           byKind,
           hostTypes,
           new Set(declarations.filter((d) => d.kind === "class").map((d) => d.name)),
+          madeTables(declarations),
           input.structural,
         ),
       )],

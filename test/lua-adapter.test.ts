@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LuaLanguageAdapter } from "../src/adapters/lua/lua-adapter.js";
+import type { FileContribution, StructuralSymbolKind } from "../src/domain/structural.js";
 import { createDefaultLanguageRegistry } from "../src/structural/registry.js";
 import { resolveStructuralGraph } from "../src/structural/resolver.js";
 
@@ -153,6 +154,91 @@ return M
         expect.objectContaining({ code: "lua-parse-error", path: "pkg/broken.lua" }),
       ]),
     );
+  });
+
+  it("records what code reads of the configuration tables that a project keeps in one table", () => {
+    const reads = (source: string): Array<[string | null, number]> => new LuaLanguageAdapter()
+      .extract({ path: "lua/shop.lua", hash: "shop", source })
+      .references.filter((reference) => reference.kind === "reads_config")
+      .map((reference) => [reference.targetQualifier, reference.line]);
+
+    expect(reads([
+      "local function price(id)",
+      "  local all = Config.ShopItem",
+      "  local row = Config.ShopItem.prices[id].coin",
+      "  if Config.Boxes and Config.Boxes.list and Config.Boxes.list[id] then return Config.Boxes.size end",
+      "  for _, box in pairs(Tables . Boxes . list) do row = box end",
+      "  return Cfg.Goods.get(id), Cfg.Goods:first(), #Config.Goods.list",
+      "end",
+    ].join("\n"))).toEqual([
+      ["config::Config.ShopItem", 2],
+      ["config::Config.ShopItem.prices", 3],
+      ["config::Config.Boxes.list", 4],
+      ["config::Config.Boxes.size", 4],
+      ["config::Tables.Boxes.list", 5],
+      ["config::Cfg.Goods.get", 6],
+      ["config::Cfg.Goods.first", 6],
+      ["config::Config.Goods.list", 6],
+    ]);
+
+    // A function of the namespace, a value written to it, a field of another
+    // table, a name computed at run time, a comment, and a text read nothing.
+    expect(reads([
+      "function Config.Reset() end",
+      "function Config.ShopItem.first() end",
+      "local item = Config.Get(\"shop\")",
+      "Config.ShopItem.sale = true",
+      "local other = M.Config.ShopItem or self.Config.ShopItem",
+      "local named = Config[name] or Config[\"ShopItem\"]",
+      "-- Config.ShopItem.prices",
+      "local text = \"Config.ShopItem.prices\"",
+    ].join("\n"))).toEqual([]);
+
+    // The file that makes a table names it on its own lines.
+    expect(reads([
+      "Config = Config or {}",
+      "Config.ShopItem = Config.ShopItem or {}",
+      "local ShopItem = Config.ShopItem",
+      "ShopItem.prices = { Config.ShopItem.base, Config.Goods.list }",
+    ].join("\n"))).toEqual([["config::Config.Goods.list", 4]]);
+  });
+
+  it("leads a read of a table to a table, and never to a class of the same name", () => {
+    const lua = new LuaLanguageAdapter().extract({
+      path: "lua/user.lua",
+      hash: "user",
+      source: "local function use(id)\n  local a = Config.Skill.list[id]\n  return data_buff.get(id), GetConfig(\"Hero\")\nend\n",
+    });
+    const symbol = (path: string, kind: StructuralSymbolKind, name: string): FileContribution => ({
+      path,
+      hash: path,
+      sourceSize: 1,
+      sourceMtimeMs: 0,
+      language: "test",
+      extractorVersion: "test",
+      symbols: [{
+        id: `${path}#${kind}:${name}`, path, name, qualifiedName: name, kind,
+        span: { startLine: 1, startColumn: 1, endLine: 1, endColumn: 1 },
+        signature: name, parentId: null, callArity: null, partial: false,
+      }],
+      references: [],
+      diagnostics: [],
+    });
+    const targets = (...others: FileContribution[]): string[] =>
+      resolveStructuralGraph(Object.fromEntries([lua, ...others].map((file) => [file.path, file])))
+        .edges.filter((edge) => edge.kind === "reads_config").map((edge) => edge.to).sort();
+
+    expect(targets(
+      symbol("cs/Skill.cs", "class", "Skill"),
+      symbol("cs/Hero.cs", "class", "Hero"),
+      symbol("lua/Skill.lua", "class", "Skill"),
+      symbol("lua/data_buff.lua", "module", "data_buff"),
+    )).toEqual(["lua/data_buff.lua#module:data_buff"]);
+    expect(targets(
+      symbol("cs/Skill.cs", "class", "Skill"),
+      symbol("data/Skill.csv", "sheet", "Skill"),
+      symbol("data/Hero.csv", "sheet", "Hero"),
+    )).toEqual(["data/Hero.csv#sheet:Hero", "data/Skill.csv#sheet:Skill"]);
   });
 
   it("registers .lua files", () => {

@@ -54,12 +54,12 @@ What the trace says about itself:
 
 | Field | Meaning |
 |---|---|
-| `found` | False when nothing carries the name; `suggestions` then lists names close to it |
-| `queries` | With `--also`, each distinct name and its zero-based `focus` positions in `symbols`. An empty list means a miss. `omitted` counts additional matches skipped for that name. |
+| `found` | False when no symbol carries the name: it was removed, or guessed. `mentions` then lists the lines that still write it, and `suggestions` names close to it |
+| `queries` | With `--also`, each distinct name and its zero-based `focus` positions in `symbols`. An empty list means a miss, with `mentions` of its own. `omitted` counts additional matches skipped for that name. |
 | `ambiguous` | At least one name matched several symbols. Use the id of the one you mean |
 | `omittedSymbols` | Symbols the trace reached and did not list, farther from the focus than the listed ones |
 | `members` | What a class or table in the focus declares, by file |
-| `mentions` | Only for a focus without resolved callers: the lines of text that name it, grouped by the symbol they are in. `total` counts them all; `pattern` is the regular expression that was searched, which grep accepts |
+| `mentions` | Only for a focus without resolved callers, and for a name that no symbol carries: the lines of text that name it, grouped by the symbol they are in. `total` counts them all, and 0 means that no indexed file holds the name; `pattern` is the regular expression that was searched, which grep accepts |
 | `owner` | Only for a method with a common name and no resolved caller: how the class that declares it is used, which of its other methods are referenced and where, and which are not |
 
 Mentions are text, not references: a line that names the symbol may mean
@@ -115,21 +115,28 @@ unless the entry gives an `id`. A long outline is cut: `omittedSymbols` and
 
 ## query-config
 
-`tables` lists the tables whose name matched, or all of them, each with its
-`path`, `rowCount`, `fields`, and `foreignKeys`, the tables its fields refer
-to. `rows` holds the matching rows, each with `tableName`, `rowId`, `line`,
-and the `row` as one object. With `--table`, `codeReaders` names the code that
-reads the table. Follow a foreign key with another `query-config` on that
-table.
+`tables` lists the tables of the rows that were found, or without a search for
+rows those whose name matched, each with its `path`, `rowCount`, `fields`, and
+`foreignKeys`, the tables its fields refer to. `rows` holds the matching rows,
+each with `tableName`, `rowId`, `line`, and the `row` as one object. With
+`--table`, `codeReaders` names the code that reads the table, each place with
+what it `reads`, such as `Config.ShopItem.prices`. Follow a foreign key with
+another `query-config` on that table.
+
+`omittedTables`, `omittedRows`, and `omittedCodeReaders` count what matched and
+is not listed. Without them the list is complete.
 
 ## bridges
 
 Each of the `entries` has its `kind`, the `path` and `line` of the reference,
 the symbol it is in (`ownerSymbolId`, which a trace accepts), and what it
 refers to: `targetName`, and `targetQualifier` with its layer in front, such
-as `cs::Game.Unit.Hit` or `proto::CS_CAST_SKILL`. No entry means that no
-reference was recognized, not that there is none: a project can send, handle,
-or read through functions of other names.
+as `cs::Game.Unit.Hit`, `proto::CS_CAST_SKILL`, or
+`config::Config.ShopItem.prices`. When the list was cut, `omittedEntries`
+counts the rest and `nextOffset` is the `--offset` that lists it. No entry
+means that no reference was recognized, not that there is none: a project can
+send, handle, or read through functions of other names, and a table that is
+looked up by a computed name, `Config[name]`, is not recognized.
 
 ## impact
 
@@ -137,7 +144,8 @@ or read through functions of other names.
 |---|---|
 | `reviewTier` | `must-review`, `verify`, or `fast`. `fast` means that every changed file was examined and nothing uses or governs it |
 | `reasons` | Why, the gravest first. A file that could not be examined is a reason of its own |
-| `totalUpstreamCallers`, `upstreamCallers` | The references from files outside the change, each with where it comes from and what it leads to |
+| `totalUpstreamCallers`, `upstreamCallers` | The references from files outside the change, each with where it comes from and what it leads to. Code that reads a changed table is among them, as `reads_config` |
+| `totalMentions`, `mentions` | The other files that name in their code what a changed file declares, one line each: a field of its type, or its name in a string. The index holds no reference for them, so read the line |
 | `missingChangedFiles` | Files that are not on disk: deleted, renamed, or mistyped. Check the spelling before you call one deleted |
 | `staleChangedFiles` | With `--no-refresh`: files that are newer than the index. Their present content was not examined |
 | `hotfixRisks`, `protocolTouches`, `configTouches` | Hotfixes, protocols, and tables that the change involves |
@@ -146,5 +154,12 @@ or read through functions of other names.
 An entry of `upstreamCallers` whose `toSymbolId` ends in `#file` and whose
 `toName` is a name such as `Bag.Open` was found by that name: the index holds
 no single declaration for it. It can have been removed by the change, so look
-for it in the changed file. Uses that do not name the file, its type, or its
-table are not found.
+for it in the changed file; `reasons` names those that nothing declares. Uses
+that do not name the file, its type, or its table are not found, such as
+`Stock.Find(id, out var item)`, which hands out an object of the type. Trace a
+caller that passes the type on like this to find who uses it further out.
+
+Several C# files can declare one type, such as `Shop.cs` and `Shop.Items.cs`.
+For `Shop.Items.cs` only code that names something declared there is listed, and
+when it is gone, code that names a member of `Shop` which no file declares any
+more. Ask for all files of the type when the question is about the type.

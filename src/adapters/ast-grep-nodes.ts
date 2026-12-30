@@ -13,13 +13,20 @@ export interface LocatedNode {
 
 const ERROR_KIND = "ERROR";
 
+/** Nodes of a kind, those with a text, or those of a kind that have it. */
+export type NodeMatcher = { kind: string } | { regex: string } | { kind: string; regex: string };
+
 /**
- * A rule matching every listed kind in one walk of the tree. With `withIssues`
- * it also matches parse errors and zero-length nodes, which is how a missing
- * syntax element appears in the tree.
+ * A rule matching every listed kind, and every further matcher, in one walk
+ * of the tree. With `withIssues` it also matches parse errors and zero-length
+ * nodes, which is how a missing syntax element appears in the tree.
  */
-export function collectRule(kinds: readonly string[], withIssues: boolean) {
-  const matchers: Array<{ kind: string } | { regex: string }> = kinds.map((kind) => ({ kind }));
+export function collectRule(
+  kinds: readonly string[],
+  withIssues: boolean,
+  further: readonly NodeMatcher[] = [],
+) {
+  const matchers: NodeMatcher[] = [...kinds.map((kind) => ({ kind })), ...further];
   if (withIssues) matchers.push({ kind: ERROR_KIND }, { regex: "^$" });
   return { rule: { any: matchers } };
 }

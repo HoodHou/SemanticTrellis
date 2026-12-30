@@ -64,6 +64,13 @@ as in `proto::CS_LOGIN`, so both ends can be listed even where the other end
 is in another repository. See
 [ADR 0058](../adr/0058-xlua-hotfix-host-aliases-and-bridge-anchors.md).
 
+A table has one name in two spellings, `shop_item` in its file and `ShopItem`
+in the code that reads it, so the names of tables are compared without letter
+case and underscores. Lua that keeps its tables in one table of the project is
+recorded with what it reads of them, `Config.ShopItem.prices`. Such a read
+leads to a table and never to a class that has the name of one. See
+[ADR 0062](../adr/0062-a-read-answers-for-what-is-only-named.md).
+
 A reference resolves by name to a declaration of its own language. Lua is the
 one exception: inside a C# host it reaches C# declarations through the host's
 binding layer. In a file that names xLua's `CS` table, the Lua adapter follows
@@ -73,6 +80,12 @@ the C# declaration and to nothing else. Any other reference prefers a
 declaration in its own language, and a Lua declaration can take a call that
 leaves trailing arguments out. The index records the version of these rules;
 when it differs, a refresh resolves every file again without parsing any.
+
+In C# an alias of a file, `using Items = Game.Tables.ShopItem;`, is recorded as
+the type that it stands for. A type that is declared in another type is reached
+by its bare name only from inside of that type and from files that extend it,
+so `new List<int>()` is no `Shop.List`. See
+[ADR 0062](../adr/0062-a-read-answers-for-what-is-only-named.md).
 
 Lua has no class declaration, and a project names the function that makes
 its classes as it likes. The Lua adapter reads a class from the shape of the
@@ -259,15 +272,20 @@ named after it, and is otherwise a miss that lists the first lines. The focus
 of such a trace is text and not a resolved name, and the result says so. The
 CLI and the library do this. The MCP tool keeps such a query a miss: in an
 agent test, sessions that traced a number or a label made no fewer requests
-and cost more. See ADR 0042.
+and cost more. See ADR 0042. Of a name that no symbol carries, every trace
+that does not start from a text lists the lines that still write it, because
+that is what a deletion leaves behind. See ADR 0062.
 
 An impact analysis takes the changed files of a review and says how much
 review they need. It reads the edges that lead to them, the hotfixes,
 protocols, and tables they touch, and the curated nodes that own them. Where
 no edge is left, as after a deletion, it asks the word index which files hold
-the name and looks at the references in them that lead nowhere. What it could
-not examine is a finding of its own, so that its all-clear means it looked.
-See [ADR 0061](../adr/0061-an-answer-says-what-it-did-not-look-at.md).
+the name and looks at the references in them that lead nowhere. It also reads
+the files that name a changed type and hold no reference to it, and lists the
+line of code that does. What it could not examine is a finding of its own, so
+that its all-clear means it looked. See
+[ADR 0061](../adr/0061-an-answer-says-what-it-did-not-look-at.md) and
+[ADR 0062](../adr/0062-a-read-answers-for-what-is-only-named.md).
 
 ### Curator proposals
 

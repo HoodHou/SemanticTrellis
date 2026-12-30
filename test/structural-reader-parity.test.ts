@@ -11,8 +11,8 @@ import {
 } from "../src/application/index.js";
 import { collectSourceEvidence } from "../src/application/source-evidence.js";
 import { reviewStructureFromIndex } from "../src/domain/review.js";
-import type { StructuralIndex, TraceDirection } from "../src/domain/structural.js";
-import type { StructuralIndexReader } from "../src/ports/structural-index.js";
+import type { StructuralIndex, StructuralReferenceKind, TraceDirection } from "../src/domain/structural.js";
+import type { ReferenceTarget, StructuralIndexReader } from "../src/ports/structural-index.js";
 import { createMemoryIndexReader } from "../src/structural/memory-index.js";
 import {
   followStructuralChain,
@@ -100,6 +100,20 @@ const FILES: Record<string, string> = {
     "## Discount rules",
     "",
     "See [orders](../src/domain/order.ts).",
+    "",
+  ].join("\n"),
+  "design/shop_item.goods.csv": "id,name,price_id\n1,Apple,10\n2,Pear,11\n3,Plum,10\n",
+  "design/shop_item.boxes.csv": "id,name\n1,Apple box\n2,Crate\n",
+  "design/Price.csv": "id,name\n10,cheap\n11,dear\n",
+  "lua/shop.lua": [
+    "local M = {}",
+    "function M.Buy(id)",
+    '  local item, price = ConfigMgr.Get("ShopItem", id), ConfigMgr.Get("price")',
+    '  SendProto("CS_BUY", id)',
+    '  return ConfigMgr.Get("shop_item")',
+    "end",
+    'RegisterProto("SC_BUY", M.Buy)',
+    "return M",
     "",
   ].join("\n"),
 };
@@ -292,6 +306,68 @@ describe("structural readers", () => {
         expect(reader.symbolOutlines(path)).toEqual(memory.symbolOutlines(path));
       }
       expect(reader.symbolOutlines("src/absent.ts")).toEqual([]);
+    });
+  });
+
+  it("lists the same references, tables, and rows, and counts what it leaves out", async () => {
+    const targets: ReferenceTarget[] = [
+      {},
+      { text: "" },
+      { text: "buy" },
+      { text: "proto::" },
+      { text: "SHOP_item" },
+      { text: "_" },
+      { tables: ["shopitem", "absent"] },
+      { tables: [] },
+      { text: "price", tables: ["shopitem"] },
+    ];
+    const kinds: StructuralReferenceKind[][] = [
+      ["reads_config"],
+      ["sends_proto", "handles_proto", "reads_config"],
+      ["call", "import"],
+      [],
+    ];
+    await withStore((reader) => {
+      for (const target of targets) {
+        for (const wanted of kinds) {
+          for (const [limit, offset] of [[100, 0], [1, 0], [2, 1], [1, 2], [5, 50]] as const) {
+            const name = `${JSON.stringify(target)} | ${wanted.join()} | ${limit} | ${offset}`;
+            const page = reader.referencesByKind(wanted, target, limit, offset);
+            expect(page, name).toEqual(memory.referencesByKind(wanted, target, limit, offset));
+          }
+        }
+      }
+      // Two spellings of one table, and no other table.
+      expect(reader.referencesByKind(["reads_config"], { text: "shop_item" }).references.map((reference) => reference.targetName))
+        .toEqual(["ShopItem", "shop_item"]);
+      expect(reader.referencesByKind(["reads_config"], { tables: ["shopitem"] }, 1)).toMatchObject({ total: 2 });
+
+      for (const text of [null, "", "item", "SHOPITEM.B", "_", "absent"]) {
+        for (const limit of [1, 100]) {
+          expect(reader.configTables(text, limit), `${text} | ${limit}`).toEqual(memory.configTables(text, limit));
+        }
+      }
+      expect(reader.configTables("ShopItem", 1)).toMatchObject({ tables: [{ tableName: "shop_item.boxes" }], total: 2 });
+
+      for (const options of [
+        {},
+        { table: "ShopItem" },
+        { rowId: "1" },
+        { query: "apple" },
+        { query: "ap" },
+        { table: "price", query: "dear" },
+        { query: "apple absent" },
+      ]) {
+        for (const limit of [1, 2, 3, 100]) {
+          const name = `${JSON.stringify(options)} | ${limit}`;
+          const page = reader.queryConfigRows({ ...options, limit });
+          expect(page, name).toEqual(memory.queryConfigRows({ ...options, limit }));
+          expect(reader.configTablesOf(page.rows), name).toEqual(memory.configTablesOf(page.rows));
+        }
+      }
+      expect(reader.queryConfigRows({ query: "apple", limit: 1 })).toMatchObject({
+        rows: [{ tableName: "shop_item.boxes", rowId: "1" }], total: 2, tables: 2,
+      });
     });
   });
 
