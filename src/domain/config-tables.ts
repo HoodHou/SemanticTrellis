@@ -12,6 +12,25 @@ export function configTableKey(name: string): string {
   return name.toLowerCase().replaceAll("_", "");
 }
 
+/** What generators and code put around the name of a table to name a class after it. */
+const CLASS_WORDS = new Set(["cfg", "conf", "config", "data", "table", "tb", "tbl"]);
+
+/**
+ * The words of the name of a table without those that only a class adds:
+ * `shop` and `item` for `shop_item`, `ShopItemData`, and `CfgShopItem`.
+ */
+export function configTableWords(name: string): string[] {
+  const words = name
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z])([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase()
+    .split("_")
+    .filter(Boolean);
+  while (words.length > 1 && CLASS_WORDS.has(words[0] ?? "")) words.shift();
+  while (words.length > 1 && CLASS_WORDS.has(words.at(-1) ?? "")) words.pop();
+  return words;
+}
+
 /** The Lua tables that a project keeps its configuration tables in: `Config.ShopItem`. */
 export const CONFIG_NAMESPACES = ["Cfg", "Config", "Tables"] as const;
 

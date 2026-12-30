@@ -78,28 +78,45 @@ export function isGeneratedLockfile(path: string): boolean {
   return GENERATED_LOCKFILES.has(name);
 }
 
+/**
+ * Directory names that only a tool gives, as it gives every name that starts
+ * with a dot. What lies in such a directory is nobody's own code.
+ */
+const TOOL_DIRECTORIES: ReadonlySet<string> = new Set(["__pycache__", "node_modules", "venv"]);
+
+/** C# files that a build writes into the `obj` of every project, such as `Shop.AssemblyInfo.cs`. */
+const WRITTEN_BY_A_BUILD = /\.(?:AssemblyAttributes|AssemblyInfo|g|g\.i)\.cs$/i;
+
 export interface DirectoryExclusionRules {
   /** Single directory/file names (no `/`), lowercased. */
   names: ReadonlySet<string>;
-  /** Repository-relative directory paths (containing `/`), normalized with `/` and lowercased. */
+  /** The same names as the configuration writes them. */
+  written: ReadonlySet<string>;
+  /** Repository-relative directory paths, normalized with `/` and lowercased. */
   paths: readonly string[];
 }
 
+/**
+ * Reads the entries of `source.excludeDirectories`. One with a slash at its
+ * start or inside, such as `/build` and `tools/build`, is a path from the
+ * root; any other is a name that holds everywhere.
+ */
 export function compileDirectoryExclusions(entries: Iterable<string>): DirectoryExclusionRules {
   const names = new Set<string>();
+  const written = new Set<string>();
   const pathSet = new Set<string>();
   for (const raw of entries) {
-    const normalized = raw
-      .replace(/\\/g, "/")
-      .trim()
-      .replace(/^\.\//, "")
-      .replace(/^\/+|\/+$/g, "")
-      .toLowerCase();
-    if (!normalized) continue;
-    if (normalized.includes("/")) pathSet.add(normalized);
-    else names.add(normalized);
+    const text = raw.replace(/\\/g, "/").trim();
+    const entry = text.replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
+    if (!entry) continue;
+    if (entry.includes("/") || /^\.?\//.test(text)) {
+      pathSet.add(entry.toLowerCase());
+    } else {
+      names.add(entry.toLowerCase());
+      written.add(entry);
+    }
   }
-  return { names, paths: [...pathSet] };
+  return { names, written, paths: [...pathSet] };
 }
 
 export function isPathExcludedByDirectory(
@@ -120,6 +137,30 @@ export function isPathExcludedByDirectory(
     if (normalized === prefix || normalized.startsWith(`${prefix}/`)) return true;
   }
   return false;
+}
+
+/**
+ * The outermost directory above a file that is excluded by its name alone.
+ *
+ * Null when no name excludes the file, and also where nobody would miss it:
+ * an entry with a path excludes it, which means this very directory, the
+ * file lies in a directory that only a tool makes, or a build writes it.
+ * Takes a path with forward slashes; one that ends with a slash stands for
+ * the directory itself.
+ */
+export function directoryExcludedByName(
+  relativePath: string,
+  rules: DirectoryExclusionRules,
+): string | null {
+  const directories = relativePath.split("/").slice(0, -1);
+  const names = directories.map((name) => name.toLowerCase());
+  const outermost = names.findIndex((name) => rules.names.has(name));
+  if (outermost < 0 || WRITTEN_BY_A_BUILD.test(relativePath)) return null;
+  const inside = names.slice(outermost);
+  if (inside.some((name) => name.startsWith(".") || TOOL_DIRECTORIES.has(name))) return null;
+  const normalized = relativePath.toLowerCase();
+  if (rules.paths.some((path) => normalized === path || normalized.startsWith(`${path}/`))) return null;
+  return directories.slice(0, outermost + 1).join("/");
 }
 
 /** An extension as a source policy lists it: `.erl` for `erl` or `.ERL`. */

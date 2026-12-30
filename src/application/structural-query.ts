@@ -33,12 +33,14 @@ import { pathMayHaveStructure } from "../structural/freshness.js";
 import { wordOf } from "../structural/name-uses.js";
 import { isPlainWord, moduleNameOf } from "../structural/resolver.js";
 import { cjkBigrams, isSourceWord } from "../structural/source-evidence.js";
+import { typeUsers } from "../structural/type-users.js";
 import { NumericAssignments, type AssignmentLine } from "../structural/numeric-assignments.js";
 import { isStaleSourceError, readIndexedSource, staleFilesOf } from "./indexed-source.js";
 import { RETAINED_SOURCE_FILES, sourceExcerpt } from "./source-excerpt.js";
 import { grepIndex, type LineSpan } from "./structural-grep.js";
 import { withStructuralIndex } from "./structure.js";
 import { dispatchEvidence, type DispatchEvidence } from "./dispatch-evidence.js";
+import { traceTypeUsers, type TraceTypeUsers } from "./trace-users.js";
 
 export interface StructuralSourceOptions {
   includeBody?: boolean;
@@ -228,6 +230,15 @@ export interface TraceResult {
    * source already shows all of them.
    */
   members: TraceMembers[];
+  /**
+   * Who uses each class or table in the focus: the files that reference it or
+   * its members, and those that only name it. Given when the callers were
+   * asked for, for at most eight types; the edges of the trace lead to the
+   * type alone and leave most of its users out.
+   */
+  users?: TraceTypeUsers[];
+  /** Further types in the focus, whose users are not given. */
+  omittedUsers?: number;
   /**
    * Text that names the focus, searched only when its callers were asked for
    * and no resolved reference leads to it. Null when no search ran.
@@ -500,6 +511,12 @@ export interface TraceSourceOptions {
   maxChainSymbols?: number | undefined;
   /** The most members of the focus to list; 40 when undefined. */
   maxMembers?: number | undefined;
+  /**
+   * The most files to list that reference a class or table of the focus or
+   * its members, and of those that only name it. When undefined, all of a few
+   * and the first ones of many: 20 or 8, and 12 or 6 that only name it.
+   */
+  maxUserFiles?: number | undefined;
   /**
    * The most lines that mention the focus to list, 12 when undefined, and of
    * those that write a name no symbol carries, 20 when undefined.
@@ -1245,8 +1262,9 @@ export async function getFileSymbols(
  * source budget reach. The caller then does not have to know how long the
  * chain is, and does not ask again for the level after the one it guessed.
  *
- * A focus that is a class or a table also answers with its members. A focus
- * whose callers were asked for and that no resolved reference leads to also
+ * A focus that is a class or a table also answers with its members and with
+ * the files that use it, by a reference to one of them as well. A focus whose
+ * callers were asked for and that no resolved reference leads to also
  * answers with the lines of text that name it; a function or method whose
  * name is on too many lines for that answers with how its owner is used. A
  * symbol that a call reaches through members answers with those members.
@@ -1293,12 +1311,9 @@ export async function traceProjectStructure(
             ? nearestOfTrace(whole, room, chainRoom, levels)
             : nearestOfTrace(whole, room);
         const focusIds = new Set(whole.focus.map((symbol) => symbol.id));
+        const callersAsked = given === null && whole.found && levels > 0 && direction !== "outgoing";
         // The callers were asked for and the whole trace found none.
-        const unreferenced = given === null &&
-          whole.found &&
-          levels > 0 &&
-          direction !== "outgoing" &&
-          !whole.edges.some((edge) => focusIds.has(edge.to));
+        const unreferenced = callersAsked && !whole.edges.some((edge) => focusIds.has(edge.to));
         const used = unreferenced
           ? ownerUse(index, whole.focus, OWNER_REFERENCED, OWNER_UNREFERENCED)
           : null;
@@ -1311,6 +1326,7 @@ export async function traceProjectStructure(
           unreferenced,
           used,
           usedHashes: symbolSourceHashes(index, used?.referenced.map((item) => item.from) ?? []),
+          users: callersAsked ? typeUsers(index, whole.focus, { maxFiles: options.maxUserFiles }) : null,
           through: callPathMembers(index, nearest.trace, THROUGH_LISTED),
         };
       });
@@ -1415,6 +1431,8 @@ export async function traceProjectStructure(
       const missing = levels > 0 && direction !== "outgoing" && anchored === null
         ? await mentionsOfMissed(root, index, trace, options, stale)
         : [];
+      const users = await traceTypeUsers(root, reached.users?.users ?? [], options.maxUserFiles, stale);
+      const omittedUsers = reached.users?.omittedTypes ?? 0;
       const listed = new Set(trace.symbols.map((symbol) => symbol.id));
       const dispatch = options.includeDispatch && options.includeBody && !chain
         ? await dispatchEvidence(root, index, trace, hashes, Math.min(1_200, sourceBudget(options.maxSourceCharacters) - sourceLength(sourceContexts)), stale)
@@ -1433,6 +1451,8 @@ export async function traceProjectStructure(
           sourceContexts,
           options.maxMembers ?? MEMBERS_LISTED,
         ),
+        ...(users.length === 0 ? {} : { users }),
+        ...(omittedUsers === 0 ? {} : { omittedUsers }),
         mentions,
         ...(missing.length === 0 ? {} : { missing }),
         owner,

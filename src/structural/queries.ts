@@ -1097,12 +1097,18 @@ export function symbolsForFile(source: StructuralIndexSource, fileQuery: string)
   const matches = reader.filesByBasename(basename(normalized));
   if (matches.length === 0) {
     const extension = extname(normalized).toLowerCase();
+    const { unlistedFiles, excludedFiles } = reader.header();
+    const excluded = Object.keys(excludedFiles).find((directory) => normalized.startsWith(`${directory}/`));
     throw new Error(
       `No indexed file matches ${fileQuery}.` +
-        (Object.hasOwn(reader.header().unlistedFiles, extension)
+        (Object.hasOwn(unlistedFiles, extension)
           ? ` No ${extension} file is indexed: source.extensions in .semantic-trellis/config.json ` +
             "does not list the extension."
-          : ""),
+          : "") +
+        (excluded === undefined
+          ? ""
+          : ` No file in ${excluded} is indexed: source.excludeDirectories in ` +
+            ".semantic-trellis/config.json excludes every directory of that name."),
     );
   }
   if (matches.length > 1) {

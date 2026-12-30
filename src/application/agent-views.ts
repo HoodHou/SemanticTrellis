@@ -13,6 +13,8 @@ import type {
   StructuralAskResult,
   StructuralSymbolSearchResult,
 } from "./structural-search.js";
+import type { TableTypes } from "./table-types.js";
+import type { TraceTypeUsers, TraceUserFile } from "./trace-users.js";
 import {
   regularSymbolId,
   type StructuralBuildMetrics,
@@ -256,10 +258,52 @@ const spaces = (text: string): string => text.replace(/\s+/g, " ").trim();
 const REFERENCE_LINES = 4;
 
 /** `Session.Submit:12` and `Session.Submit:12,40`; past four lines, how many more there are. */
-function withLines(name: string, lines: readonly number[]): string {
+function withLines(name: string, lines: readonly number[], others = 0): string {
   const ordered = [...new Set(lines)].sort((left, right) => left - right);
-  const more = ordered.length - REFERENCE_LINES;
+  const more = Math.max(0, ordered.length - REFERENCE_LINES) + others;
   return `${name}:${ordered.slice(0, REFERENCE_LINES).join(",")}${more > 0 ? `+${more}` : ""}`;
+}
+
+/**
+ * A file that uses a type: for each member the symbols of the file that
+ * reference it, written as in `referencedBy`.
+ */
+function compactUserFile(file: TraceUserFile) {
+  // Collected in a map: a member can be called `constructor`, and every object
+  // has a property of that name.
+  const uses = new Map<string, string[]>();
+  let shown = 0;
+  for (const use of file.uses) {
+    uses.set(use.member, [
+      ...uses.get(use.member) ?? [],
+      withLines(use.symbolName, use.lines, use.omittedLines),
+    ]);
+    shown += use.lines.length + use.omittedLines;
+  }
+  return {
+    path: file.path,
+    // Given only when the file holds more references than the listed lines.
+    ...(file.references > shown ? { references: file.references } : {}),
+    uses: Object.fromEntries(uses),
+  };
+}
+
+/** Who uses a type of the focus: the files with a reference, then those that only name it. */
+function compactUsers(users: TraceTypeUsers, _at: number, all: readonly TraceTypeUsers[]) {
+  const omittedMentions = (users.totalMentions ?? 0) - users.mentions.length;
+  return {
+    // Its id where the answer holds two types of that name.
+    of: all.some((other) => other !== users && other.of === users.of) ? users.symbolId : users.of,
+    totalFiles: users.totalFiles,
+    totalReferences: users.totalReferences,
+    files: users.files.map(compactUserFile),
+    ...(users.omittedFiles > 0 ? { omittedFiles: users.omittedFiles } : {}),
+    // Left out when the name stands for another type too.
+    ...(users.totalMentions === null
+      ? {}
+      : { totalMentions: users.totalMentions, mentions: users.mentions }),
+    ...(omittedMentions > 0 ? { omittedMentions } : {}),
+  };
 }
 
 /** Lines of text that name a symbol, as a trace lists them. */
@@ -399,6 +443,10 @@ export function compactTrace(result: TraceResult) {
       // Symbols the trace reached that are farther from the focus than the
       // ones listed; absent when every symbol is listed.
       ...(result.omittedSymbols > 0 ? { omittedSymbols: result.omittedSymbols } : {}),
+      // The files that use a class or table in the focus, by a reference to
+      // it or to a member. Absent for other symbols.
+      ...(result.users === undefined ? {} : { users: result.users.map(compactUsers) }),
+      ...(result.omittedUsers === undefined ? {} : { omittedUsers: result.omittedUsers }),
       // What a class or table in the focus declares, as a file outline lists
       // it: the id of a member is `<path>#<kind>:<name>` unless `id` is given.
       ...(members.length > 0 ? { members } : {}),
@@ -434,6 +482,8 @@ export function compactGrep(result: StructuralGrepResult) {
     ...staleFiles(result),
     ...(result.unindexedTruncated === true ? { unindexedTruncated: true as const } : {}),
     ...(result.unlistedFiles === undefined ? {} : { unlistedFiles: result.unlistedFiles }),
+    ...(result.excludedFiles === undefined ? {} : { excludedFiles: result.excludedFiles }),
+    ...(result.excludedFilesTruncated === true ? { excludedFilesTruncated: true as const } : {}),
     ...readOnlyIndex(result),
     groups: result.groups.map((group) => ({
       symbol: group.symbolId,
@@ -497,6 +547,27 @@ function withoutMetrics<T extends { build: StructuralBuildMetrics }>({ build, ..
   return { ...answer, ...refreshed(build), ...readOnlyIndex(build) };
 }
 
+function withoutTableTypes<T extends TableTypes>({ types, omittedTypes, staleFiles: _, ...answer }: T) {
+  return answer;
+}
+
+/**
+ * The classes that carry the name of a table which no code reads by it, and
+ * what to read next: the answer is otherwise as empty as that of a table that
+ * nothing uses.
+ */
+function compactTableTypes(result: TableTypes) {
+  if (result.types === undefined) return {};
+  return {
+    hint: "No code reads a table by this name. `types` are the classes that carry it, as classes generated from " +
+      "tables do, with the files that use them. `trace` one by its name for its members and source, with a " +
+      "higher `limit` for more of its users.",
+    types: result.types.map(compactUsers),
+    ...(result.omittedTypes === undefined ? {} : { omittedTypes: result.omittedTypes }),
+    ...staleFiles(result),
+  };
+}
+
 /** What a list left out, said before the list and only when it left something out. */
 function omitted<K extends string>(counts: Record<K, number>): Partial<Record<K, number>> {
   return Object.fromEntries(
@@ -505,23 +576,26 @@ function omitted<K extends string>(counts: Record<K, number>): Partial<Record<K,
 }
 
 export function compactConfigQuery(result: ProjectConfigQueryResult) {
-  const { table, rowId, query, omittedTables, omittedRows, omittedCodeReaders, ...found } = withoutMetrics(result);
+  const { table, rowId, query, omittedTables, omittedRows, omittedCodeReaders, ...found } =
+    withoutTableTypes(withoutMetrics(result));
   return {
     table,
     rowId,
     query,
     ...omitted({ omittedTables, omittedRows, omittedCodeReaders }),
     ...found,
+    ...compactTableTypes(result),
   };
 }
 
 export function compactBridges(result: StructuralBridgesResult) {
-  const { kinds, targetFilter, offset, omittedEntries, ...found } = withoutMetrics(result);
+  const { kinds, targetFilter, offset, omittedEntries, ...found } = withoutTableTypes(withoutMetrics(result));
   return {
     kinds,
     targetFilter,
     ...(omittedEntries > 0 ? { omittedEntries, nextOffset: offset + found.entries.length } : {}),
     ...found,
+    ...compactTableTypes(result),
   };
 }
 

@@ -47,10 +47,13 @@ an agent the same results; they differ in how the agent reaches them. See
    permission per command.
 
 4. In the repository to read, run `strellis init` once. It adds a versioned
-   `.semantic-trellis/config.json` and an empty curated graph, and adds
-   `/.semantic-trellis/local/`, where the index lives, to the repository's
-   `.gitignore`. The first read builds the index. A repository that an older
-   version set up may not index every file type that this one reads;
+   `.semantic-trellis/config.json` and an empty curated graph. The index lives
+   in `.semantic-trellis/local/`. In a Git repository `init` adds that folder to
+   the `.gitignore`; under another version control system, keep it out
+   yourself. `init` also names directories that hold source and are not
+   indexed because they are called `build`, `Library`, or the like, and says
+   how to change that. The first read builds the index. A repository that an
+   older version set up may not index every file type that this one reads;
    `strellis status` names those types with the command that adds them.
 
 Ask the agent who calls a function in that repository. It should load the

@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -65,6 +67,25 @@ function pathFromPorcelainRecord(record: string): string {
     if (spaces === fieldCount) return record.slice(index + 1).replace(/\\/g, "/");
   }
   return record.slice(record.lastIndexOf(" ") + 1).replace(/\\/g, "/");
+}
+
+/**
+ * Whether a directory lies in a Git work tree: it or one above it holds a
+ * `.git`, which is a file in a linked worktree and in a submodule. The answer
+ * is the same where no Git program can be started.
+ */
+export async function insideGitWorkTree(root: string): Promise<boolean> {
+  let directory = resolve(root);
+  for (;;) {
+    try {
+      await stat(join(directory, ".git"));
+      return true;
+    } catch {
+      const above = dirname(directory);
+      if (above === directory) return false;
+      directory = above;
+    }
+  }
 }
 
 export async function readGitRepositoryState(root: string): Promise<GitRepositoryState | null> {

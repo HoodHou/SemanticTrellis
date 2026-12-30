@@ -84,6 +84,9 @@ export async function agentTrace(root: string, query: string, options: AgentTrac
         focusLines: AGENT_TRACE_FOCUS_LINES,
         neighborLines: AGENT_TRACE_NEIGHBOR_LINES,
         maxSymbols: options.limit ?? AGENT_TRACE_SYMBOLS,
+        // A caller that asks for more or fewer symbols means the users of a
+        // type too. The server hands its default on, which means neither.
+        maxUserFiles: options.limit === AGENT_TRACE_SYMBOLS ? undefined : options.limit,
         // A query that names no symbol stays a miss here. The CLI and the
         // library otherwise start such a trace from the symbols that hold the
         // query as text; agents that were told to do so made no fewer requests

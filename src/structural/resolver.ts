@@ -120,7 +120,7 @@ function languageFamily(path: string): string {
  * reaches the other way by name. Without this rule a C# call on a `List`
  * resolves to a Lua module that happens to be called `List`.
  */
-function nameReaches(fromPath: string, toPath: string): boolean {
+export function nameReaches(fromPath: string, toPath: string): boolean {
   const from = languageFamily(fromPath);
   const to = languageFamily(toPath);
   return from === to || (from === "lua" && to === "cs");
@@ -435,6 +435,16 @@ const DECLARED_TYPE_KINDS = new Set<StructuralSymbol["kind"]>([
 ]);
 /** References whose target is itself a type, a module, or a table. */
 const NAMES_TARGET_ITSELF = new Set<StructuralReference["kind"]>(["construct", "extends", "implements"]);
+
+/**
+ * Where a qualified name stands for one declaration: in all files of a
+ * language whose code names types and tables across files, which may declare
+ * a part of it each, and in the one file otherwise.
+ */
+export function nameScopeOf(path: string): string {
+  const family = languageFamily(path);
+  return NAMED_AFTER_FILE.has(family) ? family : path;
+}
 
 /** Whether a name is as likely a variable, or a word of a comment, as what a file is called after. */
 export function isPlainWord(name: string): boolean {

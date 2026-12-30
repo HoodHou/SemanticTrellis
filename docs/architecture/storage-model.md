@@ -12,7 +12,8 @@ Versioned project policy:
 
 - project identity;
 - source extensions;
-- excluded directories, by name anywhere or by path from the root;
+- excluded directories, by name anywhere in any letter case, or by path from
+  the root for an entry with a slash (ADR 0065);
 - maximum source file size;
 - review and audit thresholds;
 - optionally, the names by which the project's code reaches another layer:
@@ -111,7 +112,8 @@ results.
 The header stores repository revision and untracked state, the extractor
 fingerprint, metric totals, whether the last build completed, a digest of the
 source policy that the last scan followed, the number of files of each
-extension that an adapter reads and that policy does not list, and, for an
+extension that an adapter reads and that policy does not list, the number of
+files in directories that the policy excludes by name, and, for an
 index built without Git, a stamp of the source tree as the last scan read it.
 Each file
 row stores its resolution metrics. An unchanged file reuses its rows without
@@ -148,9 +150,9 @@ file to the table of source terms and an index on the declared type of a
 member; version 12 added that declared type
 and the table of the names that calls are made through; version 11
 added the two full-text tables; version 10 moved the index into SQLite. The
-tree stamp, the digest of the source policy, and the counts of files it does
-not list are optional header rows: an index stored without them is scanned
-once to record them. Version 8 adds heading, table, and
+tree stamp, the digest of the source policy, and the counts of files that it
+does not list or excludes by name are optional header rows: an index stored
+without them is scanned once to record them. Version 8 adds heading, table, and
 sheet symbols plus `references` edges for Markdown links and code-to-document
 or code-to-projection mentions. Version 9 stored newline-delimited records in
 `structural-index.jsonl`, and earlier versions one JSON document in

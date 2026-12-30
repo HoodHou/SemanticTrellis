@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   agentAsk,
@@ -30,12 +30,15 @@ import {
   startAgentBootstrap,
   syncProject,
   traceProjectStructure,
+  type TableTypes,
   type TraceMentions,
+  type TraceTypeUsers,
 } from "../application/index.js";
 import type { AuditIssue } from "../domain/model.js";
 import {
   STRUCTURAL_REFERENCE_KINDS,
   traceDirectionOf,
+  type LeftOutFiles,
   type StructuralReferenceKind,
 } from "../domain/structural.js";
 import { VERSION } from "../version.js";
@@ -68,7 +71,8 @@ Usage:
 
 Lifecycle:
   init       Create versioned project metadata and an empty curated graph, or
-             list more file types in an existing configuration.
+             list more file types in an existing configuration. Names the
+             directories with source that the configuration leaves out.
   bootstrap  Freeze the repository and start or resume full Agent-driven AI review.
   bootstrap-preview  Show the source-disclosure manifest without returning source.
   bootstrap-status  Show full-review coverage and current bootstrap stage.
@@ -81,6 +85,7 @@ Lifecycle:
   grep       Search indexed source, group hits by symbol, and deprioritize tests.
   symbols    List symbols extracted from one source file.
   trace      Walk resolved structural references around a symbol, or around the symbols that hold a text.
+             A class also lists the files that use it or one of its members.
   search-symbols  Rank structural symbols by natural-language terms and graph importance.
   ask        Return ranked symbols, callee cruxes, curated nodes, and bounded source.
   query-config  Find rows of indexed configuration tables by table, row ID, or text.
@@ -133,6 +138,36 @@ function unlistedNotice(root: string, unlistedFiles: Record<string, number> | un
     `To index them: strellis init --add-extensions "${extensions}" "${root}"`;
 }
 
+/** The excluded directories that a line of text names. */
+const EXCLUDED_DIRECTORIES_NAMED = 10;
+
+/**
+ * Names the directories that hold source files and that the configuration
+ * leaves out by their name alone, and says how to change that.
+ */
+function excludedNotice(root: string, result: LeftOutFiles): string | null {
+  const counts = Object.entries(result.excludedFiles ?? {});
+  if (counts.length === 0) return null;
+  const files = counts.reduce((total, [, count]) => total + count, 0);
+  const directories = counts
+    .slice(0, EXCLUDED_DIRECTORIES_NAMED)
+    .map(([directory, count]) => `${directory} (${count})`)
+    .join(", ");
+  const more = counts.length - EXCLUDED_DIRECTORIES_NAMED;
+  return `Not indexed: ${result.excludedFilesTruncated === true ? "at least " : ""}${files} file(s) ` +
+    "of an indexed type in directories that source.excludeDirectories excludes by name, in any letter case: " +
+    `${directories}${more > 0 ? ` and ${more} more` : ""}.\n` +
+    `To index them, remove the name from that list in "${join(root, ".semantic-trellis", "config.json")}", ` +
+    'and list by path, such as "/build" or "tools/build", each directory of that name that should stay out.';
+}
+
+/** Names the files that only the configuration keeps out of the index. */
+function printLeftOut(root: string, result: LeftOutFiles, io: CliIo): void {
+  for (const notice of [unlistedNotice(root, result.unlistedFiles), excludedNotice(root, result)]) {
+    if (notice !== null) io.out(notice);
+  }
+}
+
 // The changed files that a line of text names.
 const STALE_FILES_NAMED = 10;
 
@@ -147,6 +182,37 @@ function staleNotice(did: string, staleFiles: readonly string[] | undefined): st
 /** How many there are, and how many of them the lines below leave out. */
 function counted(listed: number, omitted: number): string {
   return `${listed + omitted}${omitted > 0 ? ` (${omitted} not listed)` : ""}`;
+}
+
+/** Who uses a type: the files that reference it or a member of it, then those that only name it. */
+function printTypeUsers(users: TraceTypeUsers, io: CliIo): void {
+  const listed = (shown: number, total: number): string => shown < total ? ` (${shown} listed)` : "";
+  io.out(
+    `Users of ${users.symbolId}, by a reference to it or to a member: ` +
+      `${users.totalReferences} references in ${users.totalFiles} files${listed(users.files.length, users.totalFiles)}.`,
+  );
+  for (const file of users.files) {
+    const uses = file.uses.map(({ member, symbolName, lines, omittedLines }) =>
+      `${member} from ${symbolName} L${lines.join(",")}${omittedLines > 0 ? `+${omittedLines}` : ""}`);
+    io.out(`  ${file.path} · ${file.references} · ${uses.join("; ")}`);
+  }
+  if (users.totalMentions === null) {
+    io.out(`Other types are named like ${users.of}, so files that only name it are not counted.`);
+    return;
+  }
+  io.out(`Files that only name it: ${users.totalMentions}${listed(users.mentions.length, users.totalMentions)}.`);
+  for (const mention of users.mentions) io.out(`  ${mention.path}:L${mention.line} · ${mention.text}`);
+}
+
+/** The classes that carry the name of a table which no code reads by it. */
+function printTableTypes(result: TableTypes, table: string, io: CliIo): void {
+  if (result.types === undefined) return;
+  const more = result.omittedTypes === undefined ? "" : ` (${result.omittedTypes} more not listed)`;
+  io.out(`No code reads a table by the name ${table}. Classes that carry it, as classes generated from tables do${more}:`);
+  for (const users of result.types) printTypeUsers(users, io);
+  io.out("For the members and the source of one: strellis trace <class>.");
+  const stale = staleNotice("Not read", result.staleFiles);
+  if (stale !== null) io.out(stale);
 }
 
 function formatIssue(issue: AuditIssue): string {
@@ -250,6 +316,11 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           : null;
         io.out(`Config: ${[result.createdConfig ? "created" : null, added].filter(Boolean).join(", ") || "unchanged"}`);
         io.out(`Graph: ${result.createdGraph ? "created" : "unchanged"}`);
+        if (!result.localStateIgnored) {
+          io.out("This tree is not in Git, so no .gitignore was written. " +
+            "Keep .semantic-trellis/local out of version control: it holds the index, which can be rebuilt.");
+        }
+        printLeftOut(result.root, result, io);
         return 0;
       }
       case "bootstrap": {
@@ -355,8 +426,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
         io.out(`Files: ${result.files}`);
         io.out(`Curated graph: ${result.nodes} nodes, ${result.edges} edges`);
         io.out(`Pending reviews: ${result.pendingReviews}`);
-        const notice = unlistedNotice(root, result.unlistedFiles);
-        if (notice !== null) io.out(notice);
+        printLeftOut(root, result, io);
         return 0;
       }
       case "structure": {
@@ -382,8 +452,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
               `${result.metrics.removedFiles} removed, ${result.metrics.resolvedFiles} re-resolved ` +
               `(${result.metrics.durationMs} ms).`,
           );
-          const notice = unlistedNotice(root, result.metrics.unlistedFiles);
-          if (notice !== null) io.out(notice);
+          printLeftOut(root, result.metrics, io);
         }
         return 0;
       }
@@ -471,8 +540,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           }
           const stale = staleNotice("Searched as on disk", result.staleFiles);
           if (stale !== null) io.out(stale);
-          const notice = unlistedNotice(rootFrom(parsed.positionals[1]), result.unlistedFiles);
-          if (notice !== null) io.out(notice);
+          printLeftOut(rootFrom(parsed.positionals[1]), result, io);
           for (const group of result.groups) {
             io.out(
               `${group.symbolName} · ${group.symbolKind} · ${group.path} · ` +
@@ -642,6 +710,10 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
             for (const suggestion of result.trace.suggestions) {
               io.out(`  Did you mean ${suggestion.symbol.qualifiedName}?`);
             }
+          }
+          for (const users of result.users ?? []) printTypeUsers(users, io);
+          if (result.omittedUsers !== undefined) {
+            io.out(`More types carry that name: ${result.omittedUsers}. Trace one by its ID for its users.`);
           }
           for (const group of result.members) {
             io.out(
@@ -839,6 +911,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           for (const reader of result.codeReaders) {
             io.out(`  ${reader.ownerName} · ${reader.path}:L${reader.line} · ${reader.reads}`);
           }
+          printTableTypes(result, result.table ?? "", io);
         }
         return 0;
       }
@@ -877,6 +950,7 @@ export async function runCli(args: string[], io: CliIo = consoleIo): Promise<num
           if (result.omittedEntries > 0) {
             io.out(`  To go on: --offset ${result.offset + result.entries.length}`);
           }
+          printTableTypes(result, result.targetFilter ?? "", io);
         }
         return 0;
       }

@@ -59,8 +59,26 @@ What the trace says about itself:
 | `ambiguous` | At least one name matched several symbols. Use the id of the one you mean |
 | `omittedSymbols` | Symbols the trace reached and did not list, farther from the focus than the listed ones |
 | `members` | What a class or table in the focus declares, by file |
+| `users` | For a class or table in the focus: the files that use it or one of its members. See below |
+| `omittedUsers` | Further classes of that name, whose users are not given. Trace the id of the one you mean |
 | `mentions` | Only for a focus without resolved callers, and for a name that no symbol carries: the lines of text that name it, grouped by the symbol they are in. `total` counts them all, and 0 means that no indexed file holds the name; `pattern` is the regular expression that was searched, which grep accepts |
 | `owner` | Only for a method with a common name and no resolved caller: how the class that declares it is used, which of its other methods are referenced and where, and which are not |
+
+An entry of `users` answers for one class. `referencedBy` leads to the class
+itself, so it leaves out the code that only calls a method of the class or
+reads a field, and that is most of it.
+
+| Field | Meaning |
+|---|---|
+| `of` | The class |
+| `totalFiles`, `totalReferences` | How many files reference the class or a member of it, and how often. The files of the class do not count |
+| `files` | The first of them, production code before tests and the most references first. `uses` holds the symbols that reference each member, written as in `referencedBy`: `{"Items.Get":["Shop.Buy:12,40"]}`. `references` is given when the file has more of them than are listed |
+| `omittedFiles` | How many of `totalFiles` are not listed. `--limit 60` lists up to 60 |
+| `totalMentions`, `mentions` | More files that only name the class, with one line of each: a field of its type, a constant that is read. Missing when another class has the same name, because the text does not say which is meant |
+| `omittedMentions` | How many of `totalMentions` are not listed |
+
+The files known to use a class are `totalFiles` and `totalMentions` together.
+With both at 0 no other indexed file names the class in its code.
 
 Mentions are text, not references: a line that names the symbol may mean
 another symbol of the same name. A method that nothing is seen to call may
@@ -86,6 +104,8 @@ What a search did not look at is in fields of its own:
 | Field | Meaning |
 |---|---|
 | `unlistedFiles` | Given when nothing matched: files of a type that the project configuration does not list, counted by extension. The text may be in one of them, so search those files directly |
+| `excludedFiles` | Given when nothing matched: files in directories that the project configuration leaves out by name, counted by directory. The text may be in one of them too |
+| `excludedFilesTruncated` | There are more such files than `excludedFiles` counts |
 | `staleFiles` | Files that changed since the index was built. Their hits are current, but a new word in them can be missed, and the symbol a hit is put under is the one that was at that line |
 | `unindexedTruncated` | With `--no-refresh`, which also searches the text files outside the index that are nearest to the root: some were left out. `--in` leaves out fewer, and `--include-unindexed` none |
 
@@ -126,6 +146,13 @@ another `query-config` on that table.
 `omittedTables`, `omittedRows`, and `omittedCodeReaders` count what matched and
 is not listed. Without them the list is complete.
 
+When no code reads a table of that name, the table can be a class, as one
+generated from a workbook is. `types` then names the classes that carry the
+name, each with its users in the form of `users` in a trace, `omittedTypes`
+counts further ones, and `hint` says what to read next. `bridges` answers a
+`--target` that nothing matches in the same way. Without `types` no class
+carries the name either.
+
 ## bridges
 
 Each of the `entries` has its `kind`, the `path` and `line` of the reference,
@@ -136,7 +163,9 @@ as `cs::Game.Unit.Hit`, `proto::CS_CAST_SKILL`, or
 counts the rest and `nextOffset` is the `--offset` that lists it. No entry
 means that no reference was recognized, not that there is none: a project can
 send, handle, or read through functions of other names, and a table that is
-looked up by a computed name, `Config[name]`, is not recognized.
+looked up by a computed name, `Config[name]`, is not recognized. A table that
+is a class is used like any other class: `types` names it, as in
+`query-config`.
 
 ## impact
 

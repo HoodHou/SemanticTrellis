@@ -360,17 +360,12 @@ describe("C# types that are declared in another type", () => {
     const shelf = extract(
       `public class Shelf {
         class Pin { }
-        void Load() {
-#if FAST
-        }
-#else
-        }
-#endif
+        void Load() { } }
         void Mark() { var pin = new Pin(); }
       }`,
     );
     const mark = shelf.symbols.find((symbol) => symbol.name === "Mark");
-    expect([mark?.qualifiedName, shelf.diagnostics.length > 0]).toEqual(["Load.Mark", true]);
+    expect([mark?.qualifiedName, shelf.diagnostics.length > 0]).toEqual(["Mark", true]);
     expect(resolveStructuralEdges({ [shelf.path]: shelf })
       .filter((edge) => edge.kind === "construct")
       .map((edge) => [edge.from, edge.to])).toEqual([

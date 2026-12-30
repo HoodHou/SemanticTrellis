@@ -7,6 +7,7 @@ import type { ConfigRowPage } from "../ports/structural-index.js";
 import { tableKeysOf } from "../structural/name-uses.js";
 import { writtenTarget } from "../structural/resolver.js";
 import { withStructuralIndex } from "./structure.js";
+import { tableTypes, type TableTypes } from "./table-types.js";
 
 /** Tables and code readers that one answer lists. */
 const TABLES_LISTED = 100;
@@ -30,7 +31,7 @@ export interface ConfigCodeReader {
   reads: string;
 }
 
-export interface ProjectConfigQueryResult {
+export interface ProjectConfigQueryResult extends TableTypes {
   table: string | null;
   rowId: string | null;
   query: string | null;
@@ -53,6 +54,8 @@ export interface ProjectConfigQueryResult {
  * Queries configuration table schemas, cross-table foreign keys, data rows
  * (by table name, exact row ID, or Chinese/English full-text search), and code
  * sites that read the matched tables, and says how much of each it left out.
+ * Where no code reads a named table, the answer holds the classes that carry
+ * its name.
  */
 export async function queryProjectConfig(
   root: string,
@@ -106,7 +109,10 @@ export async function queryProjectConfig(
           })),
         };
       });
-      return { table, rowId, query, ...found, build };
+      const types = table !== null && found.codeReaders.length === 0
+        ? await tableTypes(root, reader, table)
+        : {};
+      return { table, rowId, query, ...found, ...types, build };
     },
   );
 }

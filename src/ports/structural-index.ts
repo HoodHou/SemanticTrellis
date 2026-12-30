@@ -32,6 +32,13 @@ export interface StructuralIndexHeader {
    * the source policy does not list their extension, counted by extension.
    */
   unlistedFiles: Record<string, number>;
+  /**
+   * Those it left out because the source policy excludes a directory above
+   * them by its name, counted by directory.
+   */
+  excludedFiles: Record<string, number>;
+  /** True when there may be more of them than were counted. */
+  excludedFilesTruncated: boolean;
   /** False while a build has stored rows that it has not finished resolving. */
   complete: boolean;
 }
@@ -338,6 +345,9 @@ export interface StructuralIndexHeaderUpdate {
   sourcePolicy?: string | null | undefined;
   /** Left out when no such file was met. */
   unlistedFiles?: Record<string, number> | undefined;
+  /** Left out when no such file was met. */
+  excludedFiles?: Record<string, number> | undefined;
+  excludedFilesTruncated?: boolean | undefined;
 }
 
 /**

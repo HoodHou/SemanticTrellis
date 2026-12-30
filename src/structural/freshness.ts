@@ -1,7 +1,7 @@
 import { extname } from "node:path";
 
 export const EXTRACTOR_FINGERPRINT = [
-  "csharp:ast-grep-napi-0.45.1-csharp-0.0.6-v7",
+  "csharp:ast-grep-napi-0.45.1-csharp-0.0.6-v8",
   "csv-config:csv-config-v1",
   "erlang:erlang-v4",
   "lua:ast-grep-napi-0.45.1-lua-0.0.7-v7",

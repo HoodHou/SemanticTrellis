@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.21.0 - 2026-12-30
+
+### Added
+
+- A trace of a class says who uses it. `users` names the files that reference
+  the class or one of its members, with the number of all of them, and the
+  files that only name it. The callers of a class are its constructions and
+  base classes, so a trace named none of the 667 files of a private C# project
+  that use one static class. The CLI prints the users, and they are in the
+  JSON of `strellis trace` and of `semantic_trellis_trace`. A `limit` other
+  than the default lists as many files as it says. See ADR 0063.
+- When no code reads a table by its name, `query-config` and `bridges` name in
+  `types` the classes that carry the name, each with its users. The tables of
+  that project are generated classes, and both reads returned empty lists for
+  them. See ADR 0063.
+- `strellis init`, `strellis structure`, and `strellis status` name the
+  directories that hold files of an indexed type and are left out by their
+  name alone, and say how to index them. The default name `build` hid 39
+  source files of that project in directories called `Build`, without a word. A
+  search without a hit counts such files in `excludedFiles`, and `symbols` and
+  `impact` name the directory of a file that is left out. See ADR 0065.
+
+### Fixed
+
+- A pointer that is cast and followed, as in `ready ? *(int*)p : 0`, or an
+  `#if` around a part of a statement, such as an `else if`, made the C# reader
+  lose the namespace of a class and the members after it. In that project 41
+  files lost a namespace or a type and 5 still do. 10,471 more references lead
+  to a declaration, 8,940 of them to the base class of its tables. A statement
+  is no longer taken for a function called `if`. See ADR 0064.
+- An entry of `source.excludeDirectories` with a slash at its start, such as
+  `/build`, is the directory in the root. It left out every directory of that
+  name. See ADR 0065.
+- `strellis init` writes no `.gitignore` in a tree that is not in Git, and says
+  what to keep out of version control. See ADR 0065.
+
+### Changed
+
+- A trace of a class is longer by its users. For the 300 classes with the most
+  users in that project the median is 18,859 characters, where it was 15,773,
+  and for a random class 5,352, where it was 4,676. The tool list of query mode
+  has 6,972 characters where it had 6,721.
+- The first read after the upgrade reads every C# file again once. In that
+  project, with 6,621 of them, this takes two minutes. A host that reads with
+  `--no-refresh` gets the users of a class from the old index too, and what the
+  C# reader had lost only after `strellis structure` has run.
+
 ## 0.20.0 - 2026-12-30
 
 ### Added
