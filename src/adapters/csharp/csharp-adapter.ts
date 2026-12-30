@@ -13,8 +13,9 @@ import type {
 import type { LanguageAdapter, LanguageExtractionInput } from "../../ports/language-adapter.js";
 import { ensureAstGrepLanguages } from "../ast-grep-runtime.js";
 import { compactPrefix } from "../compact-text.js";
+import { withReadablePointers, withWholeSections } from "./readable-source.js";
 
-const VERSION = "ast-grep-napi-0.45.1-csharp-0.0.6-v7";
+const VERSION = "ast-grep-napi-0.45.1-csharp-0.0.6-v8";
 const EXTENSIONS = new Set([".cs"]);
 
 /** A syntax node with the range read once; every range read crosses into native code. */
@@ -33,6 +34,8 @@ interface DeclarationCandidate {
   /** The type a field, property, or event is declared with, when it names one. */
   valueType: string | null;
   opensScope: boolean;
+  /** A statement that was read as a declaration; see `isMisread`. */
+  misread: boolean;
   startOffset: number;
   endOffset: number;
 }
@@ -162,6 +165,69 @@ function safeField(node: SgNode, name: string): SgNode | null {
   }
 }
 
+// A name is one of these words only behind an `@`.
+const RESERVED_WORDS = new Set((
+  "abstract as base bool break byte case catch char checked class const continue decimal default " +
+  "delegate do double else enum event explicit extern false finally fixed float for foreach goto if " +
+  "implicit in int interface internal is lock long namespace new null object operator out override " +
+  "params private protected public readonly ref return sbyte sealed short sizeof stackalloc static " +
+  "string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using virtual " +
+  "void volatile while"
+).split(" "));
+
+/** The name of a declaration as it is written, with the `@` of `@event`. */
+function writtenName(node: SgNode): string | null {
+  return safeField(node, "name")?.text().trim() || null;
+}
+
+function withoutAt(name: string): string {
+  return name.replace(/^@/, "");
+}
+
+/**
+ * Whether what is written as the name of a declaration shows that it is a
+ * statement in truth. Where the grammar cannot place a statement it takes one
+ * for a declaration, `else if (ready) { … }` for a function `if` that returns
+ * an `else`.
+ */
+function isMisread(written: string | null): boolean {
+  return written !== null && RESERVED_WORDS.has(written);
+}
+
+interface SyntaxTree {
+  root: SgNode;
+  byKind: NodesByKind;
+}
+
+function parseTree(source: string): SyntaxTree {
+  const root = parse("csharp", source).root();
+  return { root, byKind: collectNodes(root) };
+}
+
+function problemsIn({ byKind }: SyntaxTree): number {
+  const misread = ["method_declaration", "local_function_statement", "constructor_declaration"]
+    .flatMap((kind) => nodesOf(byKind, kind))
+    .filter(({ node }) => isMisread(writtenName(node)));
+  return nodesOf(byKind, ERROR_KIND).length + misread.length;
+}
+
+/**
+ * The tree of a file, with every node at its position in the file. Where parts
+ * were not understood, the file is read once more without the `#if` sections
+ * that may be the reason, and the better reading counts.
+ */
+function readTree(source: string): SyntaxTree {
+  const readable = withReadablePointers(source);
+  const tree = parseTree(readable);
+  if (!/^[ \t]*#[ \t]*if\b/m.test(readable)) return tree;
+  const problems = problemsIn(tree);
+  if (problems === 0) return tree;
+  const whole = withWholeSections(readable);
+  if (whole === readable) return tree;
+  const second = parseTree(whole);
+  return problemsIn(second) < problems ? second : tree;
+}
+
 const SIGNATURE_LIMIT = 320;
 
 // The signature is the declaration text up to and including its first "{" or
@@ -218,8 +284,8 @@ function isPartialDeclaration(node: SgNode): boolean {
 }
 
 function nameField(node: SgNode): string | null {
-  const name = safeField(node, "name")?.text().trim();
-  return name ? name.replace(/^@/, "") : null;
+  const written = writtenName(node);
+  return written === null ? null : withoutAt(written);
 }
 
 function operatorName(node: SgNode): string {
@@ -237,7 +303,8 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
   const candidates: DeclarationCandidate[] = [];
   for (const declaration of DECLARATIONS) {
     for (const { node, range } of nodesOf(byKind, declaration.astKind)) {
-      const name = declaration.fixedName ?? nameField(node);
+      const written = writtenName(node);
+      const name = declaration.fixedName ?? (written === null ? null : withoutAt(written));
       if (name === null) continue;
       candidates.push({
         node,
@@ -250,6 +317,7 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
           ? declaredTypeName(safeField(node, "type"))
           : null,
         opensScope: declaration.opensScope,
+        misread: isMisread(written),
         startOffset: range.start.index,
         endOffset: range.end.index,
       });
@@ -266,6 +334,7 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
       kind: "operator",
       valueType: null,
       opensScope: true,
+      misread: false,
       startOffset: range.start.index,
       endOffset: range.end.index,
     });
@@ -280,6 +349,7 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
       kind: "operator",
       valueType: null,
       opensScope: true,
+      misread: false,
       startOffset: range.start.index,
       endOffset: range.end.index,
     });
@@ -309,17 +379,18 @@ function collectDeclarations(byKind: NodesByKind): DeclarationCandidate[] {
           }
         }
         if (nested) continue;
-        const name = nameField(variable);
-        if (name === null) continue;
+        const written = writtenName(variable);
+        if (written === null) continue;
         candidates.push({
           node: variable,
           range,
           signatureNode: declaration.node,
           signatureRange: declaration.range,
-          name,
+          name: withoutAt(written),
           kind: symbolKind,
           valueType,
           opensScope: true,
+          misread: isMisread(written),
           startOffset: range.start.index,
           endOffset: range.end.index,
         });
@@ -354,6 +425,17 @@ function buildSymbols(
       active.pop();
     }
     const parent = active.at(-1);
+    if (candidate.misread) {
+      // What the statement holds belongs to the declaration around it. It is a
+      // scope of its own for the names it declares.
+      if (parent !== undefined) {
+        const { startOffset, endOffset } = candidate;
+        const scope = { startOffset, endOffset, names: parent.names, symbol: parent.symbol };
+        scopes.push(scope);
+        active.push(scope);
+      }
+      continue;
+    }
     const names = [...(parent?.names ?? []), candidate.name];
     const qualifiedName = names.join(".");
     const duplicateKey = `${candidate.kind}:${qualifiedName}`;
@@ -475,6 +557,8 @@ function invocationTarget(node: SgNode): InvocationTarget | null {
   if (functionNode === null) return null;
   const kind = functionNode.kind();
   if (kind === "identifier" || kind === "generic_name") {
+    // `if (…)` where the grammar expected an expression.
+    if (RESERVED_WORDS.has(functionNode.text())) return null;
     const name = simpleNameFromText(functionNode.text());
     return name === null ? null : { name, qualifier: null, receiver: null };
   }
@@ -1036,7 +1120,7 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
 
   extract(input: LanguageExtractionInput): FileContribution {
     ensureAstGrepLanguages();
-    const root = parse("csharp", input.source).root();
+    const { root, byKind } = readTree(input.source);
     const rootRange = root.range();
     const fileSymbol: StructuralSymbol = {
       id: `${input.path}#file`,
@@ -1055,7 +1139,6 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       callArity: null,
       partial: false,
     };
-    const byKind = collectNodes(root);
     const aliases = collectAliases(byKind);
     const declarations = collectDeclarations(byKind);
     for (const declaration of declarations) declaration.valueType = withoutAlias(declaration.valueType, aliases);

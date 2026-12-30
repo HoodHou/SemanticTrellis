@@ -25,7 +25,7 @@ strellis trace <name> [repository] --agent [--also <name>]... [--direction incom
 | `--direction` | `both` | `incoming` for callers only, `outgoing` for callees only |
 | `--also` | none | Repeat up to seven times for related names or ids in the same trace. The budgets are shared. |
 | `--depth` | 2 | Levels on each side of the focus |
-| `--limit` | 30 | Symbols to list, nearest to the focus first |
+| `--limit` | 30 | Symbols to list, nearest to the focus first. Another number is also the number of files that `users` lists for a class; by default those are up to 20, or the first 8 of more |
 | `--no-body` | off | Leave out source |
 | `--max-source-characters` | 8,000 | Budget for all returned source |
 
@@ -91,7 +91,8 @@ the tables are listed, and no rows. Twenty rows by default.
 
 The name of a table is found in either spelling, `shop_item` or `ShopItem`,
 and with it the code that reads the table. A search by `--id` or `--query`
-lists the tables of the rows it found and no others.
+lists the tables of the rows it found and no others. Where no code reads a
+table of that name, the classes that carry the name are given in `types`.
 
 ## bridges
 

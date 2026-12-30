@@ -187,9 +187,24 @@ in a string, and for a configuration table the code that reads it. For a
 deleted file it lists what still uses it. Write a list of paths in quotes:
 PowerShell splits it at the commas otherwise.
 
+A `trace` of a class names the files that use it, through a member too, and
+says how many there are:
+
+```text
+$ strellis trace Prices
+Trace "Prices": 1 symbols, 0 edges.
+Users of cs/Prices.cs#class:Game.Prices, by a reference to it or to a member: 4 references in 2 files.
+  cs/Shop.cs · 3 · Of from Game.Shop.Buy L5; Tax from Game.Shop.Buy L5; Of from Game.Shop.Sell L6
+  cs/Bill.cs · 1 · Of from Game.Bill.Total L5
+Files that only name it: 1.
+  cs/Catalog.cs:L5 · public System.Type Source = typeof(Prices);
+```
+
 A project keeps the list of file types that `strellis init` wrote for it.
 After an upgrade that reads more types, `strellis status` names the ones that
-the project does not list yet, with the command that adds them.
+the project does not list yet, with the command that adds them. It also names
+the directories that hold source and are left out because of their name, such
+as a feature called `Build`.
 
 The full AI bootstrap is Agent-driven: preview the disclosure set, obtain user
 approval, review every frozen source chunk, roll those summaries up per file,

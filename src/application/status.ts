@@ -1,4 +1,5 @@
 import { agentBootstrapStatus, type AgentBootstrapStage } from "../domain/agent-bootstrap.js";
+import type { LeftOutFiles } from "../domain/structural.js";
 import { loadAgentBootstrapSession } from "../infrastructure/agent-bootstrap-store.js";
 import {
   loadConfig,
@@ -6,9 +7,9 @@ import {
   loadReviewQueue,
   loadSnapshot,
 } from "../infrastructure/project-store.js";
-import { withStoredStructuralIndex } from "./structure.js";
+import { leftOutFiles, withStoredStructuralIndex } from "./structure.js";
 
-export interface ProjectStatus {
+export interface ProjectStatus extends LeftOutFiles {
   projectId: string;
   bootstrapped: boolean;
   aiBootstrapped: boolean;
@@ -17,18 +18,13 @@ export interface ProjectStatus {
   nodes: number;
   edges: number;
   pendingReviews: number;
-  /**
-   * Files that an adapter reads and that `source.extensions` keeps out of the
-   * structural index, counted by extension at its last scan. Left out when
-   * there are none.
-   */
-  unlistedFiles?: Record<string, number> | undefined;
 }
 
 /** What the last scan left out. The index is disposable, so a broken one says nothing. */
-async function storedUnlistedFiles(root: string): Promise<Record<string, number>> {
+async function storedLeftOutFiles(root: string): Promise<LeftOutFiles> {
   try {
-    return await withStoredStructuralIndex(root, (index) => index?.header().unlistedFiles ?? {});
+    return await withStoredStructuralIndex(root, (index) =>
+      index === null ? {} : leftOutFiles(index.header()));
   } catch {
     return {};
   }
@@ -41,7 +37,6 @@ export async function projectStatus(root: string): Promise<ProjectStatus> {
   const queue = await loadReviewQueue(root);
   const bootstrapSession = await loadAgentBootstrapSession(root);
   const bootstrapStatus = bootstrapSession === null ? null : agentBootstrapStatus(bootstrapSession);
-  const unlistedFiles = await storedUnlistedFiles(root);
   return {
     projectId: config.projectId,
     bootstrapped: snapshot !== null,
@@ -51,6 +46,6 @@ export async function projectStatus(root: string): Promise<ProjectStatus> {
     nodes: graph.nodes.length,
     edges: graph.edges.length,
     pendingReviews: queue.items.length,
-    ...(Object.keys(unlistedFiles).length > 0 ? { unlistedFiles } : {}),
+    ...await storedLeftOutFiles(root),
   };
 }

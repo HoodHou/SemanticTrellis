@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -113,8 +113,8 @@ describe("project workflow", () => {
     expect(audit.warnings).toBe(0);
     expect(audit.information).toBe(0);
 
-    const gitignore = await readFile(join(root, ".gitignore"), "utf8");
-    expect(gitignore).toContain("/.semantic-trellis/local/");
+    // Nothing of this needs Git, and without it no ignore file is written.
+    expect(await readdir(root)).not.toContain(".gitignore");
   });
 
   it("invalidates curation tokens only when selected review entries change", async () => {

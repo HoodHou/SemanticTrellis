@@ -6,15 +6,17 @@ import { extname, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
   compileDirectoryExclusions,
+  directoryExcludedByName,
   isPathExcludedByDirectory,
   type DirectoryExclusionRules,
 } from "../domain/config.js";
-import { ignoredBy, type IgnoreScope } from "../domain/ignore-rules.js";
+import { ignoredBy } from "../domain/ignore-rules.js";
 import type { FileRecord, SourcePolicy } from "../domain/model.js";
 import {
   IGNORE_RULE_FILES,
   ignoreScopeOf,
   walkSourceTree,
+  type SourceTreeDirectory,
   type SourceTreeStamp,
 } from "./source-tree-stamp.js";
 import { decodeSourceText } from "./text-decoder.js";
@@ -27,6 +29,14 @@ const METADATA_CONCURRENCY = 32;
 const LISTING_CONCURRENCY = 16;
 /** Directories listed before it is looked whether enough files were found. */
 const LISTING_BATCH = 64;
+/**
+ * Directories read without Git to count what the excluded ones hold: in one
+ * of them, whose first levels show what it is, and in all of them together.
+ */
+const READ_IN_ONE_EXCLUDED = 100;
+const READ_IN_ALL_EXCLUDED = 1_000;
+/** Excluded directories that a scan names. */
+const EXCLUDED_NAMED = 20;
 
 interface Candidate {
   absolutePath: string;
@@ -56,6 +66,15 @@ interface ScanPolicy {
   stamped: (name: string) => boolean;
   /** Counts, by extension, the files that only their extension keeps out. */
   unlisted: Map<string, number>;
+  /** Collects what the names of directories keep out, when the caller asks for it. */
+  excluded: ExcludedFiles | null;
+}
+
+interface ExcludedFiles {
+  /** How many files the scan would take from each directory that its name excludes. */
+  counts: Map<string, number>;
+  /** The excluded directories that a walk met, in no defined order. */
+  met: SourceTreeDirectory[];
 }
 
 function scanPolicy(
@@ -63,6 +82,7 @@ function scanPolicy(
   sourcesOnly: boolean,
   include: ((relativePath: string) => boolean) | null = null,
   stamped: (name: string) => boolean = () => false,
+  excluded: ExcludedFiles | null = null,
 ): ScanPolicy {
   return {
     excludedDirectories: compileDirectoryExclusions(policy.excludeDirectories),
@@ -73,6 +93,7 @@ function scanPolicy(
     include,
     stamped,
     unlisted: new Map(),
+    excluded,
   };
 }
 
@@ -92,7 +113,21 @@ function wanted(relativePath: string, policy: ScanPolicy): boolean {
     policy.unlisted.set(extension, (policy.unlisted.get(extension) ?? 0) + 1);
     return false;
   }
+  return included(relativePath, policy);
+}
+
+function included(relativePath: string, policy: ScanPolicy): boolean {
   return policy.include === null || policy.include(relativePath);
+}
+
+/** Counts a file that Git names for the directory whose name keeps it out. */
+function countExcluded(relativePath: string, policy: ScanPolicy): void {
+  if (policy.excluded === null || !extensionAllowed(relativePath, policy)) return;
+  if (!included(relativePath, policy)) return;
+  const directory = directoryExcludedByName(relativePath, policy.excludedDirectories);
+  if (directory === null) return;
+  const { counts } = policy.excluded;
+  counts.set(directory, (counts.get(directory) ?? 0) + 1);
 }
 
 function isMissing(error: unknown): boolean {
@@ -126,7 +161,10 @@ async function collectGitCandidates(
   const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
   const candidates = await mapWithConcurrency(paths, METADATA_CONCURRENCY, async (gitPath): Promise<Candidate | null> => {
     const relativePath = toPosixPath(gitPath);
-    if (!directoryAllowed(relativePath, policy)) return null;
+    if (!directoryAllowed(relativePath, policy)) {
+      countExcluded(relativePath, policy);
+      return null;
+    }
     if (!wanted(relativePath, policy)) return null;
     const absolutePath = resolve(root, gitPath);
     if (absolutePath !== root && !absolutePath.startsWith(rootPrefix)) return null;
@@ -183,6 +221,7 @@ async function walkWantedFiles(root: string, policy: ScanPolicy): Promise<Walked
       if (isPathExcludedByDirectory(relativePath, policy.excludedDirectories)) return;
       if (entry.isFile() && wanted(relativePath, policy)) found.push({ absolutePath, relativePath });
     },
+    onExcluded: (directory) => policy.excluded?.met.push(directory),
   });
   // Only a walk with a directory limit returns null.
   if (tree === null) throw new Error("The source tree could not be walked: " + root);
@@ -257,6 +296,20 @@ export interface RepositoryScan {
    * the source policy does not list it. Counted by name alone.
    */
   unlisted: ReadonlyMap<string, number>;
+  /** Given when the scan was to count them. */
+  excluded?: ExcludedSources | undefined;
+}
+
+/** What the names in `source.excludeDirectories` keep out. */
+export interface ExcludedSources {
+  /**
+   * How many files the scan would otherwise take from each directory, the
+   * outermost one that a name excludes, and counted by name alone. First come
+   * the directories that a tool less likely made.
+   */
+  files: Record<string, number>;
+  /** There may be more: a directory was not read to its end, or some are not listed. */
+  truncated: boolean;
 }
 
 export interface RepositoryInventoryArtifact {
@@ -291,6 +344,8 @@ export interface RepositoryScanOptions {
    * gets the same digest while the tree keeps its shape.
    */
   stampIndexable?: ((name: string) => boolean) | undefined;
+  /** Count what the names of excluded directories keep out. */
+  countExcluded?: boolean | undefined;
 }
 
 function mustHash(path: string, option: RepositoryScanOptions["forceHash"]): boolean {
@@ -355,7 +410,13 @@ export async function scanRepositoryDetailed(
 ): Promise<RepositoryScan> {
   const absoluteRoot = resolve(root);
   // Paths the scan does not want are dropped before their metadata is read.
-  const prepared = scanPolicy(policy, true, options.include ?? null, options.stampIndexable);
+  const prepared = scanPolicy(
+    policy,
+    true,
+    options.include ?? null,
+    options.stampIndexable,
+    options.countExcluded === true ? { counts: new Map(), met: [] } : null,
+  );
   const discovered = await discoverCandidates(absoluteRoot, prepared);
   const candidates = discovered.candidates.filter(
     (candidate) => candidate.size <= policy.maxFileBytes,
@@ -399,6 +460,9 @@ export async function scanRepositoryDetailed(
     sources,
     tree: discovered.tree,
     unlisted: prepared.unlisted,
+    ...(prepared.excluded === null
+      ? {}
+      : { excluded: await excludedSources(absoluteRoot, prepared, prepared.excluded) }),
   };
 }
 
@@ -439,27 +503,27 @@ function nearestFirst(left: readonly string[], right: readonly string[]): number
   return 0;
 }
 
-interface ListedDirectory {
-  /** Repository-relative with forward slashes; empty for the root. */
-  relative: string;
-  scope: IgnoreScope | null;
+/** Which entries of a directory a listing takes, by their repository-relative paths. */
+interface ListingRules {
+  file: (path: string) => boolean;
+  directory: (path: string) => boolean;
 }
 
 interface DirectoryListing {
   files: string[];
-  directories: ListedDirectory[];
+  directories: SourceTreeDirectory[];
   readable: boolean;
 }
 
 /**
- * The wanted files of one directory and the directories to list next, both in
- * order of their names. It leaves out what a scan without Git leaves out.
+ * The files of one directory that the rules take and the directories to list
+ * next, both in order of their names. It leaves out what the ignore files of
+ * the tree name, as a scan without Git does.
  */
 async function listDirectory(
   root: string,
-  directory: ListedDirectory,
-  policy: ScanPolicy,
-  prefix: string | null,
+  directory: SourceTreeDirectory,
+  rules: ListingRules,
 ): Promise<DirectoryListing> {
   const absolute = resolve(root, directory.relative);
   let entries: Dirent[];
@@ -474,22 +538,112 @@ async function listDirectory(
     ? directory.scope
     : await ignoreScopeOf(absolute, directory.relative, present, directory.scope);
   const files: string[] = [];
-  const directories: ListedDirectory[] = [];
+  const directories: SourceTreeDirectory[] = [];
   entries.sort((left, right) => (left.name < right.name ? -1 : 1));
   for (const entry of entries) {
     const path = directory.relative === "" ? entry.name : `${directory.relative}/${entry.name}`;
-    const below = prefix === null || path === prefix || path.startsWith(`${prefix}/`);
-    if (entry.isDirectory()) {
-      if (!below && !prefix.startsWith(`${path}/`)) continue;
-    } else if (!entry.isFile() || !below || !wanted(path, policy)) {
-      continue;
-    }
-    if (!directoryAllowed(path, policy)) continue;
+    if (!(entry.isDirectory() ? rules.directory(path) : entry.isFile() && rules.file(path))) continue;
     if (scope !== null && ignoredBy(scope, path, entry.isDirectory())) continue;
     if (entry.isDirectory()) directories.push({ relative: path, scope });
     else files.push(path);
   }
   return { files, directories, readable: true };
+}
+
+/**
+ * Counts the files in the excluded directories that a walk met. They can hold
+ * more than the rest of the tree, so only their first levels are read.
+ *
+ * Returns whether one of them was not read to its end.
+ */
+async function countInExcluded(
+  root: string,
+  policy: ScanPolicy,
+  { counts, met }: ExcludedFiles,
+): Promise<boolean> {
+  const { excludedDirectories } = policy;
+  let truncated = false;
+  let budget = READ_IN_ALL_EXCLUDED;
+  const directories = met
+    .filter(({ relative }) => directoryExcludedByName(`${relative}/`, excludedDirectories) === relative)
+    .sort(({ relative: left }, { relative: right }) =>
+      asATool(left, excludedDirectories) - asATool(right, excludedDirectories) || (left < right ? -1 : 1));
+  for (const directory of directories) {
+    const inside = (path: string): boolean =>
+      directoryExcludedByName(path, excludedDirectories) === directory.relative;
+    const rules: ListingRules = {
+      file: (path) => extensionAllowed(path, policy) && included(path, policy) && inside(path),
+      directory: (path) => inside(`${path}/`),
+    };
+    let files = 0;
+    let room = Math.min(READ_IN_ONE_EXCLUDED, budget);
+    const pending = [directory];
+    while (pending.length > 0 && room > 0) {
+      const batch = pending.splice(0, Math.min(LISTING_CONCURRENCY, room));
+      room -= batch.length;
+      budget -= batch.length;
+      const listings = await Promise.all(batch.map((next) => listDirectory(root, next, rules)));
+      for (const listing of listings) {
+        files += listing.files.length;
+        for (const next of listing.directories) pending.push(next);
+      }
+    }
+    if (files > 0) counts.set(directory.relative, files);
+    if (pending.length > 0) truncated = true;
+  }
+  return truncated;
+}
+
+/**
+ * 1 for an excluded directory whose name is written as the configuration
+ * writes it, else 0, so that a sort puts the others first. A tool names its
+ * directory the same way every time, and so does the configuration: `build`
+ * is what a build leaves behind, `Build` what somebody called a part of the
+ * program.
+ */
+function asATool(path: string, rules: DirectoryExclusionRules): number {
+  return Number(rules.written.has(path.split("/").at(-1) ?? ""));
+}
+
+async function excludedSources(
+  root: string,
+  policy: ScanPolicy,
+  excluded: ExcludedFiles,
+): Promise<ExcludedSources> {
+  const unread = await countInExcluded(root, policy, excluded);
+  const rules = policy.excludedDirectories;
+  const directories = [...excluded.counts].sort(([left, leftFiles], [right, rightFiles]) =>
+    asATool(left, rules) - asATool(right, rules) || rightFiles - leftFiles || (left < right ? -1 : 1));
+  return {
+    files: Object.fromEntries(directories.slice(0, EXCLUDED_NAMED)),
+    truncated: directories.length > 0 && (unread || directories.length > EXCLUDED_NAMED),
+  };
+}
+
+/**
+ * Says what the names in `source.excludeDirectories` keep out of a
+ * repository, as a scan does. No file is read, not even its metadata.
+ */
+export async function scanExcludedSources(
+  root: string,
+  source: SourcePolicy,
+  options: Pick<RepositoryFileListOptions, "include" | "git">,
+): Promise<ExcludedSources> {
+  const absoluteRoot = resolve(root);
+  const excluded: ExcludedFiles = { counts: new Map(), met: [] };
+  const policy = scanPolicy(source, true, options.include, undefined, excluded);
+  const gitPaths = options.git === false ? null : await gitVisiblePaths(absoluteRoot);
+  if (gitPaths === null) {
+    await walkSourceTree(absoluteRoot, {
+      excludeDirectories: source.excludeDirectories,
+      indexable: () => false,
+      ignoreFiles: true,
+      onExcluded: (directory) => excluded.met.push(directory),
+    });
+  } else {
+    for (const path of gitPaths) countExcluded(toPosixPath(path), policy);
+  }
+  return excludedSources(absoluteRoot, policy, excluded);
 }
 
 /**
@@ -512,15 +666,19 @@ export async function listRepositoryFiles(
     options.include,
   );
   const prefix = options.pathPrefix ?? null;
+  const below = (path: string): boolean =>
+    prefix === null || path === prefix || path.startsWith(`${prefix}/`);
+  const rules: ListingRules = {
+    file: (path) => below(path) && wanted(path, policy) && directoryAllowed(path, policy),
+    directory: (path) =>
+      (below(path) || prefix?.startsWith(`${path}/`) === true) && directoryAllowed(path, policy),
+  };
   const limit = options.limit ?? Number.POSITIVE_INFINITY;
 
   const gitPaths = options.git === false ? null : await gitVisiblePaths(absoluteRoot);
   if (gitPaths !== null) {
     const paths = [...new Set(gitPaths.map(toPosixPath))]
-      .filter((path) =>
-        (prefix === null || path === prefix || path.startsWith(`${prefix}/`)) &&
-        wanted(path, policy) &&
-        directoryAllowed(path, policy))
+      .filter(rules.file)
       .map((path) => path.split("/"))
       .sort(nearestFirst)
       .map((parts) => parts.join("/"));
@@ -529,14 +687,14 @@ export async function listRepositoryFiles(
 
   const paths: string[] = [];
   let complete = true;
-  let level: ListedDirectory[] = [{ relative: "", scope: null }];
+  let level: SourceTreeDirectory[] = [{ relative: "", scope: null }];
   while (level.length > 0) {
-    const next: ListedDirectory[] = [];
+    const next: SourceTreeDirectory[] = [];
     for (let start = 0; start < level.length; start += LISTING_BATCH) {
       const listings = await mapWithConcurrency(
         level.slice(start, start + LISTING_BATCH),
         LISTING_CONCURRENCY,
-        (directory) => listDirectory(absoluteRoot, directory, policy, prefix),
+        (directory) => listDirectory(absoluteRoot, directory, rules),
       );
       for (const listing of listings) {
         for (const path of listing.files) paths.push(path);

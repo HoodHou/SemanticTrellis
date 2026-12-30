@@ -88,6 +88,15 @@ export function asGraphPatch(value: z.infer<typeof graphPatchSchema>): GraphPatc
   return value;
 }
 
+/** The files that only the project configuration keeps out of the index. */
+const leftOutFilesShape = {
+  /** By extension: those of a type that `source.extensions` does not list. */
+  unlistedFiles: z.record(z.string(), z.number().int().positive()).optional(),
+  /** By directory: those below one that `source.excludeDirectories` leaves out by its name. */
+  excludedFiles: z.record(z.string(), z.number().int().positive()).optional(),
+  excludedFilesTruncated: z.literal(true).optional(),
+};
+
 export const statusOutputSchema = z.object({
   projectId: z.string(),
   bootstrapped: z.boolean(),
@@ -102,7 +111,7 @@ export const statusOutputSchema = z.object({
   nodes: z.number().int().nonnegative(),
   edges: z.number().int().nonnegative(),
   pendingReviews: z.number().int().nonnegative(),
-  unlistedFiles: z.record(z.string(), z.number().int().positive()).optional(),
+  ...leftOutFilesShape,
 });
 
 export const graphOutputSchema = z.object({
@@ -316,7 +325,7 @@ export const structuralBuildMetricsSchema = z.object({
   ambiguousReferences: z.number().int().nonnegative(),
   unknownReceiverReferences: z.number().int().nonnegative(),
   durationMs: z.number().nonnegative(),
-  unlistedFiles: z.record(z.string(), z.number().int().positive()).optional(),
+  ...leftOutFilesShape,
 });
 
 /** Given when the index was read as it is stored, because its folder cannot be written. */
@@ -342,7 +351,7 @@ export const structuralGrepOutputSchema = z.object({
   readOnlyIndex: readOnlyIndexSchema,
   ...staleFilesShape,
   unindexedTruncated: z.literal(true).optional(),
-  unlistedFiles: z.record(z.string(), z.number().int().positive()).optional(),
+  ...leftOutFilesShape,
   groups: z.array(
     z.object({
       symbol: z.string(),
@@ -415,6 +424,42 @@ const traceMentionsSchema = searchedPatternSchema.extend({
   narrower: searchedPatternSchema.optional(),
 });
 
+/**
+ * Who uses a class or table: the files that reference it or a member of it,
+ * then those that only name it. The totals count the files that are not
+ * listed too.
+ */
+const typeUsersSchema = z.object({
+  of: z.string(),
+  totalFiles: z.number().int().nonnegative(),
+  totalReferences: z.number().int().nonnegative(),
+  files: z.array(z.object({
+    path: z.string(),
+    // Given only when the file holds more references than the listed lines.
+    references: z.number().int().positive().optional(),
+    // By the name of the member, or of the type itself: `<symbol>:<line>`.
+    uses: z.record(z.string(), z.array(z.string())),
+  })),
+  omittedFiles: z.number().int().positive().optional(),
+  // Left out when the name stands for another type too.
+  totalMentions: z.number().int().nonnegative().optional(),
+  mentions: z.array(z.object({
+    path: z.string(),
+    line: z.number().int().positive(),
+    text: z.string(),
+  })).optional(),
+  omittedMentions: z.number().int().positive().optional(),
+});
+
+/** Given when no code reads a table by the name that was asked for, and classes carry it. */
+const tableTypesShape = {
+  hint: z.string().optional(),
+  types: z.array(typeUsersSchema).optional(),
+  omittedTypes: z.number().int().positive().optional(),
+  staleFiles: z.array(z.string()).optional(),
+  omittedStaleFiles: z.number().int().positive().optional(),
+};
+
 export const structuralTraceOutputSchema = z.object({
   trace: z.object({
     dispatchCandidate: z.object({
@@ -438,6 +483,10 @@ export const structuralTraceOutputSchema = z.object({
     symbols: z.array(compactTraceSymbolSchema),
     // Given only when the trace reached more symbols than `limit` lists.
     omittedSymbols: z.number().int().positive().optional(),
+    // Given for a class or table in the focus whose callers were asked for.
+    users: z.array(typeUsersSchema).optional(),
+    // Further types in the focus: a name that more than eight of them carry.
+    omittedUsers: z.number().int().positive().optional(),
     // Given for a class or table in the focus, unless its source shows them.
     members: z.array(z.object({
       path: z.string(),
@@ -525,6 +574,7 @@ export const queryConfigOutputSchema = z.object({
     line: z.number().int().positive(),
     reads: z.string(),
   })),
+  ...tableTypesShape,
   refreshed: compactRefreshSchema.optional(),
   readOnlyIndex: readOnlyIndexSchema,
 });
@@ -545,6 +595,7 @@ export const bridgesOutputSchema = z.object({
     targetQualifier: z.string().nullable(),
     line: z.number().int().positive(),
   })),
+  ...tableTypesShape,
   refreshed: compactRefreshSchema.optional(),
   readOnlyIndex: readOnlyIndexSchema,
 });

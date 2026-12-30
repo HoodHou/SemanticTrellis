@@ -1,3 +1,4 @@
+import { compileDirectoryExclusions, isPathExcludedByDirectory } from "../domain/config.js";
 import { curatedContextForPaths, type CuratedPathContext } from "../domain/query.js";
 import type {
   StructuralBuildMetrics,
@@ -16,7 +17,7 @@ import {
   withoutComments,
   type NamingLine,
 } from "../structural/comments.js";
-import { unlistedExtension } from "../structural/freshness.js";
+import { pathMayHaveStructure, unlistedExtension } from "../structural/freshness.js";
 import {
   filesHoldingNames,
   isTableDeclared,
@@ -203,13 +204,28 @@ function mentionsOf(uses: ReadonlyArray<readonly [string, FileUse]>): ImpactMent
   return [...byFile.values()].sort((left, right) => left.path.localeCompare(right.path));
 }
 
-/** The extensions of the paths that only the project configuration keeps out of the index. */
-async function unlistedExtensions(root: string, paths: readonly string[]): Promise<string[]> {
+/** What in the project configuration keeps some of the paths out of the index, in sentences. */
+async function keptOutBy(root: string, paths: readonly string[]): Promise<string[]> {
   try {
-    const { extensions } = (await loadConfig(root)).source;
-    return [...new Set(paths.map((path) => unlistedExtension(path, extensions)))]
+    const { extensions, excludeDirectories } = (await loadConfig(root)).source;
+    const unlisted = [...new Set(paths.map((path) => unlistedExtension(path, extensions)))]
       .filter((extension) => extension !== null)
       .sort();
+    const rules = compileDirectoryExclusions(excludeDirectories);
+    const excluded = [...new Set(paths.filter(pathMayHaveStructure).map((path) => {
+      const parts = path.split("/");
+      const depth = parts.findIndex((_, index) =>
+        isPathExcludedByDirectory(parts.slice(0, index + 1).join("/"), rules));
+      return depth < 0 ? null : parts.slice(0, depth + 1).join("/");
+    }))].filter((directory) => directory !== null);
+    return [
+      ...(unlisted.length > 0
+        ? [`The project configuration does not list ${unlisted.join(", ")} in source.extensions.`]
+        : []),
+      ...(excluded.length > 0
+        ? [`The project configuration excludes ${listed(excluded)} in source.excludeDirectories.`]
+        : []),
+    ];
   } catch {
     return [];
   }
@@ -778,14 +794,11 @@ export async function analyzeProjectImpact(
       const indexed = new Set(analyzed.indexedChangedFiles);
       const unexamined = changedFiles.filter((path) => !indexed.has(path) && !missing.has(path));
       if (unexamined.length > 0) {
-        const unlisted = await unlistedExtensions(root, unexamined);
+        const keptOut = await keptOutBy(root, unexamined);
         find(
           "verify",
           `${unexamined.length} changed file(s) are not in the index, so what depends on them is not known: ` +
-            `${listed(unexamined)}.` +
-            (unlisted.length > 0
-              ? ` The project configuration does not list ${unlisted.join(", ")} in source.extensions.`
-              : ""),
+            [`${listed(unexamined)}.`, ...keptOut].join(" "),
         );
       }
       if (analyzed.unreadableFiles.length > 0) {

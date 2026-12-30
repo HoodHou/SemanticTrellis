@@ -87,6 +87,13 @@ by its bare name only from inside of that type and from files that extend it,
 so `new List<int>()` is no `Shop.List`. See
 [ADR 0062](../adr/0062-a-read-answers-for-what-is-only-named.md).
 
+The C# grammar does not read a pointer that is cast and followed,
+`*(int*)p`, nor an `#if` around a part of a statement, and can lose the class
+around them. The C# adapter gives the parser a text in which such places are
+replaced character for character, so that every position stays that of the
+file. Nothing else sees that text. See
+[ADR 0064](../adr/0064-csharp-that-the-grammar-cannot-read.md).
+
 Lua has no class declaration, and a project names the function that makes
 its classes as it likes. The Lua adapter reads a class from the shape of the
 call instead: a table made by a call that is given the table's own name, as
@@ -128,7 +135,8 @@ writes nothing.
 
 A refresh scans only the files a language adapter reads; other eligible text
 is neither read nor hashed. A file that an adapter reads and whose extension
-the project configuration does not list is counted, and the index keeps the
+the project configuration does not list is counted, and so is one in a
+directory that the configuration excludes by name. The index keeps the
 counts, so that a status and a search without a hit can name what was left
 out. Without Git it lists several directories at a time.
 It holds one file's source at a time and the contributions of at most one
@@ -261,6 +269,15 @@ lines for that is searched behind its class and behind the members that hold
 a value of that class. When no line writes it so, the trace says which search
 found none and how the class is used: the lines that name it, which of its
 other methods are referenced and where, and which are not. See ADR 0044.
+
+The edges of a class are its constructions and base classes, while most code
+uses a class through a member. A trace of a class or a table therefore also
+names the files that use it, with the number of all of them: first those with
+a reference to it or to what it declares, then those that only name it. This
+is read from the index at query time and is not stored. The reads of
+configuration tables give the same answer for a table that is a generated
+class, which no code reads by the name of the table. See
+[ADR 0063](../adr/0063-a-type-answers-with-its-users.md).
 
 A trace whose query names no symbol can start from a text. The query is
 searched in the indexed source at query time, and the trace starts from the

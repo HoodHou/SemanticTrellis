@@ -2,6 +2,7 @@ import { configTableKey } from "../domain/config-tables.js";
 import type { StructuralBuildMetrics, StructuralReferenceKind } from "../domain/structural.js";
 import type { ReferencePage, StructuralIndexReader } from "../ports/structural-index.js";
 import { withStructuralIndex } from "./structure.js";
+import { tableTypes, type TableTypes } from "./table-types.js";
 
 export const BRIDGE_REFERENCE_KINDS: readonly StructuralReferenceKind[] = [
   "hotfixes",
@@ -20,7 +21,7 @@ export interface StructuralBridgeEntry {
   line: number;
 }
 
-export interface StructuralBridgesResult {
+export interface StructuralBridgesResult extends TableTypes {
   kinds: StructuralReferenceKind[];
   targetFilter: string | null;
   /** How many entries were passed over before the first one listed. */
@@ -45,7 +46,8 @@ export interface QueryBridgesOptions {
  * Lists cross-language and cross-repository bridge references (`hotfixes`,
  * `sends_proto`, `handles_proto`, `reads_config`) directly through the
  * indexed `refs(kind, target_name)` SQLite index, and says how many it left
- * out.
+ * out. Where nothing has the name that reads of a table were asked for by,
+ * the answer holds the classes that do.
  */
 export async function queryStructuralBridges(
   root: string,
@@ -75,12 +77,16 @@ export async function queryStructuralBridges(
         }));
         return { entries: listed, total: page.total };
       });
+      const types = total === 0 && targetFilter !== null && kinds.includes("reads_config")
+        ? await tableTypes(root, reader, targetFilter)
+        : {};
       return {
         kinds,
         targetFilter,
         offset: Math.min(offset, total),
         omittedEntries: Math.max(0, total - offset - entries.length),
         entries,
+        ...types,
         build,
       };
     },

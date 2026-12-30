@@ -72,6 +72,32 @@ export function firstLineNaming(
   return match === null ? null : lineAround(code, match.index, match[0], characters);
 }
 
+/** What stands in front of the name that ends the import or the declaration of a C# namespace. */
+const NAMESPACE_BEFORE = /^\s*(?:(?:global\s+)?using|namespace)\s+[\w.]*$/;
+
+/**
+ * The first line of code that holds one of the names of a type as a word. The
+ * import of a namespace that ends with the name does not name the type. With
+ * `onlyBehind` a name behind a dot counts only where that word is in front of
+ * the dot: elsewhere it is a member that carries the same name.
+ */
+export function firstLineNamingType(
+  code: string,
+  names: readonly string[],
+  onlyBehind: string | null,
+  characters: number,
+): NamingLine | null {
+  if (names.length === 0) return null;
+  for (const match of code.matchAll(new RegExp(`\\b(?:${names.join("|")})\\b`, "g"))) {
+    const before = code.slice(code.lastIndexOf("\n", match.index - 1) + 1, match.index);
+    if (NAMESPACE_BEFORE.test(before)) continue;
+    const owner = onlyBehind === null ? undefined : /(\w*)\s*[?!]?\.\s*$/.exec(before)?.[1];
+    if (owner !== undefined && (owner === "" || owner !== onlyBehind)) continue;
+    return lineAround(code, match.index, match[0], characters);
+  }
+  return null;
+}
+
 /**
  * The first line of C# code that names a member of a type which `isWanted`
  * takes, `Items` in `Shop.Items`, by the name of the type or by an alias of

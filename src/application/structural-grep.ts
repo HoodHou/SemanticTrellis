@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 import type { SourcePolicy } from "../domain/model.js";
 import {
   STRUCTURAL_SYMBOL_KINDS,
+  type LeftOutFiles,
   type SourceContext,
   type StructuralGrepGroup,
   type StructuralGrepResult,
@@ -27,7 +28,7 @@ import { isCallableKind } from "../structural/queries.js";
 import { SOURCE_LONG_RUN_TERM, isSourceWord } from "../structural/source-evidence.js";
 import { sourceNeedsOf } from "../structural/source-needs.js";
 import { isStaleSourceError, readIndexedSource, staleFilesOf } from "./indexed-source.js";
-import { buildStructuralIndex, withStructuralIndex } from "./structure.js";
+import { buildStructuralIndex, leftOutFiles, withStructuralIndex } from "./structure.js";
 import { RETAINED_SOURCE_FILES, sourceExcerpt } from "./source-excerpt.js";
 
 export { isStaleSourceError };
@@ -478,6 +479,23 @@ async function listUnindexedFiles(
   return list;
 }
 
+/**
+ * What the configuration keeps out of the index and a search that found
+ * nothing may have missed. Of the excluded directories only those count that
+ * lie in the searched one, or around it.
+ */
+function leftOutOfSearch(index: StructuralIndexReader, prefix: string | null): LeftOutFiles {
+  const header = index.header();
+  if (prefix === null) return leftOutFiles(header);
+  const near = Object.entries(header.excludedFiles).filter(([directory]) =>
+    `${directory}/`.startsWith(`${prefix}/`) || prefix.startsWith(`${directory}/`));
+  return leftOutFiles({
+    unlistedFiles: header.unlistedFiles,
+    excludedFiles: Object.fromEntries(near),
+    excludedFilesTruncated: header.excludedFilesTruncated && near.length > 0,
+  });
+}
+
 interface UnindexedSearch {
   paths: string[];
   maxFileBytes: number;
@@ -852,7 +870,6 @@ export async function grepIndex(
   }
   const totalHits = selected.totalHits;
   const storedHits = selectedGroups.reduce((total, group) => total + group.hits.length, 0);
-  const unlistedFiles = totalHits === 0 ? index.header().unlistedFiles : {};
   return {
     pattern,
     filesSearched,
@@ -865,7 +882,7 @@ export async function grepIndex(
     queryDurationMs: Number((performance.now() - queryStarted).toFixed(3)),
     ...staleFilesOf(stale, selectedGroups.map((group) => group.path)),
     ...(unindexedTruncated ? { unindexedTruncated: true as const } : {}),
-    ...(Object.keys(unlistedFiles).length > 0 ? { unlistedFiles } : {}),
+    ...(totalHits === 0 ? leftOutOfSearch(index, prefix) : {}),
   };
 }
 

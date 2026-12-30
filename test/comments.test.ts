@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { firstLineNaming, firstLineNamingMember, withoutComments } from "../src/structural/comments.js";
+import {
+  firstLineNaming,
+  firstLineNamingMember,
+  firstLineNamingType,
+  withoutComments,
+} from "../src/structural/comments.js";
 
 /** The words of the text that are left once its comments are blanked out. */
 function wordsLeft(path: string, source: string): string[] {
@@ -39,6 +44,26 @@ describe("the code of a source file without its comments", () => {
   it("finds a member behind a dot only", () => {
     const code = "int Count = 1;\nuse(Count);\nbag\n  .Count.Run();\n";
     expect(firstLineNaming(code, ["Count"], 160, true)).toEqual({ line: 4, name: "Count", text: ".Count.Run();" });
+  });
+
+  it("finds a type, and not the namespace that ends with its name", () => {
+    const code = "using Game.Shop;\nglobal using Core.Shop;\nnamespace Game.Shop {\n  Shopping();\n  var a = new Shop();\n}\n";
+    expect(firstLineNamingType(code, ["Shop"], null, 160)).toEqual({ line: 5, name: "Shop", text: "var a = new Shop();" });
+    for (const line of ["using S = Game.Shop;", "using static Game.Shop;", "[Shop]", "Shop.Open();", "x = my.Shop;"]) {
+      expect(firstLineNamingType(line, ["ShopAttribute", "Shop"], null, 160)?.text, line).toBe(line);
+    }
+    expect(firstLineNamingType("using Game.Shop;\n", ["Shop"], null, 160)).toBeNull();
+    expect(firstLineNamingType("Shop", [], null, 160)).toBeNull();
+  });
+
+  it("leaves out a member that is called like the type", () => {
+    const named = (code: string) => firstLineNamingType(code, ["Shop"], "Game", 160)?.text ?? null;
+    for (const line of ["my.Shop.Open();", "my?.Shop.Open();", "list[0].Shop = 1;", "Get().Shop.Open();", "  .Shop.Open();"]) {
+      expect(named(line), line).toBeNull();
+    }
+    for (const line of ["Shop.Open();", "Game.Shop.Open();", "Game . Shop.Open();", "Core.Game.Shop.Open();", "(Shop)value"]) {
+      expect(named(line), line).toBe(line);
+    }
   });
 
   it("finds a member of a type by the name of the type or by an alias of it", () => {

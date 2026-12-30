@@ -648,6 +648,8 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       // Nor one stored before the source policy was recorded.
       sourcePolicy: typeof sourcePolicy === "string" ? sourcePolicy : null,
       unlistedFiles: (values.get("unlisted_files") ?? {}) as Record<string, number>,
+      excludedFiles: (values.get("excluded_files") ?? {}) as Record<string, number>,
+      excludedFilesTruncated: values.get("excluded_files_truncated") === true,
       complete: values.get("build_state") === "complete",
     };
   }
@@ -2006,6 +2008,8 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
       this.setMeta("source_tree_stamp", header.sourceTreeStamp ?? null);
       this.setMeta("source_policy", header.sourcePolicy ?? null);
       this.setMeta("unlisted_files", header.unlistedFiles ?? {});
+      this.setMeta("excluded_files", header.excludedFiles ?? {});
+      this.setMeta("excluded_files_truncated", header.excludedFilesTruncated ?? false);
       this.setMeta("totals", this.computeTotals());
       this.setMeta("build_state", "complete");
       return true;

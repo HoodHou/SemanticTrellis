@@ -42,6 +42,13 @@ export async function ignoreScopeOf(
   return scope;
 }
 
+/** A directory of the tree and the ignore rules that hold in it from above. */
+export interface SourceTreeDirectory {
+  /** Repository-relative with forward slashes; empty for the root. */
+  relative: string;
+  scope: IgnoreScope | null;
+}
+
 /** An entry of an entered directory that is not itself a directory. */
 export interface SourceTreeFile {
   absolutePath: string;
@@ -66,6 +73,11 @@ export interface SourceTreeStampOptions {
   maxDirectories?: number | undefined;
   /** Receives every entry that is not a directory, in no defined order. */
   onFile?: ((file: SourceTreeFile) => void) | undefined;
+  /**
+   * Receives, in no defined order, every directory that is not entered only
+   * because it is excluded. One that an ignore file names as well is not.
+   */
+  onExcluded?: ((directory: SourceTreeDirectory) => void) | undefined;
 }
 
 export interface SourceTreeStamp {
@@ -84,12 +96,8 @@ export interface SourceTreeStamp {
   endedAt: number;
 }
 
-interface PendingDirectory {
+interface PendingDirectory extends SourceTreeDirectory {
   absolute: string;
-  /** Repository-relative with forward slashes; empty for the root. */
-  relative: string;
-  /** The ignore rules that hold in this directory, from the directories above it. */
-  scope: IgnoreScope | null;
 }
 
 /**
@@ -136,8 +144,11 @@ export async function walkSourceTree(
       // A symbolic link or junction is not a directory here, as in a scan.
       if (entry.isDirectory()) {
         names.push(`d:${entry.name}`);
-        if (isPathExcludedByDirectory(relative, excluded)) continue;
         if (scope !== null && ignoredBy(scope, relative, true)) continue;
+        if (isPathExcludedByDirectory(relative, excluded)) {
+          options.onExcluded?.({ relative, scope });
+          continue;
+        }
         directories += 1;
         if (directories > maxDirectories) {
           tooLarge = true;

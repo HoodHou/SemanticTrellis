@@ -123,6 +123,8 @@ class MemoryIndexReader implements StructuralIndexReader {
       sourceTreeStamp: null,
       sourcePolicy: null,
       unlistedFiles: {},
+      excludedFiles: {},
+      excludedFilesTruncated: false,
       complete: true,
     };
   }

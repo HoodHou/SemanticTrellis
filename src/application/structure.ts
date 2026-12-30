@@ -11,6 +11,7 @@ import {
   isStructuralDocumentLanguage,
   STRUCTURAL_SCHEMA_VERSION,
   type FileContribution,
+  type LeftOutFiles,
   type StructuralBuildMetrics,
   type StructuralBuildResult,
   type StructuralIndex,
@@ -173,11 +174,16 @@ function unlistedStructure(unlisted: ReadonlyMap<string, number>): Record<string
   );
 }
 
-/** The part of the metrics that says which files the configuration leaves out. */
-function unlistedMetric(
-  unlistedFiles: Record<string, number>,
-): Pick<StructuralBuildMetrics, "unlistedFiles"> {
-  return Object.keys(unlistedFiles).length > 0 ? { unlistedFiles } : {};
+/** The part of a result that says which files the configuration keeps out of the index. */
+export function leftOutFiles(
+  header: Pick<StructuralIndexHeaderUpdate, "unlistedFiles" | "excludedFiles" | "excludedFilesTruncated">,
+): LeftOutFiles {
+  const { unlistedFiles = {}, excludedFiles = {} } = header;
+  return {
+    ...(Object.keys(unlistedFiles).length > 0 ? { unlistedFiles } : {}),
+    ...(Object.keys(excludedFiles).length > 0 ? { excludedFiles } : {}),
+    ...(header.excludedFilesTruncated === true ? { excludedFilesTruncated: true as const } : {}),
+  };
 }
 
 function indexedMetrics(reader: StructuralIndexReader, durationMs: number): StructuralBuildMetrics {
@@ -198,7 +204,7 @@ function indexedMetrics(reader: StructuralIndexReader, durationMs: number): Stru
     edges: totals.edges,
     ...totals.resolution,
     durationMs,
-    ...unlistedMetric(header.unlistedFiles),
+    ...leftOutFiles(header),
   };
 }
 
@@ -1325,6 +1331,8 @@ function sameHeader(
     current.sourceTreeStamp === (next.sourceTreeStamp ?? null) &&
     current.sourcePolicy === (next.sourcePolicy ?? null) &&
     JSON.stringify(current.unlistedFiles) === JSON.stringify(next.unlistedFiles ?? {}) &&
+    JSON.stringify(current.excludedFiles) === JSON.stringify(next.excludedFiles ?? {}) &&
+    current.excludedFilesTruncated === (next.excludedFilesTruncated ?? false) &&
     JSON.stringify(current.untrackedPaths) === JSON.stringify(next.untrackedPaths);
 }
 
@@ -1384,6 +1392,7 @@ async function refreshStructuralIndex(
       include: (path) => registry.adapterFor(path) !== null,
       // Without Git the scan stamps the tree it walks, as a probe will.
       stampIndexable: pathMayHaveStructure,
+      countExcluded: true,
       previousFile: (path) => {
         const indexed = store.file(path);
         return indexed === null
@@ -1516,7 +1525,6 @@ async function refreshStructuralIndex(
     catalog = null;
 
     let resolvedFiles = await resolvePendingFiles(store);
-    const unlistedFiles = unlistedStructure(scan.unlisted);
     const header: StructuralIndexHeaderUpdate = {
       discoveryMode: scan.discoveryMode,
       repositoryRevision: repositoryState?.revision ?? null,
@@ -1525,7 +1533,9 @@ async function refreshStructuralIndex(
       extractorFingerprint: expectedFingerprint,
       sourceTreeStamp: scan.tree?.digest ?? null,
       sourcePolicy: sourcePolicyDigest(config.source),
-      unlistedFiles,
+      unlistedFiles: unlistedStructure(scan.unlisted),
+      excludedFiles: scan.excluded?.files,
+      excludedFilesTruncated: scan.excluded?.truncated,
     };
     if (!sameHeader(store.header(), header)) {
       let finished = store.finish(header);
@@ -1572,7 +1582,7 @@ async function refreshStructuralIndex(
       edges: totals.edges,
       ...totals.resolution,
       durationMs: elapsed(started),
-      ...unlistedMetric(unlistedFiles),
+      ...leftOutFiles(header),
     });
   } catch (error) {
     pending.flushAfterFailure();

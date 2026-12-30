@@ -3,6 +3,7 @@ import { basename, resolve } from "node:path";
 import { createDefaultConfig, normalizeExtension } from "../domain/config.js";
 import { createEmptyGraph } from "../domain/graph.js";
 import type { ProjectConfig } from "../domain/model.js";
+import type { LeftOutFiles } from "../domain/structural.js";
 import {
   addSourceExtensions,
   ensureLocalStateIgnored,
@@ -13,14 +14,23 @@ import {
   saveGraph,
 } from "../infrastructure/project-store.js";
 import { projectLayout } from "../infrastructure/layout.js";
+import { scanExcludedSources } from "../infrastructure/repository-scanner.js";
+import { insideGitWorkTree } from "../infrastructure/repository-state.js";
+import { pathMayHaveStructure } from "../structural/freshness.js";
+import { leftOutFiles } from "./structure.js";
 
-export interface InitializeResult {
+export interface InitializeResult extends Pick<LeftOutFiles, "excludedFiles" | "excludedFilesTruncated"> {
   root: string;
   projectId: string;
   createdConfig: boolean;
   createdGraph: boolean;
   /** The requested extensions that `source.extensions` did not list before. */
   addedExtensions: string[];
+  /**
+   * Whether the `.gitignore` of the root names the local state. False for a
+   * root outside Git, where no such file is written.
+   */
+  localStateIgnored: boolean;
 }
 
 export interface InitializeOptions {
@@ -31,6 +41,24 @@ export interface InitializeOptions {
    * review and an AI bootstrap may disclose.
    */
   addExtensions?: readonly string[] | undefined;
+}
+
+/**
+ * What the names of excluded directories keep out of the index that is not
+ * built yet. A tree that cannot be read says nothing here; the build says
+ * what is wrong with it.
+ */
+async function excludedByName(root: string, git: boolean): Promise<LeftOutFiles> {
+  try {
+    const { source } = await loadConfig(root);
+    const { files, truncated } = await scanExcludedSources(root, source, {
+      include: pathMayHaveStructure,
+      git,
+    });
+    return leftOutFiles({ excludedFiles: files, excludedFilesTruncated: truncated });
+  } catch {
+    return {};
+  }
 }
 
 export async function initializeProject(
@@ -67,12 +95,15 @@ export async function initializeProject(
   }
 
   const addedExtensions = await addSourceExtensions(absoluteRoot, extensions);
-  await ensureLocalStateIgnored(absoluteRoot);
+  const git = await insideGitWorkTree(absoluteRoot);
+  if (git) await ensureLocalStateIgnored(absoluteRoot);
   return {
     root: absoluteRoot,
     projectId: config.projectId,
     createdConfig: !hasConfig,
     createdGraph: !hasGraph,
     addedExtensions,
+    localStateIgnored: git,
+    ...await excludedByName(absoluteRoot, git),
   };
 }

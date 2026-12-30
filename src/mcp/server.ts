@@ -787,7 +787,7 @@ export function createSemanticTrellisMcpServer(
     {
       title: "Trace Structural References",
       description:
-        "Follow a call chain with source. Use `query` alone for two hops. Add only missing endpoints in `also` (max 7). Reuse shown source, assignments and directives. `referencedBy` lists callers as symbol:line. Classes list `members`. Check mentions and `dispatchCandidate` against source.",
+        "Follow a call chain with source. Use `query` alone for two hops. Add only missing endpoints in `also` (max 7). Reuse shown source, assignments and directives. `referencedBy` lists callers as symbol:line. Classes list `members`, and `users`: the files that use the class or a member. Check mentions and `dispatchCandidate` against source.",
       inputSchema: z.object({
         query: z.string().min(1),
         also: z.array(z.string().min(1)).max(AGENT_TRACE_ADDITIONAL_NAMES).optional(),
@@ -874,7 +874,8 @@ export function createSemanticTrellisMcpServer(
     "semantic_trellis_query_config",
     {
       title: "Query Configuration Tables",
-      description: "Query config schemas, rows by ID or text, FKs, and code readers. `omitted…` counts what was cut.",
+      description:
+        "Query config schemas, rows by ID or text, FKs, and code readers. `omitted…` counts what was cut. Where no code reads a table by its name, `types` are the classes that carry it, with their users.",
       inputSchema: z.object({
         table: z.string().optional(),
         rowId: z.string().optional(),
@@ -897,7 +898,7 @@ export function createSemanticTrellisMcpServer(
     {
       title: "Query Cross-Boundary Bridges",
       description:
-        "List hotfixes, sends_proto, handles_proto, and reads_config anchors. A long list is cut: `offset: nextOffset` lists the rest.",
+        "List hotfixes, sends_proto, handles_proto, and reads_config anchors. A long list is cut: `offset: nextOffset` lists the rest. Where no code reads a table by its name, `types` are the classes that carry it, with their users.",
       inputSchema: z.object({
         kinds: z.array(z.enum(STRUCTURAL_REFERENCE_KINDS)).optional(),
         target: z.string().optional(),

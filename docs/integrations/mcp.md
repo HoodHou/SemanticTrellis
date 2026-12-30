@@ -187,7 +187,7 @@ supplementary snippets.
 | `direction` | `both` | `incoming` for callers, `outgoing` for callees. Words such as `in`, `callers`, and `upstream`, or `out`, `callees`, and `downstream`, are taken for them |
 | `also` | none | Up to seven related names or ids to include in this trace |
 | `depth` | 2 | Levels to follow from the focus on each side |
-| `limit` | 30 | Symbols to list, nearest to the focus first |
+| `limit` | 30 | Symbols to list, nearest to the focus first. Another number is also that of the files to list for a class, in `users` |
 | `includeBody` | true | Return source |
 | `maxSourceCharacters` | 8,000 | Budget for all returned source |
 
@@ -279,6 +279,27 @@ A trace still answers where there is no edge to follow:
   of a file outline: functions and methods first, up to 40, with
   `omittedMembers` for the rest. A class whose returned source is whole
   already shows its members and does not list them again.
+- Such a focus also says who uses it, in `users`, when its callers were asked
+  for. An edge leads to the class itself: it is a construction, a base class,
+  or an alias. Code that calls a method of the class or reads a field of it is
+  not among those, so a class that hundreds of files use can have no caller.
+
+  | Field | Meaning |
+  |---|---|
+  | `of` | The qualified name of the class, or its id where the answer holds two of that name |
+  | `totalFiles`, `totalReferences` | All files that reference the class or a member of it, and their references. What the class does with itself does not count, and the files of a partial class are one class |
+  | `files` | The first of these files: production code before tests, then the most references first. `uses` holds the symbols that reference each member, written as in `referencedBy`: `{"Items.Get":["Shop.Buy:12,40"]}`. `references` is given when the file has more of them than its listed lines |
+  | `omittedFiles` | How many of `totalFiles` are not listed |
+  | `totalMentions`, `mentions` | Further files that name the class in their code and hold no reference to it, with one line of each: a field of its type, a constant that is read, a call that could not be resolved. Absent when the name stands for another class as well, because the text does not say which is meant |
+  | `omittedMentions` | How many of `totalMentions` are not listed |
+
+  Up to 20 files are listed, or the first 8 of more, and up to 12 or the first
+  6 of those that only name the class. A `limit` other than the default lists
+  as many files as it says. At most eight classes are answered for, and
+  `omittedUsers` counts the others. A file that only reads a field or a
+  property of an object it got elsewhere, as in `session.Clock.IsPaused`, and
+  does not name the class is in neither list. See
+  [ADR 0063](../adr/0063-a-type-answers-with-its-users.md).
 - A focus without a resolved caller lists its `mentions`: the lines of text
   that name it outside its own declarations, grouped by the symbol they are
   in. This finds a property that is only read, a method that is handed over by
@@ -519,6 +540,8 @@ nothing to say:
 | Field | Meaning |
 |---|---|
 | `unlistedFiles` | Only when nothing matched: the files that could be indexed and are not, because the project configuration does not list their type, counted by extension. The text may be in one of them; see [What is indexed](#what-is-indexed) |
+| `excludedFiles` | Only when nothing matched: the files that could be indexed and are not, because they lie in a directory that the project configuration excludes by its name, counted by directory. With `pathPrefix`, only directories in or around it |
+| `excludedFilesTruncated` | Set when there are more such files than `excludedFiles` counts |
 | `staleFiles` | The files that are newer than the index, as without a refresh or where the index cannot be written. Their hits are current; the symbol a hit is put under is the one that was at that line. At most 20 are listed, and `omittedStaleFiles` counts the others |
 | `unindexedTruncated` | Only without a refresh, where a search also reads text files that no adapter reads, such as JSON and YAML: at most the 2,000 nearest to the root, or to `pathPrefix`, and 16 MiB of them. Set when some were left out; a narrower `pathPrefix` leaves out fewer |
 
@@ -593,9 +616,27 @@ configuration and scans again. See
 and [ADR 0061](../adr/0061-an-answer-says-what-it-did-not-look-at.md).
 
 `source.excludeDirectories` leaves directories out. A name such as `build`
-matches a directory of that name anywhere; an entry with a slash, such as
-`tools/build`, is a path from the root of the repository and matches only
-there.
+matches a directory of that name anywhere, in any letter case. An entry with a
+slash, such as `tools/build`, is a path from the root of the repository and
+matches only there, and `/build` is the directory `build` in the root.
+
+The list that `strellis init` writes names directories that mostly hold what a
+program wrote. When one of them holds files of an indexed type, `strellis
+init`, `strellis structure`, and `strellis status` say so:
+
+```text
+Not indexed: 4 file(s) of an indexed type in directories that source.excludeDirectories excludes by name, in any letter case: src/Ui/Build (3), src/Data/Build (1).
+To index them, remove the name from that list in "/path/to/repository/.semantic-trellis/config.json", and list by path, such as "/build" or "tools/build", each directory of that name that should stay out.
+```
+
+A search that finds nothing, the outline of a file that is not indexed, and
+`semantic_trellis_impact` name such a directory too. A directory that the list
+names by its path is left out without a notice. So are the directories of
+tools, such as `node_modules`, what Git or an ignore file leaves out, and files
+that a C# build writes, such as `Shop.AssemblyInfo.cs`. The counts are those of
+the last scan. Without Git a scan reads only the upper levels of the excluded
+directories, and says "at least" when there is more. See
+[ADR 0065](../adr/0065-a-set-up-says-what-it-leaves-out.md).
 
 ## Configuration tables
 
@@ -616,6 +657,7 @@ a data table, such as `data_skill.erl`.
 | `rows` | The rows that match everything asked for, each with its `rowId`, its `line`, and the `row` itself. Without any input none are listed |
 | `codeReaders` | With `table`: the code that reads a table of such a name, up to 50 places, each with what it `reads`, such as `Config.ShopItem.prices` |
 | `omittedTables`, `omittedRows`, `omittedCodeReaders` | How many of each match and are not listed. Given only where a list was cut |
+| `types` | With `table`, when no code reads a table of that name: the classes that carry it, each with the files that use it, in the form of `users` of a [trace](#tracing-a-call-chain). `omittedTypes` counts further ones, and `hint` says what to read next |
 
 A CSV table is called after its file. Its first row names the fields. A row
 of types and a row of descriptions may follow and are recognized. The id of a
@@ -624,6 +666,14 @@ field refers to another table when its type says so, as in `ref:Buff`, or its
 name does, as in `buff_id` or `buffId`. The text has to be UTF-8, or UTF-16
 with a byte order mark. See
 [ADR 0059](../adr/0059-config-table-schema-and-row-index.md).
+
+In some projects a generator makes a class of each table, and code uses the
+class. To the index that is a class like any other, so there is no reader of a
+table to list. `types` then names it: `shop_item` finds `ShopItemData` and
+`CfgShopItem`, because words such as `Data`, `Config`, `Cfg`, and `Table` around
+the name do not count, and `shop/goods`, the sheet of a workbook, finds `Goods`
+in `ShopData`. Trace the class for its members and for more of its users. See
+[ADR 0063](../adr/0063-a-type-answers-with-its-users.md).
 
 ## References that cross a layer
 
@@ -659,6 +709,10 @@ line and each part of it that the line names. The lines that make the table,
 values written to it, functions of the namespace such as `Config.Get(…)`, and a
 name computed at run time, `Config[name]`, are not reads. See
 [ADR 0062](../adr/0062-a-read-answers-for-what-is-only-named.md).
+
+When no entry matches `target` and `kinds` holds `reads_config`, the answer
+names the classes that carry that name in `types`, as
+`semantic_trellis_query_config` does.
 
 Which functions send, handle, and read is recognized by name. A project that
 calls them otherwise says so in `.semantic-trellis/config.json`; its names are

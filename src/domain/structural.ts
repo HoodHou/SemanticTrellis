@@ -240,7 +240,32 @@ export interface StructuralResolutionMetrics {
   unknownReceiverReferences: number;
 }
 
-export interface StructuralBuildMetrics {
+/**
+ * The files that an adapter reads and that only the project configuration
+ * keeps out of the index, as the last scan counted them. Each part is given
+ * only when there are such files.
+ */
+export interface LeftOutFiles {
+  /** Those of a type that `source.extensions` does not list, by extension. */
+  unlistedFiles?: Record<string, number> | undefined;
+  /**
+   * Those in a directory that `source.excludeDirectories` leaves out by its
+   * name, by directory. At most 20 directories are listed, first those whose
+   * name is written in another letter case than in the configuration: a tool
+   * writes its own always the same way. One that the configuration lists by
+   * its path is meant to be left out, and one that only a tool makes, such as
+   * `node_modules` or `.cache`, holds nobody's own code.
+   */
+  excludedFiles?: Record<string, number> | undefined;
+  /**
+   * Set when there may be more than `excludedFiles` counts: more directories
+   * hold such files than are listed, or, without Git, one of them was too
+   * large to be read to its end.
+   */
+  excludedFilesTruncated?: true | undefined;
+}
+
+export interface StructuralBuildMetrics extends LeftOutFiles {
   discoveryMode: "git" | "filesystem";
   filesDiscovered: number;
   filesSupported: number;
@@ -258,13 +283,6 @@ export interface StructuralBuildMetrics {
   ambiguousReferences: number;
   unknownReceiverReferences: number;
   durationMs: number;
-  /**
-   * Files that an adapter reads and that are not indexed because
-   * `source.extensions` of the project configuration does not list their
-   * extension, counted by extension at the last scan. Left out when there
-   * are none.
-   */
-  unlistedFiles?: Record<string, number> | undefined;
   /**
    * Set when the index could not be written where the read ran, as in a
    * read-only sandbox: it was read as it is stored, without checking for
@@ -359,7 +377,8 @@ export interface StructuralGrepGroup {
   hits: StructuralGrepHit[];
 }
 
-export interface StructuralGrepResult {
+/** What the project configuration leaves out of the index is given only when nothing matched. */
+export interface StructuralGrepResult extends LeftOutFiles {
   pattern: string;
   filesSearched: number;
   totalHits: number;
@@ -383,12 +402,6 @@ export interface StructuralGrepResult {
    * some of them unread. A narrower path prefix leaves out fewer.
    */
   unindexedTruncated?: true | undefined;
-  /**
-   * Given when nothing matched and the project configuration keeps files out
-   * of the index that an adapter reads: how many of each extension. The text
-   * may be in one of them.
-   */
-  unlistedFiles?: Record<string, number> | undefined;
 }
 
 export interface StructuralSymbolSearchHit {

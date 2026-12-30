@@ -365,6 +365,7 @@ export async function saveReviewQueue(root: string, queue: ReviewQueue): Promise
   await writeJsonFile(projectLayout(root).reviewQueueFile, queue);
 }
 
+/** Adds the local state to the `.gitignore` of the root, for a root that lies in a Git work tree. */
 export async function ensureLocalStateIgnored(root: string): Promise<void> {
   const path = `${projectLayout(root).root}/.gitignore`;
   const entry = "/.semantic-trellis/local/";
