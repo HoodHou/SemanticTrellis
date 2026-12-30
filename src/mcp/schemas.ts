@@ -427,6 +427,8 @@ export const structuralTraceOutputSchema = z.object({
       query: z.string(),
       focus: z.array(z.number().int().nonnegative()),
       omitted: z.number().int().positive().optional(),
+      // Given for a name that no symbol carries: the lines that still write it.
+      mentions: traceMentionsSchema.optional(),
     })).optional(),
     direction: z.enum(["incoming", "outgoing", "both"]),
     depth: z.number().int().nonnegative(),
@@ -443,7 +445,8 @@ export const structuralTraceOutputSchema = z.object({
     })).optional(),
     omittedMembers: z.number().int().positive().optional(),
     // Given when the callers were asked for and no resolved reference leads
-    // to the focus: the lines of text that name it.
+    // to the focus, or no symbol carries the name: the lines of text that
+    // name it.
     mentions: traceMentionsSchema.optional(),
     // Given for a function or method without resolved callers: how the class
     // or table that declares it is used.
@@ -497,6 +500,10 @@ export const queryConfigOutputSchema = z.object({
   table: z.string().nullable(),
   rowId: z.string().nullable(),
   query: z.string().nullable(),
+  // Given only when something matches and is not listed.
+  omittedTables: z.number().int().positive().optional(),
+  omittedRows: z.number().int().positive().optional(),
+  omittedCodeReaders: z.number().int().positive().optional(),
   tables: z.array(z.object({
     tableName: z.string(),
     path: z.string(),
@@ -516,6 +523,7 @@ export const queryConfigOutputSchema = z.object({
     ownerSymbolId: z.string(),
     ownerName: z.string(),
     line: z.number().int().positive(),
+    reads: z.string(),
   })),
   refreshed: compactRefreshSchema.optional(),
   readOnlyIndex: readOnlyIndexSchema,
@@ -524,6 +532,10 @@ export const queryConfigOutputSchema = z.object({
 export const bridgesOutputSchema = z.object({
   kinds: z.array(z.enum(STRUCTURAL_REFERENCE_KINDS)),
   targetFilter: z.string().nullable(),
+  // Set when the list was cut: the entries after the listed ones, and the
+  // `offset` that lists them.
+  omittedEntries: z.number().int().positive().optional(),
+  nextOffset: z.number().int().positive().optional(),
   entries: z.array(z.object({
     kind: z.enum(STRUCTURAL_REFERENCE_KINDS),
     path: z.string(),
@@ -553,6 +565,13 @@ export const impactOutputSchema = z.object({
     toName: z.string(),
     kind: z.enum(STRUCTURAL_REFERENCE_KINDS),
     line: z.number().int().positive(),
+  })),
+  totalMentions: z.number().int().nonnegative(),
+  mentions: z.array(z.object({
+    path: z.string(),
+    line: z.number().int().positive(),
+    name: z.string(),
+    text: z.string(),
   })),
   hotfixRisks: z.array(z.object({
     direction: z.enum(["csharp-target-hotfixed", "lua-hotfix-edited"]),

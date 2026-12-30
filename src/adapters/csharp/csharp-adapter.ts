@@ -14,7 +14,7 @@ import type { LanguageAdapter, LanguageExtractionInput } from "../../ports/langu
 import { ensureAstGrepLanguages } from "../ast-grep-runtime.js";
 import { compactPrefix } from "../compact-text.js";
 
-const VERSION = "ast-grep-napi-0.45.1-csharp-0.0.6-v6";
+const VERSION = "ast-grep-napi-0.45.1-csharp-0.0.6-v7";
 const EXTENSIONS = new Set([".cs"]);
 
 /** A syntax node with the range read once; every range read crosses into native code. */
@@ -544,6 +544,27 @@ function declaredTypeName(type: SgNode | null): string | null {
   return TYPE_NAME.test(name) ? name : null;
 }
 
+/** What the names of a file that stand for a type mean: `Items` in `using Items = Game.Tables.Items;`. */
+type Aliases = ReadonlyMap<string, string>;
+
+function collectAliases(byKind: NodesByKind): Aliases {
+  const aliases = new Map<string, string>();
+  for (const { node } of nodesOf(byKind, USING_KIND)) {
+    const name = nameField(node);
+    const type = normalizedQualifier(usingTarget(node) ?? "");
+    if (name !== null && TYPE_NAME.test(type)) aliases.set(name, type);
+  }
+  return aliases;
+}
+
+/** The name of a type, or of a member behind it, with the type itself for an alias of it. */
+function withoutAlias<T extends string | null>(name: T, aliases: Aliases): T | string {
+  if (name === null || aliases.size === 0) return name;
+  const [head = "", ...members] = name.split(".");
+  const type = aliases.get(head);
+  return type === undefined ? name : [type, ...members].join(".");
+}
+
 /** The type that `var name = ...` takes from a construction or a cast, or null. */
 function initializerTypeName(declarator: SgNode): string | null {
   const value = declarator.children().filter((child) => child.isNamed()).at(-1);
@@ -792,7 +813,8 @@ const UNTYPED_RECEIVER = "?";
 /**
  * The qualifier of a call. A receiver whose declaration names its type is
  * written as that type, so the call resolves like one written on the type
- * itself, and the members after it are kept for the resolver to follow. A
+ * itself, and the members after it are kept for the resolver to follow. So is
+ * a type that is called by an alias of the file. A
  * receiver that is declared here without such a type is written as `?` where
  * the call would otherwise read as a path of names: it is neither a type nor
  * a member declared in another file. Any other call stays as written.
@@ -802,11 +824,12 @@ function callQualifier(
   around: readonly ScopeRecord[],
   declaredTypes: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
   constraints: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
+  aliases: Aliases,
 ): string | null {
   const receiver = target.receiver;
   if (receiver === null) return target.qualifier;
   const type = receiverType(receiver, around, declaredTypes, constraints);
-  if (type === undefined) return target.qualifier;
+  if (type === undefined) return withoutAlias(target.qualifier, aliases);
   // `this.member` stays as written when members follow it or its type is not
   // known: the resolver starts from the enclosing type, and where it cannot
   // follow, the call is matched as it was before.
@@ -897,6 +920,7 @@ function buildReferences(
   candidates: ReferenceCandidate[],
   declaredTypes: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
   constraints: ReadonlyMap<ScopeRecord | typeof FILE_SCOPE, DeclaredTypes>,
+  aliases: Aliases,
 ): StructuralReference[] {
   const references: StructuralReference[] = [];
   const state: ScopeSweep = { nextScope: 0, active: [] };
@@ -928,23 +952,23 @@ function buildReferences(
         candidate.range,
         "call",
         target.name,
-        callQualifier(target, around, declaredTypes, constraints),
+        callQualifier(target, around, declaredTypes, constraints, aliases),
         argumentCountOf(candidate.node),
         ordinal(owner.id, "call", target.name),
       ));
       continue;
     }
     if (candidate.kind === "construction") {
-      const type = safeField(candidate.node, "type")?.text().trim();
-      const name = type === undefined ? null : simpleNameFromText(type);
-      if (type === undefined || name === null) continue;
+      const type = withoutAlias(normalizedQualifier(safeField(candidate.node, "type")?.text() ?? ""), aliases);
+      const name = simpleNameFromText(type);
+      if (name === null) continue;
       references.push(referenceRecord(
         path,
         owner.id,
         candidate.range,
         "construct",
         name,
-        normalizedQualifier(type),
+        type,
         argumentCountOf(candidate.node),
         ordinal(owner.id, "construct", name),
       ));
@@ -966,8 +990,8 @@ function buildReferences(
       ));
       continue;
     }
-    const text = candidate.node.text().trim();
-    const name = simpleNameFromText(text);
+    const base = withoutAlias(normalizedQualifier(candidate.node.text()), aliases);
+    const name = simpleNameFromText(base);
     if (name === null) continue;
     references.push(referenceRecord(
       path,
@@ -975,7 +999,7 @@ function buildReferences(
       candidate.range,
       baseReferenceKind(owner, candidate.baseIndex ?? 0),
       name,
-      normalizedQualifier(text),
+      base,
       null,
       ordinal(
         owner.id,
@@ -1032,7 +1056,12 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
       partial: false,
     };
     const byKind = collectNodes(root);
-    const built = buildSymbols(input.path, input.source, fileSymbol, collectDeclarations(byKind));
+    const aliases = collectAliases(byKind);
+    const declarations = collectDeclarations(byKind);
+    for (const declaration of declarations) declaration.valueType = withoutAlias(declaration.valueType, aliases);
+    const typesOf = (names: TypedName[]): TypedName[] =>
+      names.map((named) => ({ ...named, type: withoutAlias(named.type, aliases) }));
+    const built = buildSymbols(input.path, input.source, fileSymbol, declarations);
     return {
       path: input.path,
       hash: input.hash,
@@ -1046,8 +1075,9 @@ export class CSharpLanguageAdapter implements LanguageAdapter {
         fileSymbol,
         built.scopes,
         collectReferences(byKind),
-        declaredTypesByScope(built.scopes, collectTypedNames(byKind)),
-        declaredTypesByScope(built.scopes, collectConstraints(byKind)),
+        declaredTypesByScope(built.scopes, typesOf(collectTypedNames(byKind))),
+        declaredTypesByScope(built.scopes, typesOf(collectConstraints(byKind))),
+        aliases,
       ),
       diagnostics: parseDiagnostics(input.path, input.source, nodesOf(byKind, ERROR_KIND)),
     };

@@ -1,5 +1,66 @@
 # Changelog
 
+## 0.20.0 - 2026-12-30
+
+### Added
+
+- `impact` also lists files that only name what changed. `mentions` has one
+  line of code for each, and `totalMentions` counts them: the type of a field,
+  a class in a table of names, a name in a string. For two changed files of a
+  private C# and Lua tree it now names all 12 files that use them, where it
+  named 8. A name in a comment alone no longer asks for a look. For a changed
+  configuration table the callers include the code that reads it. See ADR
+  0062.
+- Every read of a configuration table that Lua keeps in `Config`, `Cfg`, or
+  `Tables` is recorded, with the part that is read, as in
+  `Config.ShopItem.prices`. The index of that tree now holds 2,258 reads, where
+  it held 22. See ADR 0062.
+- A trace of a name that nothing declares any more lists the lines that still
+  write it, up to 20, in `mentions`. A deleted class was a miss without a hint
+  before.
+- `strellis bridges` and `semantic_trellis_bridges` take an `offset`.
+  `omittedEntries` and `nextOffset` say when a list was cut: it stopped at 500
+  entries without a word. `query-config` counts what it left out in
+  `omittedTables`, `omittedRows`, and `omittedCodeReaders`.
+
+### Fixed
+
+- PowerShell passes an unquoted `--files a.cs,b.cs` on as `a.cs b.cs`, and
+  `impact` took that for one path that nothing uses. `--files`, `--kinds`, and
+  `--add-extensions` now take blanks between their values too.
+- A configuration table is found by both spellings of its name, `shop_item` as
+  its file and `ShopItem` as the code writes it, in `query-config`, `bridges`,
+  and `impact`.
+- A search of the configuration tables for a text or a row lists the tables of
+  the rows it found. It listed up to 100 tables, whether they held a row or
+  not. One such search went from 27,086 characters to 4,387, and from 117 ms
+  to 6.
+- A C# call through an alias, `using Items = Game.Tables.ShopItem;`, leads to
+  the type behind the alias. In a private C# project 1,176 of about 2,200
+  references through an alias now lead to a declaration, where 45 did.
+- `new List<int>()` in C# led to any class `List` that the project declares
+  inside of another class. In that project 5,353 links were wrong this way.
+- For one file of a C# type that several files declare, `impact` lists what
+  uses that part of the type, and no longer all that uses another part. When
+  that file is gone, it lists the code that still names what was only there. It
+  found nothing before.
+- The documentation said that Codex loads the skill when a task matches. Codex
+  CLI 0.178 shows its model only the names of skills. The README and
+  `docs/integrations/skill.md` now give a line for `AGENTS.md`. With it Codex
+  opened the skill at once in eight of eight sessions.
+
+### Changed
+
+- A change to a configuration table asks for `must-review` when code reads the
+  table, as before. Because the readers are known now, 503 of the 549 tables of
+  the private tree ask for it, where 49 did, and so do 143 of 880 Lua files that
+  are made from such tables.
+- The tool list of query mode has 6,721 characters where it had 6,489.
+- The resolver version is 10. The first read after the upgrade resolves every
+  reference again and reads every Lua and C# file again once. A host that reads
+  with `--no-refresh` gets the answers of the old index, without a hint, until
+  `strellis structure` has run.
+
 ## 0.19.0 - 2026-12-29
 
 ### Added

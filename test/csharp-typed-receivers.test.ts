@@ -227,6 +227,158 @@ class Caller {
   });
 });
 
+describe("C# types that a file names by an alias", () => {
+  const source = `
+using System;
+using static Game.Tables.Orchard;
+using Field = Game.Tables.Orchard;
+using Tree = Game.Tables.Orchard.Tree;
+using Text = System.Text.StringBuilder;
+using Pairs = System.Collections.Generic.Dictionary<int, string>;
+namespace Game.Entry {
+  class Picker : Field.Worker {
+    private Field.Row _row;
+    void Run(Tree one) {
+      Field.TryGet(1);
+      Tree.First();
+      one.Grow();
+      _row.Show();
+      Field.Current.Reload();
+      Text.Create();
+      Fieldwork.Plan();
+      var tree = new Tree();
+      tree.Fell();
+      new Text();
+      new Pairs();
+    }
+    void Hidden(Session Field) { Field.Close(); }
+  }
+}`;
+
+  it("writes the type for the alias wherever the file uses it", () => {
+    const contribution = extract(source);
+    expect(qualifiers(contribution)).toEqual({
+      TryGet: "Game.Tables.Orchard.TryGet",
+      First: "Game.Tables.Orchard.Tree.First",
+      Grow: "Game.Tables.Orchard.Tree.Grow",
+      Show: "Game.Tables.Orchard.Row.Show",
+      Reload: "Game.Tables.Orchard.Current.Reload",
+      Create: "System.Text.StringBuilder.Create",
+      Plan: "Fieldwork.Plan",
+      Fell: "Game.Tables.Orchard.Tree.Fell",
+      // The parameter is nearer than the alias of the same name.
+      Close: "Session.Close",
+    });
+    const named = (kind: string): Array<[string, string | null]> => contribution.references
+      .filter((reference) => reference.kind === kind)
+      .map((reference) => [reference.targetName, reference.targetQualifier]);
+    expect(named("construct")).toEqual([
+      ["Tree", "Game.Tables.Orchard.Tree"],
+      ["StringBuilder", "System.Text.StringBuilder"],
+      ["Dictionary", "System.Collections.Generic.Dictionary"],
+    ]);
+    expect(named("extends")).toEqual([["Worker", "Game.Tables.Orchard.Worker"]]);
+    expect(contribution.symbols.find((symbol) => symbol.name === "_row")?.valueType)
+      .toBe("Game.Tables.Orchard.Row");
+  });
+
+  it("leads to the type behind the alias, and nowhere when that is not in the project", () => {
+    const orchard = extract(
+      `namespace Game.Tables {
+        public static partial class Orchard {
+          public static bool TryGet(int id) { return true; }
+          public class Tree { public static Tree First() { return null; } public void Grow() {} }
+        }
+      }`,
+      "Assets/Scripts/Tables/Orchard.cs",
+    );
+    // A type of the project that is called as the alias of another one.
+    const text = extract(
+      "namespace Game.Entry { public class Text { public static void Create() {} } }",
+      "Assets/Scripts/Text.cs",
+    );
+    const caller = extract(source);
+    const edges = resolveStructuralEdges(Object.fromEntries(
+      [orchard, text, caller].map((contribution) => [contribution.path, contribution]),
+    ));
+    const names = new Map([orchard, text, caller]
+      .flatMap((contribution) => contribution.symbols.map((symbol) => [symbol.id, symbol.qualifiedName] as const)));
+    expect(edges
+      .filter((edge) => edge.kind !== "import" && names.get(edge.from) === "Game.Entry.Picker.Run")
+      .map((edge) => `${edge.kind} ${names.get(edge.to) ?? ""}`)
+      .sort()).toEqual([
+      "call Game.Tables.Orchard.Tree.First",
+      "call Game.Tables.Orchard.Tree.Grow",
+      "call Game.Tables.Orchard.TryGet",
+      "construct Game.Tables.Orchard.Tree",
+    ]);
+  });
+});
+
+describe("C# types that are declared in another type", () => {
+  it("have their bare name only inside of it and in what extends it", () => {
+    const files = [
+      extract(
+        `namespace Game.Store {
+          public class Shelf {
+            public class List { }
+            public class Pin { }
+            void Sort() { var own = new List(); }
+          }
+        }`,
+        "Assets/Scripts/Shelf.cs",
+      ),
+      extract("namespace Game.Board { public class Pin { } }", "Assets/Scripts/Pin.cs"),
+      extract(
+        "namespace Game.Entry { class Rack : Shelf { void Fill() { var inherited = new List(); } } }",
+        "Assets/Scripts/Rack.cs",
+      ),
+      extract(
+        `namespace Game.Entry {
+          class Cart : List<int> {
+            void Load() { var none = new List<int>(); }
+            void Take() { var one = new Shelf.List(); }
+            void Mark() { var pin = new Pin(); }
+          }
+        }`,
+        "Assets/Scripts/Cart.cs",
+      ),
+    ];
+    const names = new Map(files
+      .flatMap((file) => file.symbols.map((symbol) => [symbol.id, symbol.qualifiedName] as const)));
+    const edges = resolveStructuralEdges(Object.fromEntries(files.map((file) => [file.path, file])));
+    expect(edges.map((edge) => [names.get(edge.from), edge.kind, names.get(edge.to)].join(" ")).sort()).toEqual([
+      "Game.Entry.Cart.Mark construct Game.Board.Pin",
+      "Game.Entry.Cart.Take construct Game.Store.Shelf.List",
+      "Game.Entry.Rack extends Game.Store.Shelf",
+      "Game.Entry.Rack.Fill construct Game.Store.Shelf.List",
+      "Game.Store.Shelf.Sort construct Game.Store.Shelf.List",
+    ]);
+  });
+
+  it("have it in their own file where the parser lost the type around the code", () => {
+    const shelf = extract(
+      `public class Shelf {
+        class Pin { }
+        void Load() {
+#if FAST
+        }
+#else
+        }
+#endif
+        void Mark() { var pin = new Pin(); }
+      }`,
+    );
+    const mark = shelf.symbols.find((symbol) => symbol.name === "Mark");
+    expect([mark?.qualifiedName, shelf.diagnostics.length > 0]).toEqual(["Load.Mark", true]);
+    expect(resolveStructuralEdges({ [shelf.path]: shelf })
+      .filter((edge) => edge.kind === "construct")
+      .map((edge) => [edge.from, edge.to])).toEqual([
+      [mark?.id, shelf.symbols.find((symbol) => symbol.name === "Pin")?.id],
+    ]);
+  });
+});
+
 describe("resolution of C# calls on typed receivers", () => {
   it("draws the edge to the method of the declared type, in another file and namespace", () => {
     const session = extract(

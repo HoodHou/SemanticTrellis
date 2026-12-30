@@ -1,6 +1,7 @@
 import { curatedContextForPaths, type CuratedPathContext } from "../domain/query.js";
 import type {
   StructuralBuildMetrics,
+  StructuralReference,
   StructuralReferenceKind,
   StructuralSymbol,
   StructuralSymbolKind,
@@ -8,10 +9,35 @@ import type {
 import { loadConfig, loadGraph } from "../infrastructure/project-store.js";
 import { repositoryPathExists } from "../infrastructure/repository-paths.js";
 import { holdsIndexedSource } from "../infrastructure/source-cache.js";
-import type { StructuralIndexReader } from "../ports/structural-index.js";
+import type { IndexedFile, ReferencePage, StructuralIndexReader } from "../ports/structural-index.js";
+import {
+  firstLineNaming,
+  firstLineNamingMember,
+  withoutComments,
+  type NamingLine,
+} from "../structural/comments.js";
 import { unlistedExtension } from "../structural/freshness.js";
-import { filesHoldingNames, openReferencesNaming } from "../structural/name-uses.js";
-import { declaredNamesOf, moduleNameOf, writtenTarget } from "../structural/resolver.js";
+import {
+  filesHoldingNames,
+  isTableDeclared,
+  namesInCode,
+  openReferencesNaming,
+  partsDeclaredBy,
+  partsLostWith,
+  referencesWithoutAnswer,
+  tableKeysOf,
+  tablesDeclaredBy,
+  type LostPart,
+  type TypePart,
+} from "../structural/name-uses.js";
+import {
+  isPlainWord,
+  isTypeSymbol,
+  moduleNameOf,
+  writtenTarget,
+} from "../structural/resolver.js";
+import { isSourceWord } from "../structural/source-evidence.js";
+import { readCurrentSource } from "./indexed-source.js";
 import { withStructuralIndex } from "./structure.js";
 
 /**
@@ -33,6 +59,15 @@ export interface ImpactCaller {
   toName: string;
   kind: StructuralReferenceKind;
   line: number;
+}
+
+/** The first line of code in another file that names what a changed file declares. */
+export interface ImpactMention {
+  path: string;
+  line: number;
+  /** The declared name that the line holds. */
+  name: string;
+  text: string;
 }
 
 export interface ImpactHotfixRisk {
@@ -71,6 +106,13 @@ export interface ProjectImpactReport {
   reasons: string[];
   totalUpstreamCallers: number;
   upstreamCallers: ImpactCaller[];
+  totalMentions: number;
+  /**
+   * The files that name what the change declares and that are no callers, by
+   * one line each: the type of a field, a window that is opened by its name,
+   * a text. The index records no reference for such a use.
+   */
+  mentions: ImpactMention[];
   hotfixRisks: ImpactHotfixRisk[];
   protocolTouches: ImpactProtocolTouch[];
   configTouches: ImpactConfigTouch[];
@@ -80,6 +122,7 @@ export interface ProjectImpactReport {
 
 export interface AnalyzeImpactOptions {
   files: readonly string[];
+  /** The most callers to list, and the most mentions; 40 when undefined. */
   maxCallers?: number | undefined;
   refresh?: boolean | undefined;
   repairStale?: boolean | undefined;
@@ -96,10 +139,14 @@ const TIER_RANK: Readonly<Record<PreReviewTier, number>> = { fast: 0, verify: 1,
 const HIGH_FAN_IN = 5;
 /** Paths that one reason lists. */
 const PATHS_IN_A_REASON = 5;
-/** A name that the text of more files holds is too common to point at any of them. */
+/** A plain word that the text of more files holds is too common to point at any of them. */
 const TELLING_MENTIONS = 20;
-/** A word as likely to stand for something else, in code and comments, as for a file. */
-const PLAIN_WORD = /^[a-z][a-z0-9]*$/;
+/** Files that are read for the line that names a changed file: for one of them, and for all. */
+const MENTIONS_READ = 200;
+const MENTION_FILES_READ = 400;
+const MENTION_CHARACTERS = 160;
+/** Reads of one table that are looked at. */
+const READS_OF_A_TABLE = 2_000;
 /** Files whose tables code reads by name. */
 const CONFIG_TABLE_FILE = /\.(?:csv|strellis\.json)$/i;
 
@@ -107,14 +154,53 @@ function normalizePath(raw: string): string {
   return raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
+/** A word that ends as the name of a file does: `gone.lua`, and not `v1.0`. */
+const ENDS_LIKE_A_FILE = /\.[A-Za-z]\w*$/;
+
+/**
+ * The changed files that one text lists, as a command line hands them over.
+ *
+ * Commas and line breaks separate them. A space does only where every word is
+ * a file of its own: PowerShell reads an unquoted `a.ts,b.ts` as two values
+ * and passes them on as `a.ts b.ts`, and a path can hold a space itself.
+ */
+export async function changedFilesOf(root: string, list: string): Promise<string[]> {
+  const entries = list.split(/[,\r\n]+/).map((entry) => entry.trim()).filter(Boolean);
+  const files = await Promise.all(entries.map(async (entry) => {
+    const words = entry.split(/\s+/);
+    if (words.length === 1 || await repositoryPathExists(root, entry)) return [entry];
+    const own = await Promise.all(words.map(async (word) =>
+      ENDS_LIKE_A_FILE.test(word) || await repositoryPathExists(root, word)));
+    return own.every(Boolean) ? words : [entry];
+  }));
+  return files.flat();
+}
+
+/** The first items of a list and how many follow; `partial` says that there may be others. */
 function listed(items: readonly string[], partial = false): string {
   const more = items.length - PATHS_IN_A_REASON;
-  return items.slice(0, PATHS_IN_A_REASON).join(", ") +
-    (more > 0 ? ` and ${partial ? "at least " : ""}${more} more` : "");
+  const rest = more > 0
+    ? ` and ${partial ? "at least " : ""}${more} more`
+    : partial ? " and possibly more" : "";
+  return items.slice(0, PATHS_IN_A_REASON).join(", ") + rest;
 }
 
 function byPlace(left: ImpactCaller, right: ImpactCaller): number {
   return left.fromPath.localeCompare(right.fromPath) || left.line - right.line;
+}
+
+/** Everything that the index records as a user of a changed file. */
+function usersIn(use: FileUse): ImpactCaller[] {
+  return [...use.callers, ...use.named, ...use.readers];
+}
+
+/** The mentions of several changed files, the first one of each file that holds them, by path. */
+function mentionsOf(uses: ReadonlyArray<readonly [string, FileUse]>): ImpactMention[] {
+  const byFile = new Map<string, ImpactMention>();
+  for (const mention of uses.flatMap(([, use]) => use.mentions)) {
+    if (!byFile.has(mention.path)) byFile.set(mention.path, mention);
+  }
+  return [...byFile.values()].sort((left, right) => left.path.localeCompare(right.path));
 }
 
 /** The extensions of the paths that only the project configuration keeps out of the index. */
@@ -135,16 +221,66 @@ interface FileUse {
   callers: ImpactCaller[];
   /** References that name the file and lead nowhere. */
   named: ImpactCaller[];
-  /** Files whose text holds the name of the file. Looked up when it has no caller. */
-  mentions: string[];
-  /** More files hold the names than were read. */
+  /** Those of them that name something no declaration answers. */
+  undeclared: ImpactCaller[];
+  /** Code that reads a configuration table of the file. */
+  readers: ImpactCaller[];
+  /** More files hold references to the file than were read. */
   partial: boolean;
+  /** The names that stand for the file, and the types that it declares a part of. */
+  names: string[];
+  parts: TypePart[];
+  /** The types that other files still declare, when the file is gone. */
+  lost: LostPart[];
+  /** The files that hold one of these names and no caller of the file. */
+  holders: IndexedFile[];
+  /** The holders that name the file in their code. */
+  mentions: ImpactMention[];
+  /** How many holders name a type that the file declares a part of, or did, and nothing of that part. */
+  besides: number;
+  /** More files hold the names than were read. */
+  moreMentions: boolean;
+}
+
+/** References to a changed file as its callers, with what their code writes for it. */
+function callersFrom(
+  reader: StructuralIndexReader,
+  path: string,
+  references: readonly StructuralReference[],
+): ImpactCaller[] {
+  const owners = reader.symbolsById([...new Set(references.map((reference) => reference.ownerSymbolId))]);
+  return references.map((reference) => ({
+    fromSymbolId: reference.ownerSymbolId,
+    fromName: owners.get(reference.ownerSymbolId)?.qualifiedName ?? reference.path,
+    fromPath: reference.path,
+    toSymbolId: `${path}#file`,
+    toName: reference.kind === "import" ? path : writtenTarget(reference),
+    kind: reference.kind,
+    line: reference.line,
+  }));
+}
+
+/**
+ * The configuration tables that a changed file holds. One that lost its
+ * header, or is gone, is read by the name of its file.
+ */
+function tablesOf(path: string, symbols: readonly StructuralSymbol[], gone: boolean): string[] {
+  const declared = tablesDeclaredBy(symbols);
+  const named = CONFIG_TABLE_FILE.test(path) || (gone && /\.lua$/i.test(path));
+  return declared.length > 0 || !named ? declared : [moduleNameOf(path)];
+}
+
+/** The reads of a configuration table of one file, and how many there are. */
+function readsOf(reader: StructuralIndexReader, path: string, tableName: string): ReferencePage {
+  return reader.referencesByKind(
+    ["reads_config"], { tables: tableKeysOf({ path, tableName }) }, READS_OF_A_TABLE,
+  );
 }
 
 /**
  * The references that name a changed file and that no edge was made from: to
  * a file that is gone, to a declaration that the change removed, or to one
- * that the index cannot follow, such as an inherited method.
+ * that the index cannot follow, such as one of two with the same name.
  */
 function namedCallers(
   reader: StructuralIndexReader,
@@ -152,48 +288,102 @@ function namedCallers(
   symbols: readonly StructuralSymbol[],
   gone: boolean,
   changed: ReadonlySet<string>,
-): Pick<FileUse, "named" | "partial"> {
-  const declared = declaredNamesOf(path, symbols);
-  // An import names a file by its path, and one that is on disk is resolved.
-  const names = gone ? [...new Set([moduleNameOf(path), ...declared])] : declared;
-  const { found, partial } = openReferencesNaming(reader, path, names, declared, changed);
-  if (gone && CONFIG_TABLE_FILE.test(path)) {
-    // Code names a table in a letter case of its own.
-    const table = moduleNameOf(path).toLowerCase();
-    found.push(...reader.referencesByKind(["reads_config"], table).filter((reference) =>
-      reference.targetName.toLowerCase() === table && !changed.has(reference.path)));
+): Pick<FileUse, "named" | "undeclared" | "partial"> {
+  const { found, partial } = openReferencesNaming(reader, path, symbols, gone, changed);
+  if (gone) {
+    // Code reads the table and not the file, so another Lua file may make it still.
+    const kept = symbols.length === 0 && /\.lua$/i.test(path)
+      ? (table: string): boolean => isTableDeclared(reader, table)
+      : (): boolean => false;
+    found.push(...tablesOf(path, symbols, gone)
+      .flatMap((table) => readsOf(reader, path, table).references)
+      .filter((reference) => !changed.has(reference.path) && !kept(reference.targetName)));
   }
-  const owners = reader.symbolsById([...new Set(found.map((reference) => reference.ownerSymbolId))]);
-  return {
-    named: found.map((reference) => ({
-      fromSymbolId: reference.ownerSymbolId,
-      fromName: owners.get(reference.ownerSymbolId)?.qualifiedName ?? reference.path,
-      fromPath: reference.path,
-      toSymbolId: `${path}#file`,
-      toName: reference.kind === "import" ? path : writtenTarget(reference),
-      kind: reference.kind,
-      line: reference.line,
-    })),
-    partial,
-  };
+  const unanswered = gone ? new Set() : referencesWithoutAnswer(reader, path, symbols, found);
+  const named = callersFrom(reader, path, found);
+  return { named, undeclared: named.filter((_, position) => unanswered.has(found[position])), partial };
 }
 
-/** The files whose text names a changed file that has no caller. */
-function mentionsOf(
+/**
+ * The files whose text holds a name of a changed file. A plain word that is
+ * no type of the file is looked for only when the file is gone, and then says
+ * something only when few files hold it.
+ */
+function holdersOf(
   reader: StructuralIndexReader,
   path: string,
   symbols: readonly StructuralSymbol[],
   gone: boolean,
-  changed: ReadonlySet<string>,
-): Pick<FileUse, "mentions" | "partial"> {
-  if (gone) {
-    const { found } = filesHoldingNames(reader, [moduleNameOf(path)], changed);
-    return { mentions: found.length > TELLING_MENTIONS ? [] : found, partial: false };
+  parts: ReadonlyArray<TypePart | LostPart>,
+  leaveOut: ReadonlySet<string>,
+): Pick<FileUse, "names" | "holders" | "moreMentions"> {
+  const own = moduleNameOf(path);
+  const types = new Set(symbols.filter(isTypeSymbol).map((type) => type.name));
+  const telling = namesInCode(reader, path, symbols, gone)
+    .filter((name) => types.has(name) || !isPlainWord(name));
+  const all = [...new Set(gone ? [own, ...telling] : telling)].filter(isSourceWord);
+  const names = all.filter((name) => !parts.some((part) => part.type === name));
+  const { found, partial } = filesHoldingNames(reader, all, leaveOut, MENTIONS_READ);
+  if (gone && isPlainWord(own) && found.length > TELLING_MENTIONS) {
+    return { names, holders: [], moreMentions: false };
   }
-  const names = declaredNamesOf(path, symbols).filter((name) => !PLAIN_WORD.test(name));
-  const { found, partial } = filesHoldingNames(reader, names, changed);
-  // A document that speaks of a type does not depend on it.
-  return { mentions: found.filter((other) => !/\.md$/i.test(other)), partial };
+  return {
+    names,
+    // A document that speaks of a type does not depend on it, but it is out of date once the type is gone.
+    holders: gone ? found : found.filter((file) => !/\.md$/i.test(file.path)),
+    moreMentions: partial,
+  };
+}
+
+/** The first line in the code of a file that names what another file declares of a type. */
+function firstLineOfPart(path: string, code: string, part: TypePart): NamingLine | null {
+  if (part.otherParts.has(path)) return firstLineNaming(code, part.ownMembers, MENTION_CHARACTERS);
+  return firstLineNaming(code, [part.type], MENTION_CHARACTERS) === null
+    ? null
+    : firstLineNaming(code, part.members, MENTION_CHARACTERS, true);
+}
+
+/**
+ * Reads the holders of every changed file and keeps those that name it in
+ * their code, as they are on disk now. A name in a comment is no use of it.
+ */
+async function readMentions(root: string, uses: Iterable<FileUse>): Promise<void> {
+  const wanted = new Map<string, { file: IndexedFile; uses: FileUse[] }>();
+  for (const use of uses) {
+    for (const file of use.holders) {
+      const known = wanted.get(file.path);
+      if (known !== undefined) known.uses.push(use);
+      else if (wanted.size < MENTION_FILES_READ) wanted.set(file.path, { file, uses: [use] });
+      else use.moreMentions = true;
+    }
+  }
+  const read = await Promise.all([...wanted.values()].map(async ({ file, uses: naming }) => {
+    const source = await readCurrentSource(root, file.path, file.hash);
+    return { file, source, naming };
+  }));
+  for (const { file, source, naming } of read) {
+    if (source === null) continue;
+    const code = withoutComments(file.path, source);
+    for (const use of naming) {
+      let found = firstLineNaming(code, use.names, MENTION_CHARACTERS);
+      for (const part of use.parts) found ??= firstLineOfPart(file.path, code, part);
+      for (const { type, has } of use.lost) {
+        found ??= firstLineNamingMember(code, type, (member) => !has(member), MENTION_CHARACTERS);
+      }
+      if (found !== null) {
+        use.mentions.push({ path: file.path, ...found });
+        continue;
+      }
+      const types = [...use.parts, ...use.lost.filter((part) => !part.declaredIn.includes(file.path))]
+        .map((part) => part.type);
+      if (firstLineNaming(code, types, MENTION_CHARACTERS) !== null) use.besides += 1;
+    }
+  }
+}
+
+/** The types that other files declare too, whether the changed file is there or gone. */
+function splitTypesOf(use: FileUse): Array<TypePart | LostPart> {
+  return [...use.parts, ...use.lost];
 }
 
 /** What the index and the curated graph hold about a change. */
@@ -240,6 +430,8 @@ function analyzeChange(
   const addConfig = onceFor(analysis.configTouches);
   const symbolsOf = new Map<string, StructuralSymbol[]>();
   const symbolById = new Map<string, StructuralSymbol>();
+  const readersOf = new Map<string, ImpactCaller[]>();
+  const readsMet = new Set<string>();
 
   for (const path of changedFiles) {
     const contribution = reader.contribution(path);
@@ -261,18 +453,14 @@ function analyzeChange(
       if (definitions.length === 0) addDefinition(path, moduleNameOf(path), 1);
     }
 
-    const tables = contribution.symbols
-      .filter((symbol) => symbol.kind === "sheet" || symbol.kind === "table")
-      .map((symbol) => symbol.name);
-    // A table that lost its header is read by the name of its file.
-    if (tables.length === 0 && CONFIG_TABLE_FILE.test(path)) tables.push(moduleNameOf(path));
-    for (const tableName of tables) {
-      addConfig(`config_table_modified|${path}|${tableName}`, () => ({
-        kind: "config_table_modified",
-        path,
-        tableName,
-        codeReaderCount: reader.referencesByKind(["reads_config"], tableName, 100).length,
-      }));
+    for (const tableName of tablesOf(path, contribution.symbols, missing.has(path))) {
+      const { references, total } = readsOf(reader, path, tableName);
+      addConfig(`config_table_modified|${path}|${tableName}`, () =>
+        ({ kind: "config_table_modified", path, tableName, codeReaderCount: total }));
+      // The sheets of one workbook are often read by one name: a read counts once.
+      const fresh = references.filter((reference) => !changed.has(reference.path) && !readsMet.has(reference.id));
+      for (const reference of fresh) readsMet.add(reference.id);
+      readersOf.set(path, [...readersOf.get(path) ?? [], ...callersFrom(reader, path, fresh)]);
     }
 
     for (const reference of contribution.references) {
@@ -298,9 +486,22 @@ function analyzeChange(
   }
 
   for (const path of changedFiles) {
-    if (!symbolsOf.has(path) && !missing.has(path)) continue;
-    const { named, partial } = namedCallers(reader, path, symbolsOf.get(path) ?? [], missing.has(path), changed);
-    analysis.uses.set(path, { callers: [], named, mentions: [], partial });
+    const gone = missing.has(path);
+    if (!symbolsOf.has(path) && !gone) continue;
+    const symbols = symbolsOf.get(path) ?? [];
+    analysis.uses.set(path, {
+      callers: [],
+      ...namedCallers(reader, path, symbols, gone, changed),
+      // Those of a table that is gone are among the named callers.
+      readers: gone ? [] : readersOf.get(path) ?? [],
+      names: [],
+      parts: gone ? [] : partsDeclaredBy(reader, path, symbols),
+      lost: gone ? partsLostWith(reader, path, symbols, missing) : [],
+      holders: [],
+      mentions: [],
+      besides: 0,
+      moreMentions: false,
+    });
   }
 
   // An index that was not refreshed since a file went still holds its callers.
@@ -322,9 +523,13 @@ function analyzeChange(
       }));
     }
     const key = `${edge.from}|${edge.to}|${edge.kind}|${edge.line}`;
-    if (changed.has(from.path) || seenEdges.has(key)) continue;
+    const use = analysis.uses.get(to.path);
+    if (use === undefined || changed.has(from.path) || seenEdges.has(key)) continue;
+    // `using Items = Game.Items;` leads to one of the files that declare the
+    // type. Which of them the code uses is said by what it names of the type.
+    if (edge.kind === "import" && splitTypesOf(use).some((part) => part.type === to.name)) continue;
     seenEdges.add(key);
-    analysis.uses.get(to.path)?.callers.push({
+    use.callers.push({
       fromSymbolId: edge.from,
       fromName: from.qualifiedName,
       fromPath: from.path,
@@ -348,17 +553,18 @@ function analyzeChange(
         line: caller.line,
       }));
     }
-    if (use.callers.length + use.named.length > 0) continue;
-    Object.assign(use, mentionsOf(reader, path, symbolsOf.get(path) ?? [], missing.has(path), changed));
+    const known = new Set([...changed, ...usersIn(use).map((caller) => caller.fromPath)]);
+    const symbols = symbolsOf.get(path) ?? [];
+    Object.assign(use, holdersOf(reader, path, symbols, missing.has(path), splitTypesOf(use), known));
   }
   return analysis;
 }
 
 /**
  * Computes a deterministic pre-review impact and architecture compliance report
- * for a set of changed repository-relative files: upstream callers, Lua hotfix
- * overrides, protocol/config touches, locked curated nodes, invariants, and
- * governing skills.
+ * for a set of changed repository-relative files: upstream callers, other
+ * files that name what changed, Lua hotfix overrides, protocol/config touches,
+ * locked curated nodes, invariants, and governing skills.
  *
  * What the index cannot say about a changed file is a part of the report: one
  * that is gone is answered for by what still names it, and one that the index
@@ -400,14 +606,15 @@ export async function analyzeProjectImpact(
       const staleChangedFiles = changedFiles.filter((_, position) => onDisk[position] === "newer");
       const missing = new Set(missingChangedFiles);
       const analyzed = reader.snapshot(() => analyzeChange(reader, changedFiles, missing));
+      await readMentions(root, analyzed.uses.values());
 
       const usesOf = (gone: boolean): Array<[string, FileUse]> =>
         [...analyzed.uses].filter(([path]) => missing.has(path) === gone);
-      const isUsed = ([, use]: [string, FileUse]): boolean => use.callers.length + use.named.length > 0;
+      const isUsed = ([, use]: [string, FileUse]): boolean => usersIn(use).length > 0;
 
       const missingInUse = usesOf(true).filter(isUsed);
       for (const [path, use] of missingInUse.slice(0, PATHS_IN_A_REASON)) {
-        const callers = [...use.callers, ...use.named];
+        const callers = usersIn(use);
         const files = new Set(callers.map((caller) => caller.fromPath)).size;
         find(
           "must-review",
@@ -450,13 +657,13 @@ export async function analyzeProjectImpact(
       if (modifiedConfigsWithReaders.length > 0) {
         find(
           "must-review",
-          `Modifies configuration table(s) actively read by code: ${modifiedConfigsWithReaders.map((c) => c.tableName).join(", ")}.`,
+          `Modifies configuration table(s) actively read by code: ${listed(modifiedConfigsWithReaders.map((c) => c.tableName))}.`,
         );
       }
 
       const present = usesOf(false);
-      const named = present.flatMap(([, use]) => use.named).sort(byPlace);
-      const callers = [...present.flatMap(([, use]) => use.callers), ...named].sort(byPlace);
+      const undeclared = present.flatMap(([, use]) => use.undeclared).sort(byPlace);
+      const callers = present.flatMap(([, use]) => [...use.callers, ...use.named]).sort(byPlace);
       if (callers.length > 0) {
         const partial = present.some((entry) => isUsed(entry) && entry[1].partial);
         const many = callers.length >= HIGH_FAN_IN;
@@ -464,9 +671,9 @@ export async function analyzeProjectImpact(
           many ? "must-review" : "verify",
           `${many ? "High fan-in: " : ""}${partial ? "at least " : ""}${callers.length} ` +
             `external ${many ? "callers depend" : "caller(s) depend"} on changed symbols.` +
-            (named.length > 0
-              ? ` ${named.length} of them name what the index holds no single declaration for; ` +
-                `check that the change did not remove it: ${listed([...new Set(named.map((caller) => caller.toName))])}.`
+            (undeclared.length > 0
+              ? ` ${undeclared.length} of them name what the index holds no declaration for; ` +
+                `check that the change did not remove it: ${listed([...new Set(undeclared.map((caller) => caller.toName))])}.`
               : ""),
         );
       }
@@ -482,28 +689,83 @@ export async function analyzeProjectImpact(
       if (curatedContext !== null && curatedContext.skills.length > 0) {
         find("verify", `Governed by skill(s): ${curatedContext.skills.join(", ")}.`);
       }
-      const onlyMentioned = present.filter(([, use]) => use.mentions.length > 0);
+      const upstreamCallers = [
+        ...missingInUse.flatMap(([, use]) => usersIn(use)).sort(byPlace),
+        ...present.flatMap(([, use]) => usersIn(use)).sort(byPlace),
+      ];
+      const calling = new Set(upstreamCallers.map((caller) => caller.fromPath));
+      const besideCallers = (uses: Array<[string, FileUse]>): ImpactMention[] =>
+        mentionsOf(uses).filter((mention) => !calling.has(mention.path));
+      const onlyMentioned = present.filter((entry) => !isUsed(entry) && entry[1].mentions.length > 0);
       if (onlyMentioned.length > 0) {
         find(
           "verify",
           `${onlyMentioned.length} changed file(s) have no recorded caller, but other files hold their names: ` +
             `${listed(
-              [...new Set(onlyMentioned.flatMap(([, use]) => use.mentions))].sort(),
-              onlyMentioned.some(([, use]) => use.partial),
+              mentionsOf(onlyMentioned).map((mention) => mention.path),
+              onlyMentioned.some(([, use]) => use.moreMentions),
             )}.`,
+        );
+      }
+      const mentions = besideCallers([...analyzed.uses]);
+      const used = [...analyzed.uses].filter(isUsed);
+      const naming = besideCallers(used).map((mention) => mention.path);
+      if (naming.length > 0) {
+        const partial = used.some(([, use]) => use.moreMentions);
+        find(
+          "verify",
+          `${partial ? "At least " : ""}${naming.length} other file(s) name what the change declares, ` +
+            `where the index holds no reference: ${listed(naming, partial)}.`,
+        );
+      }
+
+      const besides = present.filter((entry) =>
+        !isUsed(entry) && entry[1].mentions.length === 0 && entry[1].besides > 0);
+      if (besides.length > 0) {
+        find(
+          "verify",
+          `Other files name the type that ${besides.length} changed file(s) declare a part of, and nothing that is ` +
+            "in the part now; check that the change did not remove what they use: " +
+            `${listed(besides.map(([path]) => path))}.`,
         );
       }
 
       // What could not be examined. None of it may pass for an all-clear.
+      const unread = present.filter(([, use]) =>
+        use.moreMentions && use.mentions.length === 0 && use.besides === 0);
+      if (unread.length > 0) {
+        find(
+          "verify",
+          `The names of ${unread.length} changed file(s) are in the text of more files than were read, ` +
+            `and none of those read holds them in its code: ${listed(unread.map(([path]) => path))}.`,
+        );
+      }
       const missingUnused = usesOf(true).filter((entry) => !isUsed(entry));
       if (missingUnused.length > 0) {
-        const mentions = [...new Set(missingUnused.flatMap(([, use]) => use.mentions))];
+        const holding = mentionsOf(missingUnused).map((mention) => mention.path);
+        const partial = missingUnused.some(([, use]) => use.moreMentions);
         find(
           "verify",
           `${missingUnused.length} changed file(s) are not on disk (deleted, renamed, mistyped, or not checked out), ` +
             `and no indexed reference names them: ${listed(missingUnused.map(([path]) => path))}. ` +
             "Code that uses them by another name is not found." +
-            (mentions.length > 0 ? ` The name is still in the text of ${listed(mentions)}.` : ""),
+            (holding.length > 0 ? ` The name is still in the text of ${listed(holding, partial)}.` : ""),
+        );
+      }
+      const cutTypes = usesOf(true).filter(([, use]) => use.lost.length > 0);
+      if (cutTypes.length > 0) {
+        const lost = cutTypes.flatMap(([, use]) => use.lost);
+        const declaring = [...new Set(lost.flatMap((part) => part.declaredIn))].sort();
+        const besides = cutTypes.reduce((total, [, use]) => total + use.besides, 0);
+        const partial = cutTypes.some(([, use]) => use.moreMentions);
+        find(
+          "verify",
+          `${declaring.length} other file(s) still declare ${listed([...new Set(lost.map((part) => part.type))])}, ` +
+            "a part of which is gone, and can use that without naming the type: " +
+            `${listed(declaring)}.` +
+            (besides > 0
+              ? ` ${partial ? "At least " : ""}${besides} more file(s) name the type and no member that is gone.`
+              : ""),
         );
       }
       if (staleChangedFiles.length > 0) {
@@ -539,11 +801,6 @@ export async function analyzeProjectImpact(
 
       // The gravest first; findings of one tier keep their order.
       findings.sort((left, right) => TIER_RANK[right.tier] - TIER_RANK[left.tier]);
-      const upstreamCallers = [
-        ...missingInUse.flatMap(([, use]) => [...use.callers, ...use.named]).sort(byPlace),
-        ...callers,
-      ];
-
       return {
         changedFiles,
         indexedChangedFiles: analyzed.indexedChangedFiles,
@@ -555,6 +812,8 @@ export async function analyzeProjectImpact(
           : ["Isolated change with no external callers, hotfix hooks, protocols, or locked architecture nodes."],
         totalUpstreamCallers: upstreamCallers.length,
         upstreamCallers: upstreamCallers.slice(0, maxCallers),
+        totalMentions: mentions.length,
+        mentions: mentions.slice(0, maxCallers),
         hotfixRisks: analyzed.hotfixRisks,
         protocolTouches: analyzed.protocolTouches,
         configTouches: analyzed.configTouches,

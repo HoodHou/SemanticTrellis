@@ -3,7 +3,14 @@ import type {
   ConfigTableSummary,
   StructuralBuildMetrics,
 } from "../domain/structural.js";
+import type { ConfigRowPage } from "../ports/structural-index.js";
+import { tableKeysOf } from "../structural/name-uses.js";
+import { writtenTarget } from "../structural/resolver.js";
 import { withStructuralIndex } from "./structure.js";
+
+/** Tables and code readers that one answer lists. */
+const TABLES_LISTED = 100;
+const READERS_LISTED = 50;
 
 export interface QueryConfigOptions {
   table?: string | undefined;
@@ -19,12 +26,23 @@ export interface ConfigCodeReader {
   ownerSymbolId: string;
   ownerName: string;
   line: number;
+  /** What the code writes to read the table, which often says what of it: `Config.ShopItem.prices`. */
+  reads: string;
 }
 
 export interface ProjectConfigQueryResult {
   table: string | null;
   rowId: string | null;
   query: string | null;
+  /** What matches and is not listed: tables, rows, and places that read a table. */
+  omittedTables: number;
+  omittedRows: number;
+  omittedCodeReaders: number;
+  /**
+   * The tables of the rows that a search by id or text lists. Without such a
+   * search, and when it finds no row of a table that was named, the tables
+   * whose name matches.
+   */
   tables: ConfigTableSummary[];
   rows: ConfigRowMatch[];
   codeReaders: ConfigCodeReader[];
@@ -34,7 +52,7 @@ export interface ProjectConfigQueryResult {
 /**
  * Queries configuration table schemas, cross-table foreign keys, data rows
  * (by table name, exact row ID, or Chinese/English full-text search), and code
- * sites that read the matched tables.
+ * sites that read the matched tables, and says how much of each it left out.
  */
 export async function queryProjectConfig(
   root: string,
@@ -49,38 +67,46 @@ export async function queryProjectConfig(
     root,
     { refresh: options.refresh === true, repairStale: options.repairStale !== false },
     async (reader, build) => {
-      const { tables, rows, codeReaders } = reader.snapshot(() => {
-        const matchedTables = reader.configTables(table, 100);
-        const shouldQueryRows = rowId !== null || query !== null || table !== null;
-        const matchedRows = shouldQueryRows
+      const found = reader.snapshot(() => {
+        const searched = rowId !== null || query !== null;
+        const matched: ConfigRowPage = searched || table !== null
           ? reader.queryConfigRows({
             table: table ?? undefined,
             rowId: rowId ?? undefined,
             query: query ?? undefined,
             limit,
           })
-          : [];
-        const readerRefs = table !== null
-          ? reader.referencesByKind(["reads_config"], table, 50)
-          : [];
-        const owners = reader.symbolsById(readerRefs.map((r) => r.ownerSymbolId));
-        const readers: ConfigCodeReader[] = readerRefs.map((ref) => ({
-          path: ref.path,
-          ownerSymbolId: ref.ownerSymbolId,
-          ownerName: owners.get(ref.ownerSymbolId)?.qualifiedName ?? ref.ownerSymbolId,
-          line: ref.line,
-        }));
-        return { tables: matchedTables, rows: matchedRows, codeReaders: readers };
+          : { rows: [], total: 0, tables: 0 };
+        // A search lists the tables of its rows and no others. One that finds
+        // nothing in a named table still says what that table holds.
+        const named = !searched || (table !== null && matched.total === 0)
+          ? reader.configTables(table, TABLES_LISTED)
+          : null;
+        const tables = named?.tables ?? reader.configTablesOf(matched.rows);
+        const read = table === null
+          ? { references: [], total: 0 }
+          : reader.referencesByKind(
+            ["reads_config"],
+            { text: table, tables: tables.flatMap(tableKeysOf) },
+            READERS_LISTED,
+          );
+        const owners = reader.symbolsById(read.references.map((ref) => ref.ownerSymbolId));
+        return {
+          omittedTables: (named?.total ?? matched.tables) - tables.length,
+          omittedRows: matched.total - matched.rows.length,
+          omittedCodeReaders: read.total - read.references.length,
+          tables,
+          rows: matched.rows,
+          codeReaders: read.references.map((ref): ConfigCodeReader => ({
+            path: ref.path,
+            ownerSymbolId: ref.ownerSymbolId,
+            ownerName: owners.get(ref.ownerSymbolId)?.qualifiedName ?? ref.ownerSymbolId,
+            line: ref.line,
+            reads: writtenTarget(ref),
+          })),
+        };
       });
-      return {
-        table,
-        rowId,
-        query,
-        tables,
-        rows,
-        codeReaders,
-        build,
-      };
+      return { table, rowId, query, ...found, build };
     },
   );
 }

@@ -93,8 +93,8 @@ curation need full mode. See
 | What an agent is sent | Full mode | Query mode |
 |---|---|---|
 | Tools | 31 | 9 |
-| Tool list, characters | 89,662 | 6,489 |
-| Of which names, descriptions, and input schemas | 19,312 | 5,455 |
+| Tool list, characters | 91,786 | 6,721 |
+| Of which names, descriptions, and input schemas | 19,544 | 5,687 |
 | A result | text and structured content | text |
 
 ## Servers that do not refresh
@@ -258,11 +258,20 @@ quote from them. See
 
 The CLI and the library can start a trace from such a value: a query that
 names no symbol is searched as text, and the trace starts from the symbols
-that hold it. The tool does not, and a query that names no symbol is a miss
-with suggestions. In an agent test, sessions that were told to trace a number
-or a label reached their first trace one request sooner, made as many
-requests in all, and cost more tokens. See
-[ADR 0042](../adr/0042-a-trace-can-start-from-a-text.md).
+that hold it. The tool does not, and such a query is a miss with suggestions.
+In an agent test, sessions that were told to trace a number or a label reached
+their first trace one request sooner, made as many requests in all, and cost
+more tokens. See [ADR 0042](../adr/0042-a-trace-can-start-from-a-text.md).
+
+A miss on a name also says what is left of it. When the query reads as a name,
+an id, or a path, `mentions` lists the lines that still write it, up to 20,
+code before comments and documents: that is where a deleted class is still
+used. With `also`, each name without a symbol has `mentions` of its own in
+`queries`. A `total` of 0 means that no indexed file holds the name. A member
+that no line writes behind its owner is searched by the part of the query that
+nothing declares, and `narrower` gives the search that found none. For a whole
+file that is gone, `semantic_trellis_impact` answers with the references
+themselves. See [ADR 0062](../adr/0062-a-read-answers-for-what-is-only-named.md).
 
 A trace still answers where there is no edge to follow:
 
@@ -337,7 +346,8 @@ A host may show its model only the start of a server's instructions. Codex CLI
 0.173.0 shows 250 characters of them, the last three of them dots, and shows no
 tool description before the first call. The query instructions fit in 241
 characters. In full mode the approval rule, tool choices and batching advice
-fit before the cut.
+fit before the cut. An agent that reads through the skill needs a line in its
+rule file with Codex 0.178; see [Agent skill](skill.md#codex-needs-a-line).
 
 A rule in the rule file of the host, such as `AGENTS.md` or `CLAUDE.md`, is
 read with every task. A rule can also explain how to use a grouped trace.
@@ -595,16 +605,17 @@ a data table, such as `data_skill.erl`.
 
 | Input | Default | Meaning |
 |---|---|---|
-| `table` | none | A part of a table name, in any letter case |
+| `table` | none | A part of a table name, in any letter case and with or without underscores: `ShopItem` finds `shop_item` |
 | `rowId` | none | The exact id of a row |
 | `query` | none | Texts separated by spaces, in any letter case. A row must hold all of them, in a value, the name or description of a field, or the name of its table |
 | `limit` | 20 | Rows to list, up to 200 |
 
 | Field | Meaning |
 |---|---|
-| `tables` | Each table that `table` matches, or every table without it, up to 100: `tableName`, `path`, `rowCount`, `fields`, and `foreignKeys`, the tables its fields refer to |
+| `tables` | The tables of the rows that a search by `rowId` or `query` found. Without one, or when it finds no row of a table that was named, each table that `table` matches, or every table, up to 100: `tableName`, `path`, `rowCount`, `fields`, and `foreignKeys`, the tables its fields refer to |
 | `rows` | The rows that match everything asked for, each with its `rowId`, its `line`, and the `row` itself. Without any input none are listed |
-| `codeReaders` | With `table`: the code that reads a table of such a name, up to 50 places |
+| `codeReaders` | With `table`: the code that reads a table of such a name, up to 50 places, each with what it `reads`, such as `Config.ShopItem.prices` |
+| `omittedTables`, `omittedRows`, `omittedCodeReaders` | How many of each match and are not listed. Given only where a list was cut |
 
 A CSV table is called after its file. Its first row names the fields. A row
 of types and a row of descriptions may follow and are recognized. The id of a
@@ -626,19 +637,28 @@ kind of their own, and `semantic_trellis_bridges` lists them.
 | `hotfixes` | Lua: `xlua.hotfix(CS.Game.Unit, "Hit", …)` and its form with a table of functions |
 | `sends_proto` | Lua and Erlang: a call of a function that sends, with the protocol it names |
 | `handles_proto` | Lua: a call that registers a handler. Erlang: a function whose head matches a record such as `cs_login`, `s2c_login`, or `m_101_tos`, or a handler function whose head matches a protocol number |
-| `reads_config` | Lua: `GetConfig("Skill")`, `Config.Skill.get(…)`, `data_skill.get(…)`, and the like. Erlang: a call into a module named like `data_skill`, `cfg_skill`, or `skill_config` |
+| `reads_config` | Lua: `GetConfig("Skill")`, `data_skill.get(…)`, and the like, and every place that reads a table kept in `Config`, `Cfg`, or `Tables`, as `Config.ShopItem.prices[id]` does. Erlang: a call into a module named like `data_skill`, `cfg_skill`, or `skill_config` |
 
 | Input | Default | Meaning |
 |---|---|---|
 | `kinds` | the four above | Kinds of reference to list |
-| `target` | none | A part of the name that is referred to |
+| `target` | none | A part of the name that is referred to. The name of a table finds its readers in either spelling, `shop_item` or `ShopItem` |
 | `limit` | 100 | Entries to list, up to 500 |
+| `offset` | 0 | Entries to pass over, to go on where a list was cut |
 
 An entry has its `kind`, the `path` and `line` of the reference, the symbol it
 is in, and what it refers to: `targetName`, and `targetQualifier` with the
-layer in front, such as `proto::CS_CAST_SKILL`. The names of both ends of a
-protocol can be compared even when the client and the server are different
-repositories.
+layer in front, such as `proto::CS_CAST_SKILL` or
+`config::Config.ShopItem.prices`. When the list was cut, `omittedEntries`
+counts the entries after it and `nextOffset` is the `offset` that lists them.
+The names of both ends of a protocol can be compared even when the client and
+the server are different repositories.
+
+A table that Lua keeps in `Config`, `Cfg`, or `Tables` is read once for each
+line and each part of it that the line names. The lines that make the table,
+values written to it, functions of the namespace such as `Config.Get(…)`, and a
+name computed at run time, `Config[name]`, are not reads. See
+[ADR 0062](../adr/0062-a-read-answers-for-what-is-only-named.md).
 
 Which functions send, handle, and read is recognized by name. A project that
 calls them otherwise says so in `.semantic-trellis/config.json`; its names are
@@ -667,7 +687,7 @@ computed from the index and the curated graph; no model is asked.
 | `reviewTier` | Given when |
 |---|---|
 | `must-review` | Five or more references from other files lead to what changed; a changed file is gone and something still refers to it; the change touches an xLua hotfix, a protocol, a table that code reads, a locked curated node, or an invariant |
-| `verify` | Up to four references from other files lead to it; other files only hold its name; it touches another table, a curated node, or the files of a skill; more than two files changed; or something could not be examined |
+| `verify` | Up to four references from other files lead to it; other files only name it in their code; it touches another table, a curated node, or the files of a skill; more than two files changed; or something could not be examined |
 | `fast` | None of that, and every changed file was examined as it is on disk |
 
 `reasons` says why, the gravest first. What could not be examined is a reason
@@ -679,7 +699,8 @@ that the parser could not read in full, or that is not on disk.
 | `changedFiles`, `indexedChangedFiles` | The files asked about, and those that the index holds |
 | `missingChangedFiles` | Those that are not on disk: deleted, renamed, or mistyped |
 | `staleChangedFiles` | Those that are newer than the index, only without a refresh |
-| `totalUpstreamCallers`, `upstreamCallers` | References from other files, up to `maxCallers` of them, 40 unless given |
+| `totalUpstreamCallers`, `upstreamCallers` | References from other files, up to `maxCallers` of them, 40 unless given. The code that reads a changed table is among them, as `reads_config` |
+| `totalMentions`, `mentions` | Other files that name in their code what a changed file declares and hold no reference to it, with one line each: a field of its type, or its name in a string. As many as `maxCallers` |
 | `hotfixRisks`, `protocolTouches`, `configTouches` | The hotfixes, protocols, and tables involved, each with its place |
 | `curatedContext` | The curated nodes that own the files, their invariants, and their skills |
 
@@ -690,6 +711,21 @@ function that the change deleted: the entry then has the name as
 refresh, `impact` does not notice that a changed file lost a global Lua
 function, a C# extension method, or a C# type that is not called after its
 file. See [ADR 0061](../adr/0061-an-answer-says-what-it-did-not-look-at.md).
+
+A file that only speaks of a changed type in a comment does not count. The
+text of other files is read as it is now, at most 200 files for one changed
+file and 400 for a change, and the reason says when there are more. A Lua file
+that makes a table of `Config`, `Cfg`, or `Tables` is a table like a CSV file,
+so its readers are listed.
+
+Several C# files can declare one type, such as `Shop.cs` and `Shop.Items.cs`.
+For `Shop.Items.cs` a file is listed when it names one of the members that are
+declared there. A file that names `Shop` alone is listed for `Shop.cs`. When
+`Shop` is named and nothing that the changed part declares now, the change may
+have removed what is used, and the tier is `verify`. When `Shop.Items.cs` is
+gone, code is listed that names a member of `Shop` which no file declares any
+more. See
+[ADR 0062](../adr/0062-a-read-answers-for-what-is-only-named.md).
 
 ## Curated knowledge in a read
 

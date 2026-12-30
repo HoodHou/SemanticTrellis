@@ -874,7 +874,7 @@ export function createSemanticTrellisMcpServer(
     "semantic_trellis_query_config",
     {
       title: "Query Configuration Tables",
-      description: "Query config schemas, rows by ID or text, FKs, and code readers.",
+      description: "Query config schemas, rows by ID or text, FKs, and code readers. `omitted…` counts what was cut.",
       inputSchema: z.object({
         table: z.string().optional(),
         rowId: z.string().optional(),
@@ -896,11 +896,13 @@ export function createSemanticTrellisMcpServer(
     "semantic_trellis_bridges",
     {
       title: "Query Cross-Boundary Bridges",
-      description: "List hotfixes, sends_proto, handles_proto, and reads_config anchors.",
+      description:
+        "List hotfixes, sends_proto, handles_proto, and reads_config anchors. A long list is cut: `offset: nextOffset` lists the rest.",
       inputSchema: z.object({
         kinds: z.array(z.enum(STRUCTURAL_REFERENCE_KINDS)).optional(),
         target: z.string().optional(),
         limit: z.number().int().min(1).max(500).default(100),
+        offset: z.number().int().min(0).default(0),
       }),
       outputSchema: bridgesOutputSchema,
       annotations: {
@@ -909,15 +911,16 @@ export function createSemanticTrellisMcpServer(
         openWorldHint: false,
       },
     },
-    async ({ kinds, target, limit }) =>
-      safe(async () => agentBridges(root, { kinds, target, limit, repairStale })),
+    async ({ kinds, target, limit, offset }) =>
+      safe(async () => agentBridges(root, { kinds, target, limit, offset, repairStale })),
   );
 
   registerTool(
     "semantic_trellis_impact",
     {
       title: "Analyze Change Impact",
-      description: "Pre-review impact: callers, hotfixes, protocols, configs, locked nodes, invariants.",
+      description:
+        "Pre-review impact of changed or deleted files: callers, other files that name what changed, hotfixes, protocols, configs, locked nodes, invariants.",
       inputSchema: z.object({
         files: z.array(z.string().min(1)).min(1).max(500),
         maxCallers: z.number().int().min(1).max(200).default(40),

@@ -37,6 +37,22 @@ export async function readIndexedSource(
   }
 }
 
+/**
+ * The text of a file as it is on disk now, also when it changed since it was
+ * indexed with `hash`; null when it is gone.
+ */
+export async function readCurrentSource(root: string, path: string, hash: string): Promise<string | null> {
+  try {
+    return await readVerifiedSource(root, path, hash, { sweep: true });
+  } catch (error) {
+    if (!isStaleSourceError(error)) throw error;
+    // The failed read says what the file holds now.
+    return error instanceof SourceHashMismatchError
+      ? readIndexedSource(root, path, error.actualHash, new Set(), { sweep: true })
+      : null;
+  }
+}
+
 /** The changed files an answer met, those it shows something of first; nothing when it met none. */
 export function staleFilesOf(
   stale: ReadonlySet<string>,

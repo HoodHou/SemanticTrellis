@@ -377,11 +377,19 @@ export function compactTrace(result: TraceResult) {
   });
   const members = compactMembers(result);
   const omittedMembers = result.members.reduce((total, group) => total + group.omitted, 0);
-  const mentions = result.mentions;
+  const missing = new Map(result.missing?.map(({ query, mentions }) => [query, mentions]));
+  // Of a single name that no symbol carries, the lines that still write it
+  // stand where those of a focus do.
+  const mentions = result.mentions ?? (trace.queries === undefined ? missing.get(trace.query) : undefined);
   return {
     trace: {
       query: trace.query,
-      ...(trace.queries && { queries: trace.queries }),
+      ...(trace.queries && {
+        queries: trace.queries.map((asked) => {
+          const written = missing.get(asked.query);
+          return written === undefined ? asked : { ...asked, mentions: compactMentions(written) };
+        }),
+      }),
       direction: trace.direction,
       depth: trace.depth,
       found: trace.found,
@@ -395,9 +403,9 @@ export function compactTrace(result: TraceResult) {
       // it: the id of a member is `<path>#<kind>:<name>` unless `id` is given.
       ...(members.length > 0 ? { members } : {}),
       ...(omittedMembers > 0 ? { omittedMembers } : {}),
-      // Lines of text that name a focus without resolved callers; they are
-      // not edges. Absent when no search ran.
-      ...(mentions === null ? {} : { mentions: compactMentions(mentions) }),
+      // Lines of text that name a focus without resolved callers, or a name
+      // that no symbol carries; they are not edges. Absent when no search ran.
+      ...(mentions === undefined ? {} : { mentions: compactMentions(mentions) }),
       // How the class or table that declares a function or method without
       // resolved callers is used: the lines that name it, which of its other
       // methods are referenced and where, and which are not.
@@ -489,12 +497,32 @@ function withoutMetrics<T extends { build: StructuralBuildMetrics }>({ build, ..
   return { ...answer, ...refreshed(build), ...readOnlyIndex(build) };
 }
 
+/** What a list left out, said before the list and only when it left something out. */
+function omitted<K extends string>(counts: Record<K, number>): Partial<Record<K, number>> {
+  return Object.fromEntries(
+    Object.entries<number>(counts).filter(([, count]) => count > 0),
+  ) as Partial<Record<K, number>>;
+}
+
 export function compactConfigQuery(result: ProjectConfigQueryResult) {
-  return withoutMetrics(result);
+  const { table, rowId, query, omittedTables, omittedRows, omittedCodeReaders, ...found } = withoutMetrics(result);
+  return {
+    table,
+    rowId,
+    query,
+    ...omitted({ omittedTables, omittedRows, omittedCodeReaders }),
+    ...found,
+  };
 }
 
 export function compactBridges(result: StructuralBridgesResult) {
-  return withoutMetrics(result);
+  const { kinds, targetFilter, offset, omittedEntries, ...found } = withoutMetrics(result);
+  return {
+    kinds,
+    targetFilter,
+    ...(omittedEntries > 0 ? { omittedEntries, nextOffset: offset + found.entries.length } : {}),
+    ...found,
+  };
 }
 
 export function compactImpact(result: ProjectImpactReport) {

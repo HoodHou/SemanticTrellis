@@ -4,6 +4,7 @@
 files that teach an agent how to read a repository with SemanticTrellis. The
 agent runs `strellis` in its shell, so no MCP server has to be configured.
 Claude Code, Codex, and other hosts that read `SKILL.md` folders can load it.
+Codex has to be told when; see [Codex needs a line](#codex-needs-a-line).
 
 The reads run with `--agent`, which prints the text the MCP read tools
 return for the same input, from the same code. The skill and the server give
@@ -55,6 +56,34 @@ an agent the same results; they differ in how the agent reaches them. See
 Ask the agent who calls a function in that repository. It should load the
 skill and run `strellis trace <name> --agent`.
 
+## Codex needs a line
+
+An agent opens a skill when it sees that a task matches the description of the
+skill. Claude Code shows its model that description. Codex CLI 0.178 shows only
+the name, `semantic-trellis`, and with nothing else to go by it searched with
+`rg` instead. Codex does show its model the `AGENTS.md` of a repository, so put
+a line there:
+
+```text
+For how code connects - who calls or reads something, what a change or a deleted
+file affects - use the `semantic-trellis` skill before searching with `rg` or
+opening files.
+```
+
+In a private C# and Lua tree eight sessions with this line were asked about two
+changed files, a deleted one, and a table. All opened the skill in their first
+request and used the read that fits the question. Two of them had the line in
+the 73-line rule file of a real project. Of two sessions without it neither
+opened the skill. See
+[ADR 0062](../adr/0062-a-read-answers-for-what-is-only-named.md).
+
+Two other ways work too. Name the skill in the prompt, or start Codex with
+`--disable omit_skill_descriptions`, which brings the descriptions of all
+skills back.
+
+Take care with rules that name other tools for a search: an agent follows them
+and leaves the skill alone.
+
 ## In a read-only sandbox
 
 Codex runs an agent's shell commands in a sandbox, which can be read-only.
@@ -79,8 +108,8 @@ in a read-only folder needs Node.js 22.15 or later.
   `.semantic-trellis/` folder or where the user names SemanticTrellis.
 - Which read answers which question: trace for a name, grep for a literal
   text, ask for a concept, symbols for a file outline, query-config for a row
-  of a table, bridges for the other side of a hotfix, a protocol, or a table,
-  and impact for a change.
+  of a table and for the code that reads it, bridges for the other side of a
+  hotfix or a protocol, and impact for changed and deleted files.
 - How to read: trace first, send every command it can already write in one
   shell call, read the returned source before asking for more, cross a
   language boundary with a name the source shows, read files only for what
@@ -99,7 +128,7 @@ curated graph current (`references/maintenance.md`).
 |---|---|---|
 | Results | The same text | The same text |
 | What the host needs | A shell the agent may use, and `strellis` on the path | The server configured |
-| Cost when not used | The skill's one-line description | The tool definitions, with every request |
+| Cost when not used | The skill's one-line description, or its name and the line in `AGENTS.md` | The tool definitions, with every request |
 | A read | A process, about 140 ms on a 962-file repository, about 105 ms of it to start Node.js | A call to a running server |
 | Several reads at once | Commands in one shell call, separated by `;` | Tool calls in one message |
 | Rules for the agent | `SKILL.md`, read when the task matches | Server instructions, which a host may cut short |
@@ -120,10 +149,10 @@ every answer graded against reference facts:
 | Codex, skill not named | 226,134 | 7.50 | 1.000 |
 
 Without its name the agents found and loaded the skill in 15 of 16 sessions,
-at the cost of a request or two for looking around first. A prompt or rule
-file that tells the agent which tools to use keeps it from the skill: with
-the benchmark's own prompt, which names the agent's file tools, neither agent
-ran `strellis`. See
+at the cost of a request or two for looking around first. That was with Codex
+0.173, which still showed the description. A prompt or rule file that tells the
+agent which tools to use keeps it from the skill: with the benchmark's own
+prompt, which names the agent's file tools, neither agent ran `strellis`. See
 [ADR 0054](../adr/0054-an-agent-skill-reads-through-the-cli.md).
 
 ## Keeping the skill in step

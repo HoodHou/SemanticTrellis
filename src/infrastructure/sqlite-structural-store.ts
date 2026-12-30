@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { basename, dirname, posix } from "node:path";
+import { configTableKey } from "../domain/config-tables.js";
 import {
   STRUCTURAL_SCHEMA_VERSION,
   isLowerCaseTestPath,
@@ -20,10 +21,14 @@ import {
 } from "../domain/structural.js";
 import type {
   CatalogState,
+  ConfigRowPage,
+  ConfigTablePage,
   DocumentSymbols,
   FileWriteOptions,
   IndexedFile,
   PrimableSymbolLookup,
+  ReferencePage,
+  ReferenceTarget,
   ResolutionInput,
   StructuralIndexHeader,
   StructuralIndexHeaderUpdate,
@@ -263,6 +268,17 @@ const SOURCE_WORD_MIN_CHARACTERS = 3;
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }
+
+/** The pattern of a LIKE that finds a text anywhere in a value. */
+function holding(text: string): string {
+  return `%${escapeLike(text)}%`;
+}
+
+/** The table that a `reads_config` reference names, as `configTableKey` spells it. */
+const READ_TABLE_KEY = "replace(lower(r.target_name), '_', '')";
+/** Whether the name of the table of a row holds a text that `configTableKey` spelled. */
+const ROW_OF_NAMED_TABLE = `c.table_lower IN (
+  SELECT DISTINCT table_lower FROM config_rows WHERE replace(table_lower, '_', '') LIKE ? ESCAPE '\\')`;
 
 function sourceTermToken(term: string): string {
   const points: string[] = [];
@@ -1112,68 +1128,58 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
 
   referencesByKind(
     kinds: readonly StructuralReferenceKind[],
-    targetFilter?: string | null,
+    target: ReferenceTarget = {},
     limit = 200,
-  ): StructuralReference[] {
-    if (kinds.length === 0) return [];
+    offset = 0,
+  ): ReferencePage {
     const bounded = Math.max(1, Math.min(2_000, Math.floor(limit)));
-    const needle = targetFilter?.trim().toLowerCase() ?? "";
-    const rows = needle.length === 0
-      ? this.all(
-        `SELECT r.ref_id, r.owner_prefixed, o.value AS owner_id, f.path, r.kind, r.target_name,
-                r.target_qualifier, r.argument_count, r.line_number, r.column_number
-           FROM refs r
-           JOIN symbol_ids o ON o.id = r.owner_key
-           JOIN files f ON f.id = r.file_id
-          WHERE r.kind IN (SELECT value FROM json_each(?))
-          ORDER BY f.path, r.line_number, r.ordinal
-          LIMIT ?`,
-        JSON.stringify([...new Set(kinds)]),
-        bounded,
-      )
-      : this.all(
-        `SELECT r.ref_id, r.owner_prefixed, o.value AS owner_id, f.path, r.kind, r.target_name,
-                r.target_qualifier, r.argument_count, r.line_number, r.column_number
-           FROM refs r
-           JOIN symbol_ids o ON o.id = r.owner_key
-           JOIN files f ON f.id = r.file_id
-          WHERE r.kind IN (SELECT value FROM json_each(?))
-            AND (lower(r.target_name) LIKE ? ESCAPE '\\'
-                 OR lower(coalesce(r.target_qualifier, '')) LIKE ? ESCAPE '\\')
-          ORDER BY f.path, r.line_number, r.ordinal
-          LIMIT ?`,
-        JSON.stringify([...new Set(kinds)]),
-        `%${escapeLike(needle)}%`,
-        `%${escapeLike(needle)}%`,
-        bounded,
+    const start = Math.max(0, Math.floor(offset));
+    const text = target.text?.trim().toLowerCase() ?? "";
+    const parameters: SqliteValue[] = [JSON.stringify([...new Set(kinds)])];
+    const anyOf: string[] = [];
+    if (text.length > 0) {
+      const pattern = holding(text);
+      anyOf.push(
+        "lower(r.target_name) LIKE ? ESCAPE '\\'",
+        "lower(coalesce(r.target_qualifier, '')) LIKE ? ESCAPE '\\'",
       );
-    return rows.map(referenceFromRow);
+      parameters.push(pattern, pattern);
+      const key = configTableKey(text);
+      if (key.length > 0) {
+        anyOf.push(`(r.kind = 'reads_config' AND ${READ_TABLE_KEY} LIKE ? ESCAPE '\\')`);
+        parameters.push(holding(key));
+      }
+    }
+    if (target.tables !== undefined) {
+      anyOf.push(
+        `(r.kind = 'reads_config' AND ${READ_TABLE_KEY} IN (SELECT value FROM json_each(?)))`,
+      );
+      parameters.push(JSON.stringify(target.tables));
+    }
+    const where = "r.kind IN (SELECT value FROM json_each(?))" +
+      (anyOf.length > 0 ? ` AND (${anyOf.join(" OR ")})` : "");
+    const references = this.all(
+      `SELECT r.ref_id, r.owner_prefixed, o.value AS owner_id, f.path, r.kind, r.target_name,
+              r.target_qualifier, r.argument_count, r.line_number, r.column_number
+         FROM refs r
+         JOIN symbol_ids o ON o.id = r.owner_key
+         JOIN files f ON f.id = r.file_id
+        WHERE ${where}
+        ORDER BY f.path, r.line_number, r.ordinal
+        LIMIT ? OFFSET ?`,
+      ...parameters,
+      bounded,
+      start,
+    ).map(referenceFromRow);
+    // Only a full page, or one past the end, leaves the total open.
+    const total = references.length === bounded || (references.length === 0 && start > 0)
+      ? this.get(`SELECT count(*) AS total FROM refs r WHERE ${where}`, ...parameters)?.total as number
+      : start + references.length;
+    return { references, total };
   }
 
-  configTables(tableFilter?: string | null, limit = 100): ConfigTableSummary[] {
-    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
-    const needle = tableFilter?.trim().toLowerCase() ?? "";
-    const rows = needle.length === 0
-      ? this.all(
-        `SELECT c.file_id, f.path, c.table_name, count(*) AS row_count
-           FROM config_rows c
-           JOIN files f ON f.id = c.file_id
-          GROUP BY c.file_id, c.table_name
-          ORDER BY c.table_name, f.path
-          LIMIT ?`,
-        bounded,
-      )
-      : this.all(
-        `SELECT c.file_id, f.path, c.table_name, count(*) AS row_count
-           FROM config_rows c
-           JOIN files f ON f.id = c.file_id
-          WHERE c.table_lower LIKE ? ESCAPE '\\'
-          GROUP BY c.file_id, c.table_name
-          ORDER BY c.table_name, f.path
-          LIMIT ?`,
-        `%${escapeLike(needle)}%`,
-        bounded,
-      );
+  /** What each table declares, for rows that name a file, a table, and its row count. */
+  private tableSummaries(rows: readonly Row[]): ConfigTableSummary[] {
     return rows.map((row) => {
       const fileId = row.file_id as number;
       const tableName = row.table_name as string;
@@ -1207,9 +1213,46 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     });
   }
 
-  queryConfigRows(options: ConfigRowQueryOptions): ConfigRowMatch[] {
+  configTables(text?: string | null, limit = 100): ConfigTablePage {
+    const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
+    const key = configTableKey(text?.trim() ?? "");
+    const rows = this.all(
+      `SELECT c.file_id, f.path, c.table_name, count(*) AS row_count, count(*) OVER () AS total
+         FROM config_rows c
+         JOIN files f ON f.id = c.file_id
+        ${key.length > 0 ? `WHERE ${ROW_OF_NAMED_TABLE}` : ""}
+        GROUP BY c.file_id, c.table_name
+        ORDER BY c.table_name, f.path
+        LIMIT ?`,
+      ...(key.length > 0 ? [holding(key)] : []),
+      bounded,
+    );
+    return { tables: this.tableSummaries(rows), total: (rows[0]?.total ?? 0) as number };
+  }
+
+  configTablesOf(rows: readonly Pick<ConfigRowMatch, "path" | "tableName">[]): ConfigTableSummary[] {
+    if (rows.length === 0) return [];
+    const keyOf = (path: string, table: string): string => `${path}\n${table}`;
+    const counted = new Map(
+      this.all(
+        `SELECT c.file_id, f.path, c.table_name, count(*) AS row_count
+           FROM json_each(?) AS wanted
+          CROSS JOIN files f ON f.path = wanted.value
+          CROSS JOIN config_rows c ON c.file_id = f.id
+          GROUP BY c.file_id, c.table_name`,
+        JSON.stringify([...new Set(rows.map((row) => row.path))]),
+      ).map((row) => [keyOf(row.path as string, row.table_name as string), row]),
+    );
+    return this.tableSummaries(
+      [...new Set(rows.map((row) => keyOf(row.path, row.tableName)))]
+        .map((key) => counted.get(key))
+        .filter((row) => row !== undefined),
+    );
+  }
+
+  queryConfigRows(options: ConfigRowQueryOptions): ConfigRowPage {
     const bounded = Math.max(1, Math.min(200, Math.floor(options.limit ?? 20)));
-    const tableNeedle = options.table?.trim().toLowerCase() ?? "";
+    const tableKey = configTableKey(options.table?.trim() ?? "");
     const rowId = options.rowId?.trim() ?? "";
     const rawQuery = options.query?.trim().toLowerCase() ?? "";
     const terms = rawQuery.split(/\s+/).filter(Boolean);
@@ -1217,9 +1260,9 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     const conditions: string[] = [];
     const params: SqliteValue[] = [];
 
-    if (tableNeedle.length > 0) {
-      conditions.push("c.table_lower LIKE ? ESCAPE '\\'");
-      params.push(`%${escapeLike(tableNeedle)}%`);
+    if (tableKey.length > 0) {
+      conditions.push(ROW_OF_NAMED_TABLE);
+      params.push(holding(tableKey));
     }
     if (rowId.length > 0) {
       conditions.push("c.row_id = ?");
@@ -1237,39 +1280,62 @@ export class SqliteStructuralStore implements StructuralIndexWriter {
     for (const term of terms) {
       if (ftsTerms.includes(term) && this.hasConfigRowsFts()) continue;
       conditions.push("lower(c.search_text) LIKE ? ESCAPE '\\'");
-      params.push(`%${escapeLike(term)}%`);
+      params.push(holding(term));
     }
 
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const rows = this.all(
+    // One pass counts the matches by table; the rows are then read from the
+    // files of the first tables alone.
+    const groups = this.all(
+      `SELECT c.file_id, c.table_name, count(*) AS row_count
+         FROM config_rows c
+        ${conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : ""}
+        GROUP BY c.file_id, c.table_name
+        ORDER BY c.table_name`,
+      ...params,
+    );
+    const files = new Set<number>();
+    let covered = 0;
+    let last: unknown;
+    for (const group of groups) {
+      if (covered >= bounded && group.table_name !== last) break;
+      files.add(group.file_id as number);
+      covered += group.row_count as number;
+      last = group.table_name;
+    }
+    const rows = files.size === 0 ? [] : this.all(
       `SELECT c.table_name, f.path, c.row_id, c.line_number, c.row_json
          FROM config_rows c
          JOIN files f ON f.id = c.file_id
-         ${where}
-        ORDER BY c.table_name, c.id
+        WHERE ${["c.file_id IN (SELECT value FROM json_each(?))", ...conditions].join(" AND ")}
+        ORDER BY c.table_name, f.path, c.id
         LIMIT ?`,
+      JSON.stringify([...files]),
       ...params,
       bounded,
     );
 
-    return rows.map((row) => {
-      let parsed: Record<string, unknown> = {};
-      try {
-        const value = JSON.parse(row.row_json as string) as unknown;
-        if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-          parsed = value as Record<string, unknown>;
+    return {
+      rows: rows.map((row) => {
+        let parsed: Record<string, unknown> = {};
+        try {
+          const value = JSON.parse(row.row_json as string) as unknown;
+          if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+            parsed = value as Record<string, unknown>;
+          }
+        } catch {
+          parsed = {};
         }
-      } catch {
-        parsed = {};
-      }
-      return {
-        tableName: row.table_name as string,
-        path: row.path as string,
-        rowId: row.row_id as string,
-        line: row.line_number as number,
-        row: parsed,
-      };
-    });
+        return {
+          tableName: row.table_name as string,
+          path: row.path as string,
+          rowId: row.row_id as string,
+          line: row.line_number as number,
+          row: parsed,
+        };
+      }),
+      total: groups.reduce((total, group) => total + (group.row_count as number), 0),
+      tables: groups.length,
+    };
   }
 
   // ------------------------------------------------------------------ search

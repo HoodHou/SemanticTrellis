@@ -144,7 +144,7 @@ node dist/cli/index.js help
 ## CLI workflow
 
 ```text
-strellis init [repository] [--add-extensions .erl,.hrl]
+strellis init [repository] [--add-extensions ".erl,.hrl"]
 strellis bootstrap-preview [repository]
 strellis bootstrap [repository] --allow-source-disclosure
 strellis bootstrap-status [repository]
@@ -161,7 +161,7 @@ strellis search-symbols <query> [repository]
 strellis ask <query> [repository] --in src
 strellis query-config [repository] --table Skill --id 101
 strellis bridges [repository] --kinds hotfixes --target BattleUnit
-strellis impact --files <path,path> [repository]
+strellis impact --files "<path>,<path>" [repository]
 strellis mcp [repository] [--mode query] [--no-refresh]
 ```
 
@@ -181,6 +181,11 @@ Impact review tier: must-review (1/1 indexed files).
   [hotfix:csharp-target-hotfixed] lua/skill.lua:L6 -> Game.Unit.Hit
   [caller:hotfixes] lua/skill.lua (lua/skill.lua:L6) -> Game.Unit.Hit
 ```
+
+It also lists the files that only name what changed, as the type of a field or
+in a string, and for a configuration table the code that reads it. For a
+deleted file it lists what still uses it. Write a list of paths in quotes:
+PowerShell splits it at the commas otherwise.
 
 A project keeps the list of file types that `strellis init` wrote for it.
 After an upgrade that reads more types, `strellis status` names the ones that
@@ -242,14 +247,25 @@ configuration.
 MCP is one way to give an agent these reads. The skill in
 [`skills/semantic-trellis`](skills/semantic-trellis/SKILL.md) is another: it
 teaches the agent which read answers which question and how to read a
-repository with them, and the agent runs the CLI in its shell. Claude Code,
-Codex, and other hosts that read `SKILL.md` folders load it when a task
-matches.
+repository with them, and the agent runs the CLI in its shell.
 
 ```bash
 npm install && npm run build && npm link
 cp -r skills/semantic-trellis ~/.claude/skills/    # or ~/.codex/skills/
 ```
+
+Claude Code loads the skill when a task matches its description. Codex CLI
+0.178 shows its model only the names of skills, so tell it in the `AGENTS.md`
+of the repository when to use this one:
+
+```text
+For how code connects - who calls or reads something, what a change or a deleted
+file affects - use the `semantic-trellis` skill before searching with `rg` or
+opening files.
+```
+
+With that line Codex opened the skill at once in eight of eight sessions, and
+without it in none of two.
 
 The skill runs each read with `--agent`, which prints the text the MCP read
 tool returns for the same input, from the same code:

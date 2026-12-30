@@ -70,6 +70,36 @@ export interface SymbolMembers {
   total: number;
 }
 
+/** Which references are asked for by what they refer to. */
+export interface ReferenceTarget {
+  /**
+   * A part of the name or the qualifier of the target, in any letter case.
+   * The name of a table is also found when it is spelled another way.
+   */
+  text?: string | null | undefined;
+  /** Or reads of these configuration tables, each given by its `configTableKey`. */
+  tables?: readonly string[] | undefined;
+}
+
+/** Some of the references that were asked for, and how many there are. */
+export interface ReferencePage {
+  references: StructuralReference[];
+  total: number;
+}
+
+/** Some of the tables that were asked for, and how many there are. */
+export interface ConfigTablePage {
+  tables: ConfigTableSummary[];
+  total: number;
+}
+
+/** Some of the rows that were asked for, how many there are, and how many tables hold one. */
+export interface ConfigRowPage {
+  rows: ConfigRowMatch[];
+  total: number;
+  tables: number;
+}
+
 export interface SymbolSearchCandidate {
   symbol: StructuralSymbol;
   inDegree: number;
@@ -175,22 +205,32 @@ export interface StructuralIndexReader {
   inDegrees(symbolIds: readonly string[]): Map<string, number>;
 
   /**
-   * References matching any of the given kinds, optionally filtered by target
-   * name or qualifier substring, ordered by path and line. Used for cross-repo
-   * bridges (`hotfixes`, `sends_proto`, `handles_proto`, `reads_config`) and
-   * impact analysis without scanning the whole index.
+   * The references of the given kinds, all of them or those that one of the
+   * conditions of `target` holds for, ordered by path and position. `offset`
+   * is how many of them are passed over before the first one returned. Used
+   * for what crosses a layer (`hotfixes`, `sends_proto`, `handles_proto`,
+   * `reads_config`) and for impact, without scanning the whole index.
    */
   referencesByKind(
     kinds: readonly StructuralReferenceKind[],
-    targetFilter?: string | null,
+    target?: ReferenceTarget,
     limit?: number,
-  ): StructuralReference[];
+    offset?: number,
+  ): ReferencePage;
 
-  /** Distinct configuration tables stored in the config-row index. */
-  configTables(tableFilter?: string | null, limit?: number): ConfigTableSummary[];
+  /**
+   * The configuration tables whose name holds the text in any spelling, or
+   * all of them, ordered by name.
+   */
+  configTables(text?: string | null, limit?: number): ConfigTablePage;
+  /** The configuration tables that the rows belong to, in the order of the rows. */
+  configTablesOf(rows: readonly Pick<ConfigRowMatch, "path" | "tableName">[]): ConfigTableSummary[];
 
-  /** Queries configuration rows by table name, exact row id, and/or full-text needle. */
-  queryConfigRows(options: ConfigRowQueryOptions): ConfigRowMatch[];
+  /**
+   * The rows of the tables whose name holds the text, with exactly the row
+   * id, and with every word of the query, ordered by table.
+   */
+  queryConfigRows(options: ConfigRowQueryOptions): ConfigRowPage;
 
   /**
    * Counts lower-cased substring matches over each symbol's name, qualified

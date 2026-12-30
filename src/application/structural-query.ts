@@ -2,6 +2,7 @@ import { curatedContextForPaths, type CuratedPathContext } from "../domain/query
 import type {
   SourceContext,
   StructuralBuildMetrics,
+  StructuralGrepGroup,
   StructuralSymbol,
   StructuralSymbolKind,
   StructuralTrace,
@@ -27,6 +28,10 @@ import {
   type DeclaredMembers,
   type OwnerUse,
 } from "../structural/queries.js";
+import { withoutComments } from "../structural/comments.js";
+import { pathMayHaveStructure } from "../structural/freshness.js";
+import { wordOf } from "../structural/name-uses.js";
+import { isPlainWord, moduleNameOf } from "../structural/resolver.js";
 import { cjkBigrams, isSourceWord } from "../structural/source-evidence.js";
 import { NumericAssignments, type AssignmentLine } from "../structural/numeric-assignments.js";
 import { isStaleSourceError, readIndexedSource, staleFilesOf } from "./indexed-source.js";
@@ -145,6 +150,12 @@ export interface TraceMentions {
   narrower?: { pattern: string; total: number };
 }
 
+/** A name that was asked for and that no symbol carries, and the lines that still write it. */
+export interface TraceMissing {
+  query: string;
+  mentions: TraceMentions;
+}
+
 /** One other function or method of the owner of the focus, and one place that references it. */
 export interface TraceMemberUse {
   member: StructuralSymbol;
@@ -222,6 +233,12 @@ export interface TraceResult {
    * and no resolved reference leads to it. Null when no search ran.
    */
   mentions: TraceMentions | null;
+  /**
+   * The names that were asked for and that no symbol carries, because a
+   * change removed them or the caller guessed. Given under the conditions of
+   * `mentions`, and only for a query that reads as a name, an id, or a path.
+   */
+  missing?: TraceMissing[];
   /**
    * How the owner of the focus is used, for a function or method that no
    * resolved reference leads to and that `mentions` cannot tell apart from
@@ -483,7 +500,10 @@ export interface TraceSourceOptions {
   maxChainSymbols?: number | undefined;
   /** The most members of the focus to list; 40 when undefined. */
   maxMembers?: number | undefined;
-  /** The most lines that mention the focus to list; 12 when undefined. */
+  /**
+   * The most lines that mention the focus to list, 12 when undefined, and of
+   * those that write a name no symbol carries, 20 when undefined.
+   */
   maxMentions?: number | undefined;
   /**
    * A repository with more indexed files than this is not searched for
@@ -522,6 +542,8 @@ const MEMBERS_LISTED = 40;
 // out, so more are read than listed.
 const MEMBERS_READ = 2_000;
 const MENTIONS_LISTED = 12;
+// The lines that write a name no symbol carries are all there is to answer.
+const MISSING_LISTED = 20;
 // One symbol that names the focus on many lines does not use up the list: the
 // symbols that mention it are what a reader follows next.
 const MENTION_LINES_PER_SYMBOL = 3;
@@ -740,32 +762,151 @@ async function mentionsOfFocus(
   // class: a line of another file mostly means another symbol of that name,
   // so only the lines of its own file are listed. The total still counts all.
   const ownFileOnly = ownFileFirst && pattern === named && found.totalHits > COMMON_NAME_LINES;
-  const groups: TraceMentionGroup[] = [];
-  let room = Math.max(0, Math.floor(limit));
-  for (const first of ownFileOnly ? [true] : [true, false]) {
-    for (const group of found.groups) {
-      if (room <= 0) break;
-      if ((declaring.has(group.path) === ownFileFirst) !== first) continue;
-      const hits = group.hits.slice(0, Math.min(room, MENTION_LINES_PER_SYMBOL)).map((hit) => ({
-        line: hit.line,
-        text: hit.text.slice(0, MENTION_TEXT_CHARACTERS),
-      }));
-      room -= hits.length;
-      groups.push({
-        symbolId: group.symbolId,
-        path: group.path,
-        totalHits: group.totalHits,
-        hits,
-      });
-    }
-  }
+  const nearest = found.groups.filter((group) => declaring.has(group.path) === ownFileFirst);
+  const others = found.groups.filter((group) => declaring.has(group.path) !== ownFileFirst);
   return {
     pattern,
     total: found.totalHits,
-    groups,
+    groups: firstLines(ownFileOnly ? nearest : [...nearest, ...others], limit),
     ...(broader === undefined ? {} : { broader }),
     ...(narrower === undefined ? {} : { narrower }),
   };
+}
+
+/** The first lines of each symbol a search found, for as long as there is room. */
+function firstLines(found: readonly StructuralGrepGroup[], limit: number): TraceMentionGroup[] {
+  const groups: TraceMentionGroup[] = [];
+  let room = Math.max(0, Math.floor(limit));
+  for (const group of found) {
+    if (room <= 0) break;
+    const hits = group.hits.slice(0, Math.min(room, MENTION_LINES_PER_SYMBOL)).map((hit) => ({
+      line: hit.line,
+      text: hit.text.slice(0, MENTION_TEXT_CHARACTERS),
+    }));
+    room -= hits.length;
+    groups.push({ symbolId: group.symbolId, path: group.path, totalHits: group.totalHits, hits });
+  }
+  return groups;
+}
+
+/** What a query without a symbol asks for, as code would write it. */
+interface AskedName {
+  /** The pattern of the name as it was asked for, and a word on each of its lines. */
+  whole: string;
+  word: string;
+  /** The name alone, where `whole` asks for more than that. */
+  name?: string;
+  /** The class, module, or table that the query writes in front of the name. */
+  owner?: string;
+}
+
+/**
+ * Reads a query as a name, as an id that ends with one, or as a path; null
+ * for any other text. A path stands for the name that other files know the
+ * file by. Where that is a plain word, `whole` asks for it at the end of a
+ * quoted path, as an import writes it.
+ */
+function askedNameOf(query: string): AskedName | null {
+  const [path = "", id] = query.trim().replace(/\\/g, "/").split("#");
+  const written = id === undefined ? path : /^\w+:(.*)$/.exec(id)?.[1] ?? "";
+  if (id === undefined ? pathMayHaveStructure(path) : written === "") {
+    const name = moduleNameOf(path);
+    const word = wordOf(name);
+    if (word === null) return null;
+    const own = escapeRegExp(name);
+    return isPlainWord(name)
+      ? { whole: `["'\`/.]${own}(?:\\.\\w+)?["'\`]`, word, name }
+      : { whole: `(?<!\\w)${own}(?!\\w)`, word };
+  }
+  // An overload carries `~2` after its name, and Erlang writes the arity: `room:join/2`.
+  const names = written.replace(/[~/]\d+$/, "").split(/[.:]+/);
+  if (!names.every((name) => IDENTIFIER.test(name) && isSourceWord(name))) return null;
+  const [name = "", owner] = names.reverse();
+  return owner === undefined
+    ? { whole: `\\b${name}\\b`, word: name }
+    : { whole: `\\b${owner}[.:]${name}\\b`, word: name, name, owner };
+}
+
+/**
+ * Lines that name what a query asks for when no symbol carries it: what a
+ * change removed is still written where it was used.
+ *
+ * A member that no line writes behind its owner is searched by the parts of
+ * the query that nothing declares, because those are what is gone: the name
+ * alone, then the owner. A name that is declared elsewhere too is listed only
+ * where few lines hold it. Comments and documents come after the code.
+ */
+async function mentionsOfMissing(
+  root: string,
+  index: StructuralIndexReader,
+  query: string,
+  limit: number,
+  maxFiles: number,
+  stale: Set<string>,
+): Promise<TraceMentions | null> {
+  const asked = askedNameOf(query);
+  if (asked === null || asked.whole.length > MENTION_PATTERN_CHARACTERS) return null;
+  if (index.fileCount() > maxFiles) return null;
+  const search = async (pattern: string, word: string): Promise<TraceMentions> => {
+    const found = await grepIndex(root, pattern, index, {
+      fixed: false,
+      limit: MENTION_SEARCH_LINES,
+      maxHitsPerGroup: MENTION_SEARCH_LINES,
+      oncePerLine: true,
+      word,
+      leaveOut: stale,
+    });
+    const written = new RegExp(pattern);
+    const inCode = ({ path, hits }: StructuralGrepGroup): StructuralGrepGroup["hits"] =>
+      /\.md$/i.test(path) ? [] : hits.filter((hit) => written.test(withoutComments(path, hit.text)));
+    const groups = found.groups
+      .map((group) => ({ group, code: inCode(group) }))
+      .sort((left, right) => Number(right.code.length > 0) - Number(left.code.length > 0))
+      .map(({ group, code }) => ({ ...group, hits: [...new Set([...code, ...group.hits])] }));
+    return { pattern, total: found.totalHits, groups: firstLines(groups, limit) };
+  };
+  const whole = await search(asked.whole, asked.word);
+  if (whole.total > 0 || asked.name === undefined) return whole;
+
+  const { name, owner } = asked;
+  const narrower = { pattern: whole.pattern, total: 0 };
+  for (const part of owner === undefined ? [] : [name, owner]) {
+    if (index.symbolsByName(part).length > 0) continue;
+    const gone = await search(`\\b${part}\\b`, part);
+    if (gone.total > 0) return { ...gone, narrower };
+  }
+  const alone = await search(`\\b${name}\\b`, name);
+  if (alone.total === 0) return whole;
+  return alone.total <= COMMON_NAME_LINES
+    ? { ...alone, narrower }
+    : { ...whole, broader: { pattern: alone.pattern, total: alone.total } };
+}
+
+/** The lines that name each query of a trace that no symbol answers. The queries share one room for them. */
+async function mentionsOfMissed(
+  root: string,
+  index: StructuralIndexReader,
+  trace: StructuralTrace,
+  options: TraceSourceOptions,
+  stale: Set<string>,
+): Promise<TraceMissing[]> {
+  const missed = trace.queries === undefined
+    ? trace.found ? [] : [trace.query]
+    : trace.queries.filter(({ focus, omitted }) => focus.length === 0 && omitted === undefined).map(({ query }) => query);
+  const lines = Math.ceil((options.maxMentions ?? MISSING_LISTED) / Math.max(1, missed.length));
+  const missing: TraceMissing[] = [];
+  try {
+    for (const query of missed) {
+      const mentions = await mentionsOfMissing(
+        root, index, query, lines, options.maxMentionFiles ?? MENTION_SEARCH_FILES, stale,
+      );
+      if (mentions !== null) missing.push({ query, mentions });
+    }
+  } catch (error) {
+    // Without the curated graph the text is not searched, as for a focus.
+    if (!isStaleSourceError(error)) throw error;
+  }
+  return missing;
 }
 
 /**
@@ -1112,6 +1253,8 @@ export async function getFileSymbols(
  *
  * A query that names no symbol is searched as text. When the source holds it,
  * the trace starts from the first symbols that do, and says so in `anchor`.
+ * With `maxAnchors: 0` it does not, and `missing` lists the lines that write
+ * the name.
  *
  * The symbols and references are those of the index. The text of a file that
  * changed since it was indexed is left out, and `staleFiles` names the file.
@@ -1269,6 +1412,9 @@ export async function traceProjectStructure(
           if (!isStaleSourceError(error)) throw error;
         }
       }
+      const missing = levels > 0 && direction !== "outgoing" && anchored === null
+        ? await mentionsOfMissed(root, index, trace, options, stale)
+        : [];
       const listed = new Set(trace.symbols.map((symbol) => symbol.id));
       const dispatch = options.includeDispatch && options.includeBody && !chain
         ? await dispatchEvidence(root, index, trace, hashes, Math.min(1_200, sourceBudget(options.maxSourceCharacters) - sourceLength(sourceContexts)), stale)
@@ -1288,6 +1434,7 @@ export async function traceProjectStructure(
           options.maxMembers ?? MEMBERS_LISTED,
         ),
         mentions,
+        ...(missing.length === 0 ? {} : { missing }),
         owner,
         through: reached.through.filter((path) => listed.has(path.symbolId)),
         anchor: anchored?.anchor ?? null,

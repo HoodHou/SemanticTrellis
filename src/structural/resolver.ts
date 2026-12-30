@@ -1,4 +1,5 @@
 import { dirname, posix } from "node:path";
+import { configTableIn } from "../domain/config-tables.js";
 import {
   receiverPath,
   type FileContribution,
@@ -157,7 +158,12 @@ function validTarget(reference: StructuralReference, symbol: StructuralSymbol): 
     return PROTO_TARGET_KINDS.has(symbol.kind);
   }
   if (reference.kind === "reads_config") {
-    return CONFIG_TARGET_KINDS.has(symbol.kind);
+    if (symbol.kind === "sheet" || symbol.kind === "table") return true;
+    // A table can be a module of the code that reads it, `data_skill`. What
+    // `Config.Skill` names is kept in `Config`: a class `Skill` is not it.
+    return CONFIG_TARGET_KINDS.has(symbol.kind) &&
+      languageFamily(symbol.path) === languageFamily(reference.path) &&
+      configTableIn(qualifierName(reference.targetQualifier) ?? "") === null;
   }
   const language = qualifierLanguage(reference.targetQualifier);
   if (
@@ -206,6 +212,16 @@ function acceptsFewerArguments(reference: StructuralReference, symbol: Structura
     reference.argumentCount !== null &&
     symbol.callArity !== null &&
     reference.argumentCount < symbol.callArity.min;
+}
+
+/**
+ * Whether a declaration answers a reference: by its name, its kind, and the
+ * arguments it takes. Where several do, the reference leads to none of them.
+ */
+export function answersReference(reference: StructuralReference, symbol: StructuralSymbol): boolean {
+  return symbol.name === reference.targetName &&
+    validTarget(reference, symbol) &&
+    (acceptsArguments(reference, symbol) || acceptsFewerArguments(reference, symbol));
 }
 
 interface Selection {
@@ -412,8 +428,6 @@ export function moduleNameOf(path: string): string {
 
 /** Languages whose code names the type, module, or table a file is called after, not its path. */
 const NAMED_AFTER_FILE = new Set(["cs", "erl", "lua"]);
-/** Such a word is as likely a variable, or a word of a comment, as what a file is called after. */
-const PLAIN_WORD = /^[a-z][a-z0-9]*$/;
 const DECLARED_TYPE_KINDS = new Set<StructuralSymbol["kind"]>([
   ...TYPE_TARGET_KINDS,
   "enum",
@@ -422,24 +436,44 @@ const DECLARED_TYPE_KINDS = new Set<StructuralSymbol["kind"]>([
 /** References whose target is itself a type, a module, or a table. */
 const NAMES_TARGET_ITSELF = new Set<StructuralReference["kind"]>(["construct", "extends", "implements"]);
 
+/** Whether a name is as likely a variable, or a word of a comment, as what a file is called after. */
+export function isPlainWord(name: string): boolean {
+  return /^[a-z][a-z0-9]*$/.test(name);
+}
+
 /**
  * The names by which the code of other files knows what a file declares: the
- * one it is called after and, in C#, those of its top-level types. A language
- * that names files by their paths has none, and a plain word of Lua is left
- * out, because it names a local variable as often as a table.
+ * one it is called after and, in C#, those of its top-level types, with
+ * `Entry` for `EntryAttribute` as code writes it. A language that names files
+ * by their paths has none, and a plain word of Lua is left out, because it
+ * names a local variable as often as a table.
  */
 export function declaredNamesOf(path: string, symbols: readonly StructuralSymbol[]): string[] {
   const family = languageFamily(path);
   if (!NAMED_AFTER_FILE.has(family)) return [];
   const own = moduleNameOf(path);
-  if (family === "lua" && PLAIN_WORD.test(own)) return [];
+  if (family === "lua" && isPlainWord(own)) return [];
   if (family !== "cs") return [own];
   const types = symbols.filter((symbol) => DECLARED_TYPE_KINDS.has(symbol.kind));
   const ids = new Set(types.map((type) => type.id));
-  return [...new Set([
-    own,
-    ...types.filter((type) => !ids.has(type.parentId ?? "")).map((type) => type.name),
-  ])];
+  const names = types.filter((type) => !ids.has(type.parentId ?? "")).map((type) => type.name);
+  return [...new Set([own, ...names, ...names.map((name) => name.replace(/(?<=.)Attribute$/, ""))])];
+}
+
+/** Members that no project declares: those of every C# object, and the constructor of a Lua class library. */
+const GIVEN_MEMBERS: Readonly<Record<string, ReadonlySet<string>>> = {
+  cs: new Set(["Equals", "GetHashCode", "GetType", "ToString"]),
+  lua: new Set(["New", "new"]),
+};
+
+/** Whether every type of the file's language has the member without a declaration of its own. */
+export function isGivenMember(path: string, name: string): boolean {
+  return GIVEN_MEMBERS[languageFamily(path)]?.has(name) === true;
+}
+
+/** Whether a symbol is a type, or a Lua table that stands for one. */
+export function isTypeSymbol(symbol: StructuralSymbol): boolean {
+  return DECLARED_TYPE_KINDS.has(symbol.kind);
 }
 
 /** What a reference is written to, without the language it may name: `Bag.Open`. */
@@ -447,37 +481,55 @@ export function writtenTarget(reference: StructuralReference): string {
   return qualifierName(reference.targetQualifier) ?? reference.targetName;
 }
 
+/** How a reference names a file: by which of its names, and what is written around that. */
+export interface WrittenName {
+  /** Null when the reference gives the path of the file. */
+  name: string | null;
+  /** `Game.Bag` for `Game.Bag.Open()`: the name with all that is written in front of it. */
+  whole: string;
+  /** `["Open"]` for `Game.Bag.Open()`, and none for `new Bag()`. */
+  members: string[];
+}
+
 /**
- * Whether a reference, as its file writes it, names another file: an import
- * or a link by the path, and C#, Erlang, or Lua code by one of the names that
- * `declaredNamesOf` gives for the file.
+ * How a reference, as its file writes it, names another file: an import or a
+ * link by the path, and C#, Erlang, or Lua code by one of the names that
+ * `declaredNamesOf` gives for the file. Null when it does not name it.
  *
  * It is for a reference that leads nowhere. What it means, or meant before a
  * declaration was removed, can only be told from what is written.
  */
-export function referenceNamesFile(
+export function nameWritten(
   reference: StructuralReference,
   path: string,
   names: readonly string[],
-): boolean {
+): WrittenName | null {
   if (reference.kind === "import") {
     return moduleCandidates(reference.path, reference.targetName)
-      .some((candidate) => path === candidate || path.endsWith(`/${candidate}`));
+      .some((candidate) => path === candidate || path.endsWith(`/${candidate}`))
+      ? { name: null, whole: reference.targetName, members: [] }
+      : null;
   }
   const target = crossLayerTargetName(reference).replace(/^\.\/+/, "").split("#")[0];
-  if (target === path) return true;
-  if (names.length === 0) return false;
+  if (target === path) return { name: null, whole: path, members: [] };
+  if (names.length === 0) return null;
   const language = qualifierLanguage(reference.targetQualifier);
   if (language === null ? !nameReaches(reference.path, path) : languageFamily(path) !== language) {
-    return false;
+    return null;
   }
   // `Bag.Open()` names the type or table `Bag`, and `Open` is what it calls
   // there. Only `Bag()`, `new Bag()`, and a base class name it as the target.
-  const owner = qualifierName(reference.targetQualifier)?.split(/[.:]/).at(-2);
-  if (owner !== undefined && names.includes(owner)) return true;
-  return names.includes(reference.targetName) &&
-    (NAMES_TARGET_ITSELF.has(reference.kind) ||
-      (reference.kind === "invoke" && reference.targetQualifier === null));
+  const written = qualifierName(reference.targetQualifier)?.split(/[.:]/) ?? [];
+  for (let at = written.length - 2; at >= 0; at -= 1) {
+    const name = written[at] ?? "";
+    if (!names.includes(name)) continue;
+    return { name, whole: written.slice(0, at + 1).join("."), members: written.slice(at + 1) };
+  }
+  const isItself = NAMES_TARGET_ITSELF.has(reference.kind) ||
+    (reference.kind === "invoke" && reference.targetQualifier === null);
+  return isItself && names.includes(reference.targetName)
+    ? { name: reference.targetName, whole: written.join(".") || reference.targetName, members: [] }
+    : null;
 }
 
 function headingSlug(value: string): string {
@@ -802,24 +854,44 @@ function hasUnknownReceiver(reference: StructuralReference): boolean {
     !explicitlyScoped;
 }
 
+/** References that say nothing of their target but its name. */
+const NAMED_ONLY = new Set<StructuralReference["kind"]>(["sends_proto", "handles_proto", "reads_config"]);
+
 interface ReferenceResolution {
   target: StructuralSymbol | null;
   ambiguous: boolean;
   unknownReceiver: boolean;
 }
 
+/**
+ * Whether C# code outside a type may mean what is declared in it by the bare
+ * name. A nested type has that only where its outer type is extended:
+ * `new List<int>()` is no `Shop.List`. `bases` are the types that the file of
+ * the reference extends. Code inside the outer type has found it by scope,
+ * unless `#if` lines made the parser lose the type that the code is in.
+ */
+function isNamedOutside(
+  reference: StructuralReference,
+  symbol: StructuralSymbol,
+  lookup: SymbolLookup,
+  bases: ReadonlySet<string>,
+): boolean {
+  if (!NAMES_TARGET_ITSELF.has(reference.kind) || languageFamily(symbol.path) !== "cs") return true;
+  if (symbol.parentId === null || bases.has(symbol.qualifiedName.split(".").at(-2) ?? "")) return true;
+  if (symbol.path === reference.path && enclosingTypes(reference, lookup).length === 0) return true;
+  const outer = lookup.symbolById(symbol.parentId);
+  return outer === undefined || !isTypeSymbol(outer);
+}
+
 function resolveReference(
   reference: StructuralReference,
   lookup: SymbolLookup,
   luaClassDependencies: Set<string>,
+  bases: ReadonlySet<string>,
 ): ReferenceResolution {
   let target: StructuralSymbol | null = null;
   let ambiguous = false;
-  if (
-    reference.kind === "sends_proto" ||
-    reference.kind === "handles_proto" ||
-    reference.kind === "reads_config"
-  ) {
+  if (NAMED_ONLY.has(reference.kind)) {
     const named = selectUnique(reference, lookup.symbolsByName(reference.targetName));
     return { target: named.target, ambiguous: named.ambiguous, unknownReceiver: false };
   }
@@ -838,7 +910,7 @@ function resolveReference(
     // from outside it: by a table that extends it in place, by the function
     // that made it, by a class below it. The call is then resolved as a call
     // on `self` was before its class was read.
-    return resolveReference(asCallOnSelf(reference), lookup, luaClassDependencies);
+    return resolveReference(asCallOnSelf(reference), lookup, luaClassDependencies, bases);
   }
   const qualifier = qualifierName(reference.targetQualifier);
   if (reference.kind !== "references" && target === null && qualifier !== null) {
@@ -882,7 +954,8 @@ function resolveReference(
     // about its receiver.
     const named = selectUnique(
       reference,
-      lookup.symbolsByName(reference.targetName),
+      lookup.symbolsByName(reference.targetName)
+        .filter((symbol) => isNamedOutside(reference, symbol, lookup, bases)),
       !throughMember,
     );
     target = named.target;
@@ -980,8 +1053,11 @@ export function resolveFileReferences(
   };
   const targets: Array<StructuralSymbol | null> = [];
   const luaClassDependencies = new Set<string>();
+  const bases = new Set(references
+    .filter(({ kind }) => kind === "extends" || kind === "implements")
+    .map((reference) => reference.targetName));
   for (const reference of references) {
-    const resolved = resolveReference(reference, lookup, luaClassDependencies);
+    const resolved = resolveReference(reference, lookup, luaClassDependencies, bases);
     targets.push(resolved.target);
     if (resolved.target !== null) {
       metrics.resolvedReferences += 1;
@@ -1029,6 +1105,10 @@ export function resolutionLookupKeys(
           names.add(variant);
         }
       }
+      continue;
+    }
+    if (NAMED_ONLY.has(written.kind)) {
+      names.add(written.targetName);
       continue;
     }
     // A call on the receiver of a Lua class asks for the method in the class,

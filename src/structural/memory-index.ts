@@ -1,4 +1,5 @@
 import { basename, posix } from "node:path";
+import { configTableKey } from "../domain/config-tables.js";
 import {
   isLowerCaseTestPath,
   type ConfigRowMatch,
@@ -13,7 +14,11 @@ import {
   type StructuralSymbolKind,
 } from "../domain/structural.js";
 import type {
+  ConfigRowPage,
+  ConfigTablePage,
   IndexedFile,
+  ReferencePage,
+  ReferenceTarget,
   StructuralIndexHeader,
   StructuralIndexReader,
   StructuralIndexTotals,
@@ -340,34 +345,38 @@ class MemoryIndexReader implements StructuralIndexReader {
 
   referencesByKind(
     kinds: readonly StructuralReferenceKind[],
-    targetFilter?: string | null,
+    target: ReferenceTarget = {},
     limit = 200,
-  ): StructuralReference[] {
-    if (kinds.length === 0) return [];
+    offset = 0,
+  ): ReferencePage {
     const wanted = new Set(kinds);
-    const needle = targetFilter?.trim().toLowerCase() ?? "";
-    const bounded = Math.max(1, Math.floor(limit));
-    const found: StructuralReference[] = [];
-    for (const contribution of this.contributions()) {
-      for (const ref of contribution.references) {
-        if (!wanted.has(ref.kind)) continue;
-        if (
-          needle.length > 0 &&
-          !ref.targetName.toLowerCase().includes(needle) &&
-          !(ref.targetQualifier ?? "").toLowerCase().includes(needle)
-        ) {
-          continue;
-        }
-        found.push(ref);
-        if (found.length >= bounded) return found;
-      }
-    }
-    return found;
+    const text = target.text?.trim().toLowerCase() ?? "";
+    const key = configTableKey(text);
+    const tables = target.tables === undefined ? null : new Set(target.tables);
+    const isTarget = (reference: StructuralReference): boolean => {
+      if (text.length === 0 && tables === null) return true;
+      const table = reference.kind === "reads_config" ? configTableKey(reference.targetName) : null;
+      return text.length > 0 && (
+        reference.targetName.toLowerCase().includes(text) ||
+        (reference.targetQualifier ?? "").toLowerCase().includes(text) ||
+        (table !== null && key.length > 0 && table.includes(key))
+      ) || (table !== null && tables?.has(table) === true);
+    };
+    const found = this.contributions()
+      .flatMap((contribution) => contribution.references
+        .filter((reference) => wanted.has(reference.kind) && isTarget(reference))
+        .sort((left, right) => left.line - right.line))
+      .sort((left, right) => compareText(left.path, right.path));
+    const start = Math.max(0, Math.floor(offset));
+    return {
+      references: found.slice(start, start + Math.max(1, Math.floor(limit))),
+      total: found.length,
+    };
   }
 
-  configTables(tableFilter?: string | null, limit = 100): ConfigTableSummary[] {
-    const needle = tableFilter?.trim().toLowerCase() ?? "";
-    const bounded = Math.max(1, Math.floor(limit));
+  /** Every configuration table whose name holds the text in any spelling, ordered by name. */
+  private tablesNamed(text: string): ConfigTableSummary[] {
+    const needle = configTableKey(text.trim());
     const tables = new Map<string, ConfigTableSummary>();
     for (const contribution of this.contributions()) {
       const rows = contribution.configRows ?? [];
@@ -396,7 +405,7 @@ class MemoryIndexReader implements StructuralIndexReader {
         }
       }
       for (const row of rows) {
-        if (needle.length > 0 && !row.tableName.toLowerCase().includes(needle)) continue;
+        if (!configTableKey(row.tableName).includes(needle)) continue;
         const mapKey = `${contribution.path}\n${row.tableName}`;
         const existing = tables.get(mapKey);
         if (existing === undefined) {
@@ -412,13 +421,25 @@ class MemoryIndexReader implements StructuralIndexReader {
         }
       }
     }
-    return [...tables.values()]
-      .sort((a, b) => a.tableName.localeCompare(b.tableName) || a.path.localeCompare(b.path))
-      .slice(0, bounded);
+    for (const table of tables.values()) table.foreignKeys.sort(compareText);
+    return [...tables.values()].sort((left, right) =>
+      compareText(left.tableName, right.tableName) || compareText(left.path, right.path));
   }
 
-  queryConfigRows(options: ConfigRowQueryOptions): ConfigRowMatch[] {
-    const tableNeedle = options.table?.trim().toLowerCase() ?? "";
+  configTables(text?: string | null, limit = 100): ConfigTablePage {
+    const tables = this.tablesNamed(text ?? "");
+    return { tables: tables.slice(0, Math.max(1, Math.floor(limit))), total: tables.length };
+  }
+
+  configTablesOf(rows: readonly Pick<ConfigRowMatch, "path" | "tableName">[]): ConfigTableSummary[] {
+    const all = this.tablesNamed("");
+    const found = rows.map((row) =>
+      all.find((table) => table.path === row.path && table.tableName === row.tableName));
+    return [...new Set(found)].filter((table) => table !== undefined);
+  }
+
+  queryConfigRows(options: ConfigRowQueryOptions): ConfigRowPage {
+    const tableNeedle = configTableKey(options.table?.trim() ?? "");
     const rowId = options.rowId?.trim() ?? "";
     const queryTerms = (options.query?.trim().toLowerCase() ?? "")
       .split(/\s+/)
@@ -427,7 +448,7 @@ class MemoryIndexReader implements StructuralIndexReader {
     const matches: ConfigRowMatch[] = [];
     for (const contribution of this.contributions()) {
       for (const entry of contribution.configRows ?? []) {
-        if (tableNeedle.length > 0 && !entry.tableName.toLowerCase().includes(tableNeedle)) continue;
+        if (!configTableKey(entry.tableName).includes(tableNeedle)) continue;
         if (rowId.length > 0 && entry.rowId !== rowId) continue;
         if (queryTerms.length > 0) {
           const hay = entry.searchText.toLowerCase();
@@ -449,10 +470,15 @@ class MemoryIndexReader implements StructuralIndexReader {
           line: entry.line,
           row: parsed,
         });
-        if (matches.length >= bounded) return matches;
       }
     }
-    return matches;
+    matches.sort((left, right) =>
+      compareText(left.tableName, right.tableName) || compareText(left.path, right.path));
+    return {
+      rows: matches.slice(0, bounded),
+      total: matches.length,
+      tables: new Set(matches.map((match) => `${match.path}\n${match.tableName}`)).size,
+    };
   }
 
   private *documents(pathPrefix: string | null): Generator<SearchDocument> {
